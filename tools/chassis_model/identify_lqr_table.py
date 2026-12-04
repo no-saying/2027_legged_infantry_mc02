@@ -8,8 +8,9 @@
     且腿/偏航耦合不合理, 用它算出的 K 在 CAD 仿真中无法站稳。
   - 本脚本在平衡点用有限差分直接辨识 (l,θ) 与执行器的真实关系, 得到
     的 K 在仿真中可稳定平衡 3.5s+。
-  - 每个腿长格点单独求平衡 (F, M, Tw) 作为重力前馈 u_d。
-  - 当前结果尚未接入固件；若平衡解的腿推力远低于机体重力，不得作为运行表。
+  - 每个腿长格点用左右独立的腿力/摆矩/轮矩，共六个执行器变量求平衡。
+  - 对平衡残差和执行器限幅做检查，失败时中止且不留下半张表。
+  - K 按物理左右反射对称化；目前只保存到 /tmp，尚未接入固件。
 """
 import numpy as np, mujoco, json
 from pathlib import Path
@@ -30,13 +31,14 @@ def acc5(dd):
     thLdd=st['atL']*dd.qacc[m.jnt_dofadr[jid('thigh_R')]]+st['btL']*dd.qacc[m.jnt_dofadr[jid('rocker_R1_joint ')]]
     thRdd=st['atR']*dd.qacc[m.jnt_dofadr[jid('thigh_L')]]+st['btR']*dd.qacc[m.jnt_dofadr[jid('rocker_L1_joint')]]
     ldd = st['alL']*dd.qacc[m.jnt_dofadr[jid('thigh_R')]]+st['blL']*dd.qacc[m.jnt_dofadr[jid('rocker_R1_joint ')]]
-    return np.array([dd.qacc[1], w@R[:,2], thLdd, thRdd, w@R[:,0], dd.qacc[2], ldd])
+    rdd = st['alR']*dd.qacc[m.jnt_dofadr[jid('thigh_L')]]+st['blR']*dd.qacc[m.jnt_dofadr[jid('rocker_L1_joint')]]
+    return np.array([dd.qacc[1], w@R[:,2], thLdd, thRdd, w@R[:,0], dd.qacc[2], ldd, rdd])
 def rotb(d,ang,ax):
     c,s=np.cos(ang/2),np.sin(ang/2); qw,qx,qy,qz=d.qpos[3:7]
     d.qpos[3:7]= [c*qw-s*qx,c*qx+s*qw,c*qy-s*qz,c*qz+s*qy] if ax=='x' else [c*qw-s*qz,c*qx-s*qy,c*qy+s*qx,c*qz+s*qw]
 def pose_at(L):
     q=Q_STAND.copy()
-    theta_ref=-0.03/0.20  # chassis COM-forward compensation used by sim_balance.run()
+    theta_ref=-0.03/L  # chassis COM-forward compensation used by the controller
     for side in ('R','L'):
         nm=('thigh_L','rocker_L1_joint') if side=='R' else ('thigh_R','rocker_R1_joint ')
         cl,ct=(KLR,KTR) if side=='R' else (KLL,KTL)
@@ -51,48 +53,60 @@ def pose_at(L):
     return q
 
 grid=np.linspace(0.125,0.330,9)
+LQR_EFFECTIVE_MIN=grid[2]  # match chassis balance_control.c LQR_SCHED_MIN
 ID_TABLE_OUT=Path('/tmp/id_table.npz')
 ID_TABLE_OUT.unlink(missing_ok=True)
-Ks=[]; UDs=[]; rads=[]
+Ks=[]; UDs=[]; Forces=[]; rads=[]
 for L0 in grid:
-    QS=pose_at(L0)
-    def mk(qp=None, vp=None, du=(0,0,0,0), F=80., M=0., Tw=0.):
+    L_eff=max(L0,LQR_EFFECTIVE_MIN)
+    QS=pose_at(L_eff)
+    # Static support solve: two independent leg forces, two hip moments and two
+    # wheel torques. The previous script collapsed both legs to one F/M/T and
+    # ignored one hip and leg-length acceleration, which admitted non-equilibria.
+    def eval_u(u, qp=None, vp=None):
         d=mujoco.MjData(m); d.qpos[:]=QS; d.qvel[:]=0.
         if qp: qp(d)
         if vp: vp(d)
-        apply_ctrl(d,F+du[2]-du[3],F-du[2]+du[3] if False else F, M+du[2],M+du[3],Tw+du[0],Tw+du[1])
-        mujoco.mj_forward(m,d); return acc5(d)
-    # 平衡
-    def feq(p):
-        F,M,Tw=p
-        d=mujoco.MjData(m); d.qpos[:]=QS; d.qvel[:]=0.
-        apply_ctrl(d,F,F,M,M,Tw,Tw); mujoco.mj_forward(m,d); a=acc5(d)
-        return np.array([a[0],a[4],a[6]])
-    sol=least_squares(feq,[80.,0.,0.],xtol=1e-13,ftol=1e-13,gtol=1e-13,max_nfev=400)
-    F_eq,M_eq,Tw_eq=sol.x
-    def mk2(qp=None,vp=None,du=(0,0,0,0)):
-        d=mujoco.MjData(m); d.qpos[:]=QS; d.qvel[:]=0.
-        if qp: qp(d)
-        if vp: vp(d)
-        apply_ctrl(d,F_eq,F_eq,M_eq+du[2],M_eq+du[3],Tw_eq+du[0],Tw_eq+du[1])
-        mujoco.mj_forward(m,d); return acc5(d)
-    # Reject an equilibrium that only zeros forward/pitch/one-leg-length while
-    # leaving the two hip coordinates or vertical support accelerating. The old
-    # three-residual solve accepted such states and wrote unusable K/u_d rows.
-    eq_acc=np.asarray(mk2(),dtype=float)
+        apply_ctrl(d,*u)
+        mujoco.mj_forward(m,d)
+        return acc5(d),d
+
+    def equilibrium_residual(u):
+        a,_=eval_u(u)
+        # Forward, yaw, both hip swings, pitch, and both leg lengths; vertical
+        # support is supplied by wheel-ground contact, not by an actuator.
+        return a[[0,1,2,3,4,6,7]]
+
+    sol=least_squares(equilibrium_residual,
+                      [79.0,79.0,0.0,0.0,0.0,0.0],
+                      bounds=([0.0,0.0,-30.0,-30.0,-4.0,-4.0],
+                              [200.0,200.0,30.0,30.0,4.0,4.0]),
+                      xtol=1e-12,ftol=1e-12,gtol=1e-12,max_nfev=1000)
+    FL_eq,FR_eq,ML_eq,MR_eq,TwL_eq,TwR_eq=sol.x
+    eq_acc,eq_data=eval_u(sol.x)
+    eq_res=equilibrium_residual(sol.x)
     if (not sol.success or not np.all(np.isfinite(eq_acc))
-            or abs(F_eq) > 200.0 or abs(Tw_eq) > 6.0
-            or max(abs(eq_acc[0]),abs(eq_acc[2]),abs(eq_acc[3]),
-                   abs(eq_acc[4]),abs(eq_acc[5]),abs(eq_acc[6])) > 5.0):
+            or max(abs(eq_res))>5.0
+            or max(abs(FL_eq),abs(FR_eq))>150.0
+            or max(abs(TwL_eq),abs(TwR_eq))>3.99
+            or abs(eq_acc[5])>5.0):
         raise RuntimeError(
-            f'invalid MJCF equilibrium at l={L0:.3f}: '
-            f'F={F_eq:.2f} N, Tw={Tw_eq:.2f} N*m, '
+            f'invalid MJCF equilibrium at l={L_eff:.3f}: '
+            f'F=({FL_eq:.2f},{FR_eq:.2f}) N, '
+            f'M=({ML_eq:.2f},{MR_eq:.2f}) N*m, '
+            f'Tw=({TwL_eq:.2f},{TwR_eq:.2f}) N*m, '
             f'acc={np.round(eq_acc,3).tolist()}')
+
+    def mk2(qp=None,vp=None,du=(0,0,0,0)):
+        u=[FL_eq,FR_eq,ML_eq+du[2],MR_eq+du[3],TwL_eq+du[0],TwR_eq+du[1]]
+        return eval_u(u,qp,vp)[0]
     def pert(side,dth):
         def f_(d):
             q=d.qpos.copy()
             nm,cl,ct=(('thigh_R','rocker_R1_joint '),KLL,KTL) if side=='L' else (('thigh_L','rocker_L1_joint'),KLR,KTR)
-            g=lambda v: np.array([p2(ct,v[0],v[1])[0]-dth, p2(cl,v[0],v[1])[0]-L0])
+            theta_ref=-0.03/0.20
+            g=lambda v: np.array([p2(ct,v[0],v[1])[0]-(theta_ref+dth),
+                                  p2(cl,v[0],v[1])[0]-L_eff])
             q[jq(nm[0])],q[jq(nm[1])]=least_squares(g,[q[jq(nm[0])],q[jq(nm[1])]],xtol=1e-12,ftol=1e-12,gtol=1e-12).x
             d.qpos[:]=close(q)
         return f_
@@ -119,7 +133,11 @@ for L0 in grid:
         for r,i in ((1,0),(3,1),(5,2),(7,3),(9,4)): B[r,k]=dd[i]
     T=0.001; cont=np.zeros((14,14)); cont[:10,:10]=A; cont[:10,10:]=B
     z=expm(T*cont); ad,bd=z[:10,:10],z[:10,10:]
-    Qd=np.diag([100.,10.,100.,10.,100.,20.,100.,20.,2000.,100.]); Rd=np.diag([2.,2.,1.,1.])
+    # Increase hip-moment effort penalty to 10 (wheel=2) and reduce body-pitch
+    # weight from 2000 to 500. The sweep lowers peak gain at supported leg
+    # lengths while keeping the discrete model closed-loop radius below 1.
+    Qd=np.diag([100.,10.,100.,10.,100.,20.,100.,20.,500.,100.])
+    Rd=np.diag([2.,2.,10.,10.])
     def riccati(Aq,Bq,Qq,Rq,it=20000,tol=1e-10):
         P=Qq.copy()
         for _ in range(it):
@@ -132,12 +150,26 @@ for L0 in grid:
         Kq=np.linalg.solve(Rq+Bq.T@P@Bq,Bq.T@P@Aq)
         return Kq
     K=riccati(ad,bd,Qd,Rd)
-    rad=float(np.max(np.abs(np.linalg.eigvals(ad-bd@K))))
-    mirror=[1,0,3,2,7,6,5,4,9,8]
-    resid=max(np.abs(K[0,:]-K[1,mirror]).max(), np.abs(K[2,:]-K[3,mirror]).max())
+    # Left/right reflection keeps forward/pitch states, negates yaw states and
+    # swaps the two leg states. Enforce this symmetry to reduce CAD-side fit noise.
+    S=np.zeros((10,10))
+    for r,c,sgn in ((0,0,1),(1,1,1),(2,2,-1),(3,3,-1),
+                     (4,6,1),(5,7,1),(6,4,1),(7,5,1),(8,8,1),(9,9,1)):
+        S[r,c]=sgn
     Ksym=K.copy()
+    resid=0.0
+    for i,j in ((0,1),(2,3)):
+        resid=max(resid,float(np.max(np.abs(K[i]-K[j]@S))))
+        row=0.5*(K[i]+K[j]@S)
+        Ksym[i]=row
+        Ksym[j]=row@S
+    rad=float(np.max(np.abs(np.linalg.eigvals(ad-bd@Ksym))))
     KTs=np.zeros((10,10))
-    Ks.append(Ksym); UDs.append([Tw_eq,Tw_eq,M_eq,M_eq]); rads.append(rad)
-    print(f" L={L0:.3f}: F={F_eq:6.1f} M={M_eq:+.2f} Tw={Tw_eq:+.2f}  半径={rad:.4f}  k_max={np.abs(Ksym).max():.1f}  镜像残差={resid:.2f}")
-np.savez(ID_TABLE_OUT,grid=grid,K=np.array(Ks),ud=np.array(UDs),rad=np.array(rads))
+    ud=np.array([TwL_eq,TwR_eq,ML_eq,MR_eq])
+    Ks.append(Ksym); UDs.append(ud); Forces.append([FL_eq,FR_eq]); rads.append(rad)
+    print(f" L={L0:.3f} (solve {L_eff:.3f}): F=({FL_eq:6.1f},{FR_eq:6.1f}) "
+          f"M=({ML_eq:+.2f},{MR_eq:+.2f}) Tw=({TwL_eq:+.2f},{TwR_eq:+.2f}) "
+          f"半径={rad:.4f} k_max={np.abs(Ksym).max():.1f} 镜像残差={resid:.2f}")
+np.savez(ID_TABLE_OUT,grid=grid,K=np.array(Ks),ud=np.array(UDs),
+         force=np.array(Forces),rad=np.array(rads))
 print("\n最大闭环谱半径:",max(rads))
