@@ -17,6 +17,7 @@ from pathlib import Path
 from scipy.optimize import least_squares
 from scipy.linalg import expm, solve_discrete_are
 exec(open('tools/chassis_model/sim_balance.py').read().split("def run(")[0])
+COM_FWD_BIAS=0.01  # match CHASSIS_COM_FWD_BIAS in chassis.c
 
 def apply_ctrl(dd, FL, FR, ML, MR, TwL, TwR):
     st=state(dd)
@@ -39,7 +40,7 @@ def rotb(d,ang,ax):
     d.qpos[3:7]= [c*qw-s*qx,c*qx+s*qw,c*qy-s*qz,c*qz+s*qy] if ax=='x' else [c*qw-s*qz,c*qx-s*qy,c*qy+s*qx,c*qz+s*qw]
 def pose_at(L):
     q=Q_STAND.copy()
-    theta_ref=-0.03/L  # chassis COM-forward compensation used by the controller
+    theta_ref=-COM_FWD_BIAS/L
     for side in ('R','L'):
         nm=('thigh_L','rocker_L1_joint') if side=='R' else ('thigh_R','rocker_R1_joint ')
         cl,ct=(KLR,KTR) if side=='R' else (KLL,KTL)
@@ -101,7 +102,7 @@ for L0 in grid:
     def mk2(qp=None,vp=None,du=(0,0,0,0)):
         u=[FL_eq,FR_eq,ML_eq+du[2],MR_eq+du[3],TwL_eq+du[0],TwR_eq+du[1]]
         return eval_u(u,qp,vp)[0]
-    theta_ref=-0.02/L_eff
+    theta_ref=-COM_FWD_BIAS/L_eff
     def leg_pose(side,theta):
         q=QS.copy()
         nm,cl,ct=(('thigh_R','rocker_R1_joint '),KLL,KTL) if side=='L' else (('thigh_L','rocker_L1_joint'),KLR,KTR)

@@ -81,10 +81,10 @@
 #define CHASSIS_STANDUP_EXTEND 0
 #endif
 
-/* 重心前偏补偿量 (m): 实际重心比模型偏前约 2cm。
+/* 重心前偏补偿量 (m): 暂按 1cm 配平，待整车质心实测确认。
  * 摆角参考 θ_ref = -Δx/l, 与腿长反比, 在平衡阶段实时计算。 */
 #ifndef CHASSIS_COM_FWD_BIAS
-#define CHASSIS_COM_FWD_BIAS 0.02f
+#define CHASSIS_COM_FWD_BIAS 0.01f
 #endif
 
 typedef struct

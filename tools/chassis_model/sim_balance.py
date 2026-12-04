@@ -102,7 +102,7 @@ Q_STAND=q.copy()
 print(f"站立 l={p2(KLR,q[jq('thigh_L')],q[jq('rocker_L1_joint')])[0]:.4f}/{p2(KLL,q[jq('thigh_R')],q[jq('rocker_R1_joint ')])[0]:.4f}"
       f" θ={np.degrees(p2(KTR,q[jq('thigh_L')],q[jq('rocker_L1_joint')])[0]):+.2f}/{np.degrees(p2(KTL,q[jq('thigh_R')],q[jq('rocker_R1_joint ')])[0]):+.2f}°  地面z={FLOOR:.4f}")
 
-def pose_at_length(length, com_fwd_bias=0.02):
+def pose_at_length(length, com_fwd_bias=0.01):
     """Closed-chain static pose using the firmware's theta_ref=-bias/l."""
     theta=-com_fwd_bias/max(length,0.15)
     q=Q_STAND.copy()
@@ -195,7 +195,7 @@ def build_K(ll,Q,R):
 Q0=np.diag([100.,10.,100.,10.,100.,20.,100.,20.,2000.,100.])
 
 def run(K,ud,sc,name,dur=5.0,pitch0=0.02,verbose=True,
-        leg_len_ref=0.22,com_fwd_bias=0.02,gravity_ff_scale=0.0,
+        leg_len_ref=0.22,com_fwd_bias=0.01,gravity_ff_scale=0.0,
         leg_force_bias=None):
     # Match LegLengthCtrl_Init and the chassis defaults (simulated PID update: 500 Hz).
     pl=PID(2000,120,30,40,400,-100); pr=PID(2000,120,30,40,400,-100)
