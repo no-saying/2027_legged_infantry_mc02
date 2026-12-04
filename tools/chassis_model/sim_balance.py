@@ -102,6 +102,21 @@ Q_STAND=q.copy()
 print(f"站立 l={p2(KLR,q[jq('thigh_L')],q[jq('rocker_L1_joint')])[0]:.4f}/{p2(KLL,q[jq('thigh_R')],q[jq('rocker_R1_joint ')])[0]:.4f}"
       f" θ={np.degrees(p2(KTR,q[jq('thigh_L')],q[jq('rocker_L1_joint')])[0]):+.2f}/{np.degrees(p2(KTL,q[jq('thigh_R')],q[jq('rocker_R1_joint ')])[0]):+.2f}°  地面z={FLOOR:.4f}")
 
+def pose_at_length(length, com_fwd_bias=0.02):
+    """Closed-chain static pose using the firmware's theta_ref=-bias/l."""
+    theta=-com_fwd_bias/max(length,0.15)
+    q=Q_STAND.copy()
+    qr=ik('R',length,theta,(q[jq('thigh_L')],q[jq('rocker_L1_joint')]))
+    ql=ik('L',length,theta,(q[jq('thigh_R')],q[jq('rocker_R1_joint ')]))
+    q[jq('thigh_L')],q[jq('rocker_L1_joint')]=qr
+    q[jq('thigh_R')],q[jq('rocker_R1_joint ')]=ql
+    q=close(q)
+    dd=mujoco.MjData(m); dd.qpos[:]=q; mujoco.mj_kinematics(m,dd)
+    wheel_z=min(dd.geom_xpos[i][2] for i in range(m.ngeom)
+                if m.geom_type[i]==mujoco.mjtGeom.mjGEOM_SPHERE)
+    q[2]+=(FLOOR-0.001)+0.0735-wheel_z
+    return q
+
 # 阶段2: 真地面, 重新加载
 build_xml(FLOOR)
 m=mujoco.MjModel.from_xml_path('/tmp/bal_scene.xml'); d=mujoco.MjData(m)
@@ -179,25 +194,33 @@ def build_K(ll,Q,R):
     return K,np.linalg.lstsq(Bu,-Bo,rcond=None)[0]
 Q0=np.diag([100.,10.,100.,10.,100.,20.,100.,20.,2000.,100.])
 
-def run(K,ud,sc,name,dur=5.0,pitch0=0.02,verbose=True):
-    pl=PID(400,40,5,40,400,-100); pr=PID(400,40,5,40,400,-100)
-    dd=mujoco.MjData(m); dd.qpos[:]=Q_STAND; dd.qvel[:]=0.
+def run(K,ud,sc,name,dur=5.0,pitch0=0.02,verbose=True,
+        leg_len_ref=0.22,com_fwd_bias=0.02,gravity_ff_scale=0.0,
+        leg_force_bias=None):
+    # Match LegLengthCtrl_Init and the chassis defaults (simulated PID update: 500 Hz).
+    pl=PID(2000,120,30,40,400,-100); pr=PID(2000,120,30,40,400,-100)
+    dd=mujoco.MjData(m); dd.qpos[:]=pose_at_length(leg_len_ref,com_fwd_bias); dd.qvel[:]=0.
     a=pitch0/2; c_,s_=np.cos(a),np.sin(a); qw,qx,qy,qz=dd.qpos[3:7]
     dd.qpos[3:7]=[c_*qw-s_*qx, c_*qx+s_*qw, c_*qy-s_*qz, c_*qz+s_*qy]
     mujoco.mj_forward(m,dd)
-    Ks=K*sc[:,None]; ude=ud*sc; FL=FR=0.; gff=80.0; log=[]; fell=False
+    Ks=K*sc[:,None]; ude=ud.copy(); FL=FR=0.; gff_l=gff_r=0.; log=[]; fell=False
     for k in range(int(dur*1000)):
         st=state(dd)
         if k%2==0:
-            FL=pl.step(st['lL'],0.20,0.002); FR=pr.step(st['lR'],0.20,0.002)
-            gff=(0.5*mb+mll+mw)*9.81/max(np.cos(st['thL']),0.5)
+            FL=pl.step(st['lL'],leg_len_ref,0.002); FR=pr.step(st['lR'],leg_len_ref,0.002)
+            if leg_force_bias is None:
+                gff_l=gravity_ff_scale*(0.5*mb+mll+mw)*9.81/max(np.cos(st['thL']),0.5)
+                gff_r=gravity_ff_scale*(0.5*mb+mlr+mw)*9.81/max(np.cos(st['thR']),0.5)
+            else:
+                gff_l=float(leg_force_bias[0]); gff_r=float(leg_force_bias[1])
         x=np.array([0.0,st['s_d'],st['phi'],st['phi_d'],st['thL'],st['thLd'],st['thR'],st['thRd'],st['th_b'],st['pr']])
-        ref=np.zeros(10); ref[0]=st['s']; ref[4]=ref[6]=-0.03/0.20
+        ref=np.zeros(10); ref[0]=st['s']
+        ref[4]=-com_fwd_bias/max(st['lL'],0.15); ref[6]=-com_fwd_bias/max(st['lR'],0.15)
         err=x-ref; err[2]=(err[2]+np.pi)%(2*np.pi)-np.pi
         err=np.clip(err,[-.5,-1,-.5,-1,-.5,-2,-.5,-2,-.5,-2],[.5,1,.5,1,.5,2,.5,2,.5,2])
-        u=-Ks@err+ude; u[0:2]=np.clip(u[0:2],-6,6); u[2:4]=np.clip(u[2:4],-12,12)
-        tR=np.array([st['alR'],st['blR']])*(FR+gff)+np.array([st['atR'],st['btR']])*u[3]
-        tL=np.array([st['alL'],st['blL']])*(FL+gff)+np.array([st['atL'],st['btL']])*u[2]
+        u=-Ks@err+ude; u[0:2]=np.clip(u[0:2],-4,4); u[2:4]=np.clip(u[2:4],-12,12)
+        tR=np.array([st['alR'],st['blR']])*(FR+gff_r)+np.array([st['atR'],st['btR']])*u[3]
+        tL=np.array([st['alL'],st['blL']])*(FL+gff_l)+np.array([st['atL'],st['btL']])*u[2]
         dd.ctrl[:]=0
         dd.ctrl[aid('thigh_L_motor')]=np.clip(tR[0],-40,40); dd.ctrl[aid('rocker_L1_joint_motor')]=np.clip(tR[1],-40,40)
         dd.ctrl[aid('thigh_R_motor')]=np.clip(tL[0],-40,40); dd.ctrl[aid('rocker_R1_joint _motor')]=np.clip(tL[1],-40,40)
@@ -210,7 +233,10 @@ def run(K,ud,sc,name,dur=5.0,pitch0=0.02,verbose=True):
     print("   t(s)   θb(°)   θL(°)   θR(°)   v(m/s)  L(m)  Twl   Tbl")
     for r in log: print(f"  {r[0]:5.2f} {r[1]:+7.2f} {r[2]:+7.2f} {r[3]:+7.2f} {r[4]:+7.3f} {r[5]:.3f} {r[6]:+6.2f} {r[7]:+6.2f}")
 
-Ko,uo=build_K(0.20,Q0,np.diag([2.,2.,10.,10.]))
-Kn,un=build_K(0.20,Q0,np.diag([2.,2.,1.,1.]))
-run(Ko,uo,np.array([.3,.3,.15,.15]),"旧 K (R腿=10, scale=0.15)")
-run(Kn,un,np.array([.3,.3,1.,1.]),"新 K (R腿=1, scale=1.0)")
+if __name__ == '__main__':
+    # Legacy analytical-model comparisons only. This is not the finite-
+    # difference K table produced by identify_lqr_table.py.
+    Ko,uo=build_K(0.20,Q0,np.diag([2.,2.,10.,10.]))
+    Kn,un=build_K(0.20,Q0,np.diag([2.,2.,1.,1.]))
+    run(Ko,uo,np.array([.3,.3,.15,.15]),"解析 K (R腿=10, feedback scale=0.15)")
+    run(Kn,un,np.array([.3,.3,1.,1.]),"解析 K (R腿=1, feedback scale=1.0)")

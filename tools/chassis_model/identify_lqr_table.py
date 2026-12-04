@@ -25,7 +25,8 @@ def apply_ctrl(dd, FL, FR, ML, MR, TwL, TwR):
     dd.ctrl[:]=0
     dd.ctrl[aid('thigh_L_motor')]=np.clip(tR[0],-40,40); dd.ctrl[aid('rocker_L1_joint_motor')]=np.clip(tR[1],-40,40)
     dd.ctrl[aid('thigh_R_motor')]=np.clip(tL[0],-40,40); dd.ctrl[aid('rocker_R1_joint _motor')]=np.clip(tL[1],-40,40)
-    dd.ctrl[aid('wheel_R_motor')]=np.clip(TwL,-6,6); dd.ctrl[aid('wheel_L_motor')]=np.clip(TwR,-6,6)
+    # Match OutputMap_Apply / BalanceControl_Update firmware wheel saturation.
+    dd.ctrl[aid('wheel_R_motor')]=np.clip(TwL,-4,4); dd.ctrl[aid('wheel_L_motor')]=np.clip(TwR,-4,4)
 def acc5(dd):
     st=state(dd); R=dd.xmat[1].reshape(3,3); w=R@dd.qacc[3:6]
     thLdd=st['atL']*dd.qacc[m.jnt_dofadr[jid('thigh_R')]]+st['btL']*dd.qacc[m.jnt_dofadr[jid('rocker_R1_joint ')]]
@@ -86,7 +87,7 @@ for L0 in grid:
     eq_acc,eq_data=eval_u(sol.x)
     eq_res=equilibrium_residual(sol.x)
     if (not sol.success or not np.all(np.isfinite(eq_acc))
-            or max(abs(eq_res))>5.0
+            or max(abs(eq_res))>0.5
             or max(abs(FL_eq),abs(FR_eq))>150.0
             or max(abs(TwL_eq),abs(TwR_eq))>3.99
             or abs(eq_acc[5])>5.0):
@@ -100,15 +101,30 @@ for L0 in grid:
     def mk2(qp=None,vp=None,du=(0,0,0,0)):
         u=[FL_eq,FR_eq,ML_eq+du[2],MR_eq+du[3],TwL_eq+du[0],TwR_eq+du[1]]
         return eval_u(u,qp,vp)[0]
+    theta_ref=-0.02/L_eff
+    def leg_pose(side,theta):
+        q=QS.copy()
+        nm,cl,ct=(('thigh_R','rocker_R1_joint '),KLL,KTL) if side=='L' else (('thigh_L','rocker_L1_joint'),KLR,KTR)
+        g=lambda v: np.array([p2(cl,v[0],v[1])[0]-L_eff,
+                              p2(ct,v[0],v[1])[0]-theta])
+        q[jq(nm[0])],q[jq(nm[1])]=least_squares(
+            g,[q[jq(nm[0])],q[jq(nm[1])]],xtol=1e-12,ftol=1e-12,gtol=1e-12).x
+        return close(q)
     def pert(side,dth):
         def f_(d):
-            q=d.qpos.copy()
-            nm,cl,ct=(('thigh_R','rocker_R1_joint '),KLL,KTL) if side=='L' else (('thigh_L','rocker_L1_joint'),KLR,KTR)
-            theta_ref=-0.03/0.20
-            g=lambda v: np.array([p2(ct,v[0],v[1])[0]-(theta_ref+dth),
-                                  p2(cl,v[0],v[1])[0]-L_eff])
-            q[jq(nm[0])],q[jq(nm[1])]=least_squares(g,[q[jq(nm[0])],q[jq(nm[1])]],xtol=1e-12,ftol=1e-12,gtol=1e-12).x
-            d.qpos[:]=close(q)
+            d.qpos[:]=leg_pose(side,theta_ref+dth)
+        return f_
+    def swing_rate(side,rate):
+        def f_(d):
+            # Differentiate the closed-chain pose map, so passive joints and
+            # both active joints follow a kinematically valid tangent vector.
+            qp=leg_pose(side,theta_ref+h*rate)
+            qm=leg_pose(side,theta_ref-h*rate)
+            for ji in range(m.njnt):
+                qadr=m.jnt_qposadr[ji]
+                dadr=m.jnt_dofadr[ji]
+                if m.jnt_type[ji] == mujoco.mjtJoint.mjJNT_HINGE:
+                    d.qvel[dadr]=(qp[qadr]-qm[qadr])/(2*h)
         return f_
     h=1e-3; A=np.zeros((10,10)); B=np.zeros((10,4))
     def col(cc,dp,dm):
@@ -119,11 +135,9 @@ for L0 in grid:
     col(2, mk2(lambda d: rotb(d,+h,'z')), mk2(lambda d: rotb(d,-h,'z')))
     col(3, mk2(None, lambda d: d.qvel.__setitem__(5,+h)), mk2(None, lambda d: d.qvel.__setitem__(5,-h)))
     col(4, mk2(pert('L',+h)), mk2(pert('L',-h)))
-    col(5, mk2(None, lambda d: d.qvel.__setitem__(m.jnt_dofadr[jid('thigh_R')],+h)),
-            mk2(None, lambda d: d.qvel.__setitem__(m.jnt_dofadr[jid('thigh_R')],-h)))
+    col(5, mk2(None,swing_rate('L',+1.0)), mk2(None,swing_rate('L',-1.0)))
     col(6, mk2(pert('R',+h)), mk2(pert('R',-h)))
-    col(7, mk2(None, lambda d: d.qvel.__setitem__(m.jnt_dofadr[jid('thigh_L')],+h)),
-            mk2(None, lambda d: d.qvel.__setitem__(m.jnt_dofadr[jid('thigh_L')],-h)))
+    col(7, mk2(None,swing_rate('R',+1.0)), mk2(None,swing_rate('R',-1.0)))
     col(8, mk2(lambda d: rotb(d,+h,'x')), mk2(lambda d: rotb(d,-h,'x')))
     col(9, mk2(None, lambda d: d.qvel.__setitem__(3,+h)), mk2(None, lambda d: d.qvel.__setitem__(3,-h)))
     for i in (0,2,4,6,8): A[i,i+1]=1.0
