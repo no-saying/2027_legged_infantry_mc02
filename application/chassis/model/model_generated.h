@@ -21,10 +21,10 @@
 
 /* poly3: value = c0 + c1*l + c2*l^2 + c3*l^3 */
 /* forward kinematics: l,theta = poly2d(front,rear), per physical side */
-extern const float model_kin_l_right[10];
-extern const float model_kin_theta_right[10];
-extern const float model_kin_l_left[10];
-extern const float model_kin_theta_left[10];
+extern const float model_kin_l_right[21];
+extern const float model_kin_theta_right[21];
+extern const float model_kin_l_left[21];
+extern const float model_kin_theta_left[21];
 #define MODEL_KIN_FRONT_NOM_RIGHT 5.79804358f
 #define MODEL_KIN_REAR_NOM_RIGHT 1.92774946f
 #define MODEL_KIN_L_NOM_RIGHT 0.216111111f

@@ -28,8 +28,8 @@
 #define CFG_BODY_COM_OFFSET_LC   0.0f     /* 机体质心偏移距离 l_c, m */
 #define CFG_BODY_COM_ANGLE_PHIC  0.0f     /* 机体质心偏移角度 φ_c, rad */
 
-/* 虚拟腿长工作范围 (文档 7.2: 0.11~0.33 m) */
-#define CFG_LEG_LEN_MIN          0.167f  /* 正常运动范围下限 */
+/* 虚拟腿长工作范围 (模型拟合/控制下限为 0.125 m) */
+#define CFG_LEG_LEN_MIN          0.125f
 #define CFG_LEG_LEN_MAX          0.330f  /* 正常运动范围上限 */
 
 /* ======================== 质量与惯量 (TODO) ======================== */

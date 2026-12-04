@@ -1,4 +1,4 @@
-"""从 mujoco 辨识 10 态 A/B 并生成 LQR 表 (model_generated.c 的 K / u_d).
+"""从 mujoco 辨识 10 态 A/B 并生成临时 LQR 表 (默认保存到 /tmp/id_table.npz).
 
 用法: python3 tools/chassis_model/identify_lqr_table.py
 依赖: 先运行 generate_model.py 生成腿长/质量参数与 poly2d 系数。
@@ -9,6 +9,7 @@
   - 本脚本在平衡点用有限差分直接辨识 (l,θ) 与执行器的真实关系, 得到
     的 K 在仿真中可稳定平衡 3.5s+。
   - 每个腿长格点单独求平衡 (F, M, Tw) 作为重力前馈 u_d。
+  - 当前结果尚未接入固件；若平衡解的腿推力远低于机体重力，不得作为运行表。
 """
 import numpy as np, mujoco, json
 from scipy.optimize import least_squares

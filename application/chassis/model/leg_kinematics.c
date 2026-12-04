@@ -1,30 +1,41 @@
 /**
  * @file leg_kinematics.c
- * @brief 物理左右分别拟合的二维三次虚拟腿运动学
+ * @brief 物理左右分别拟合的二维五次虚拟腿运动学
  */
 #include "leg_kinematics.h"
 #include "model_generated.h"
 #include <math.h>
 #include <stddef.h>
 
-/* 2D 三次多项式: p(a,b) = c0 + c1 a + c2 b + c3 a^2 + c4 ab + c5 b^2
- *              + c6 a^3 + c7 a^2 b + c8 a b^2 + c9 b^3 */
-static void poly2d_eval(const float c[10], float a, float b,
+/* 2D 五次完全多项式，按总次数递增排列，共 21 项。 */
+static void poly2d_eval(const float c[21], float a, float b,
                         float *value, float *da, float *db)
 {
-    float aa = a * a;
-    float bb = b * b;
+    float a2 = a * a, a3 = a2 * a, a4 = a3 * a, a5 = a4 * a;
+    float b2 = b * b, b3 = b2 * b, b4 = b3 * b, b5 = b4 * b;
 
     if (value)
-        *value = c[0] + c[1] * a + c[2] * b + c[3] * aa + c[4] * a * b
-               + c[5] * bb + c[6] * aa * a + c[7] * aa * b
-               + c[8] * a * bb + c[9] * bb * b;
+        *value = c[0] + c[1] * a + c[2] * b + c[3] * a2 + c[4] * a * b
+               + c[5] * b2 + c[6] * a3 + c[7] * a2 * b
+               + c[8] * a * b2 + c[9] * b3 + c[10] * a4
+               + c[11] * a3 * b + c[12] * a2 * b2 + c[13] * a * b3
+               + c[14] * b4 + c[15] * a5 + c[16] * a4 * b
+               + c[17] * a3 * b2 + c[18] * a2 * b3 + c[19] * a * b4
+               + c[20] * b5;
     if (da)
-        *da = c[1] + 2.0f * c[3] * a + c[4] * b + 3.0f * c[6] * aa
-            + 2.0f * c[7] * a * b + c[8] * bb;
+        *da = c[1] + 2.0f * c[3] * a + c[4] * b + 3.0f * c[6] * a2
+            + 2.0f * c[7] * a * b + c[8] * b2 + 4.0f * c[10] * a3
+            + 3.0f * c[11] * a2 * b + 2.0f * c[12] * a * b2
+            + c[13] * b3 + 5.0f * c[15] * a4 + 4.0f * c[16] * a3 * b
+            + 3.0f * c[17] * a2 * b2 + 2.0f * c[18] * a * b3
+            + c[19] * b4;
     if (db)
-        *db = c[2] + c[4] * a + 2.0f * c[5] * b + c[7] * aa
-            + 2.0f * c[8] * a * b + 3.0f * c[9] * bb;
+        *db = c[2] + c[4] * a + 2.0f * c[5] * b + c[7] * a2
+            + 2.0f * c[8] * a * b + 3.0f * c[9] * b2 + c[11] * a3
+            + 2.0f * c[12] * a2 * b + 3.0f * c[13] * a * b2
+            + 4.0f * c[14] * b3 + c[16] * a4 + 2.0f * c[17] * a3 * b
+            + 3.0f * c[18] * a2 * b2 + 4.0f * c[19] * a * b3
+            + 5.0f * c[20] * b4;
 }
 
 static const float *kin_l_coeff(LegSide_e side)

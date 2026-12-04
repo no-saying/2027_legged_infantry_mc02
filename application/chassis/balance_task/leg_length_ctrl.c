@@ -68,7 +68,7 @@ float LegLengthCtrl_Update(LegLengthCtrl_t *ll, int side,
     }
 
     /* 注意: 这里不再因 leg->valid==0 而放弃控制。
-     * 腿长超出 0.167~0.330 时动力学拟合无效, 但正是要靠 PID 把腿拉回范围内,
+     * 腿长超出 0.125~0.330 时动力学拟合无效, 但正是要靠 PID 把腿拉回范围内,
      * 否则真机一旦越界就永久失去控制能力。 */
     pid_out = PIDCalculateWithDt(&ll->pid[side], leg->length, length_ref, dt);
 

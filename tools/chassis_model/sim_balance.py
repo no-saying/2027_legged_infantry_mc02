@@ -34,14 +34,26 @@ def build_xml(floor_z):
     t=t.replace('<worldbody>','<worldbody>\n    <geom name="floor" type="plane" size="10 10 0.1" pos="0 0 %.6f" friction="1 0.01 0.001" contype="1" conaffinity="1" />'%floor_z,1)
     open('/tmp/bal_scene.xml','w').write(t)
 
-KLR=np.array([-0.00671807375,-0.0036855168,0.226550121,0.000400447096,0.0014624749,-0.177698943,-1.42644728e-05,-8.02396084e-05,-0.00014252927,0.0626894645])
-KTR=np.array([-9.35354555,1.00406383,4.84117219,-0.000456937497,-0.00152311095,-2.59254326,1.62633522e-05,9.16280739e-05,0.000125551887,0.538006986])
-KLL=np.array([-0.0504386966,0.000252359862,0.288209011,6.53081346e-08,-0.00026355212,-0.207823954,1.05167993e-07,1.09410814e-07,6.81289684e-05,0.0689727225])
-KTL=np.array([-2.89687354,0.999398593,4.69854637,8.0794706e-07,0.000628764371,-2.56972388,-2.75175815e-07,-7.76033762e-07,-0.000162716915,0.545950363])
+def load_poly(name):
+    source = open('application/chassis/model/model_generated.c', encoding='utf-8').read()
+    match = re.search(rf'const float {name}\[21\] = \{{([^}}]+)\}};', source)
+    if not match:
+        raise RuntimeError(f'cannot find generated coefficients: {name}')
+    return np.fromstring(match.group(1), sep=',')
+
+KLR=load_poly('model_kin_l_right'); KTR=load_poly('model_kin_theta_right')
+KLL=load_poly('model_kin_l_left'); KTL=load_poly('model_kin_theta_left')
 def p2(c,a,b):
-    v=c[0]+c[1]*a+c[2]*b+c[3]*a*a+c[4]*a*b+c[5]*b*b+c[6]*a**3+c[7]*a*a*b+c[8]*a*b*b+c[9]*b**3
-    da=c[1]+2*c[3]*a+c[4]*b+3*c[6]*a*a+2*c[7]*a*b+c[8]*b*b
-    db=c[2]+c[4]*a+2*c[5]*b+c[7]*a*a+2*c[8]*a*b+3*c[9]*b*b
+    a2=a*a; a3=a2*a; a4=a3*a; a5=a4*a; b2=b*b; b3=b2*b; b4=b3*b; b5=b4*b
+    v=(c[0]+c[1]*a+c[2]*b+c[3]*a2+c[4]*a*b+c[5]*b2+c[6]*a3+c[7]*a2*b
+       +c[8]*a*b2+c[9]*b3+c[10]*a4+c[11]*a3*b+c[12]*a2*b2+c[13]*a*b3
+       +c[14]*b4+c[15]*a5+c[16]*a4*b+c[17]*a3*b2+c[18]*a2*b3+c[19]*a*b4+c[20]*b5)
+    da=(c[1]+2*c[3]*a+c[4]*b+3*c[6]*a2+2*c[7]*a*b+c[8]*b2+4*c[10]*a3
+        +3*c[11]*a2*b+2*c[12]*a*b2+c[13]*b3+5*c[15]*a4+4*c[16]*a3*b
+        +3*c[17]*a2*b2+2*c[18]*a*b3+c[19]*b4)
+    db=(c[2]+c[4]*a+2*c[5]*b+c[7]*a2+2*c[8]*a*b+3*c[9]*b2+c[11]*a3
+        +2*c[12]*a2*b+3*c[13]*a*b2+4*c[14]*b3+c[16]*a4+2*c[17]*a3*b
+        +3*c[18]*a2*b2+4*c[19]*a*b3+5*c[20]*b4)
     return v,da,db
 
 # 阶段1: floor=-999 求站立姿态

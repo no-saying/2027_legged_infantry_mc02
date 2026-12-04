@@ -98,9 +98,8 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
             if (s0 < LQR_SCHED_MIN) s0 = LQR_SCHED_MIN;
             if (s1 < LQR_SCHED_MIN) s1 = LQR_SCHED_MIN;
             LQRGain_Get(s0, s1, bc->K);
-            /* 平衡前馈用辨识表 (model_ud), 不用解析模型的 model->u_d:
-             * 解析模型的腿矩前馈约 1.88 N·m, 辨识值为 0.48 N·m, 差 4 倍,
-             * 会导致腿被持续向后推 (相当于 12.5° 的摆角偏置)。 */
+            /* 当前 LQRUd_Get() 读取 model_generated.c 的解析模型表。
+             * 实车辨识表尚未接入；该前馈未经实车验证，不应据此进行平衡测试。 */
             LQRUd_Get(s0, s1, bc->u_d);
         }
         /* 反馈增益缩放: 轮子行 0/1 与腿矩行 2/3 分开, 腿矩更保守 */

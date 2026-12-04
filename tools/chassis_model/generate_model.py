@@ -150,7 +150,10 @@ def design2d(a, b):
     a = np.asarray(a, dtype=float)
     b = np.asarray(b, dtype=float)
     return np.stack([np.ones_like(a), a, b, a * a, a * b, b * b,
-                     a ** 3, a * a * b, a * b * b, b ** 3], axis=1)
+                     a ** 3, a * a * b, a * b * b, b ** 3,
+                     a ** 4, a ** 3 * b, a * a * b * b, a * b ** 3, b ** 4,
+                     a ** 5, a ** 4 * b, a ** 3 * b * b, a * a * b ** 3,
+                     a * b ** 4, b ** 5], axis=1)
 
 
 def fit_poly2d(a, b, value):
@@ -160,7 +163,7 @@ def fit_poly2d(a, b, value):
 
 
 def model_matrices(p, l_l, l_r):
-    """PDF eq. (40)-(63). p is the parameter dict."""
+    """Lagrangian model eq. (40)-(63). p is the parameter dict."""
     m_b, i_b, i_zz = p['m_body'], p['i_body_pitch'], p['i_body_yaw']
     m_w, i_w = p['m_wheel'], p['i_wheel_axis']
     m_ll, m_lr = p['m_leg_l'], p['m_leg_r']
@@ -168,76 +171,75 @@ def model_matrices(p, l_l, l_r):
     l_c, phi_c = p['l_c'], p['phi_c']
     r_w, r_l = p['r_wheel'], p['r_half_track']
 
-    def sigma_eta(l, lb, lw):
-        s2 = 1.0 - ((lb * lb + l * l - lw * lw) ** 2) / (4.0 * lb * lb * l * l)
-        e2 = 1.0 - ((-lb * lb + l * l + lw * lw) ** 2) / (4.0 * l * l * lw * lw)
-        return float(np.sqrt(max(s2, 0.0))), float(np.sqrt(max(e2, 0.0)))
+    def sigma(l, lb, lw):
+        ratio = (lb * lb + l * l - lw * lw) / (2.0 * lb * l)
+        return float(np.sqrt(max(0.0, 1.0 - ratio * ratio)))
 
-    sl, el = sigma_eta(l_l, p['lb_l'], p['lw_l'])
-    sr, er = sigma_eta(l_r, p['lb_r'], p['lw_r'])
+    sl = sigma(l_l, p['lb_l'], p['lw_l'])
+    sr = sigma(l_r, p['lb_r'], p['lw_r'])
     lb_l, lw_l = p['lb_l'], p['lw_l']
     lb_r, lw_r = p['lb_r'], p['lw_r']
 
+    # ---- A_orig: 对称质量矩阵 M = ∂²T/∂Θ̇² (拉格朗日直接推导) ----
+    # Θ = [θ_wl, θ_wr, θ_ll, θ_lr, θ_b]; 行/列严格对称 (质量矩阵性质)。
+    # 注意: PDF 式(40)-(53) 的行序错位 (第3/4/5行是前进/俯仰/偏航),
+    # 腿摆方程整个缺失; 这里用动能直接推导, 修正该 bug。
+    cp = np.cos(phi_c)
     a = np.zeros((5, 5))
-    a[0, 0] = -(2 * i_w * l_l ** 2 + r_w ** 2 * lb_l ** 2 * m_ll
-                + r_w ** 2 * l_l ** 2 * m_ll + 2 * r_w ** 2 * l_l ** 2 * m_w
-                - r_w ** 2 * lw_l ** 2 * m_ll) / (2 * r_w * l_l)
-    a[0, 2] = (8 * i_ll * l_l ** 2 + lb_l ** 4 * m_ll - 3 * l_l ** 4 * m_ll
-               + lw_l ** 4 * m_ll + 2 * lb_l ** 2 * l_l ** 2 * m_ll
-               - 2 * lb_l ** 2 * lw_l ** 2 * m_ll + 2 * l_l ** 2 * lw_l ** 2 * m_ll
-               + 4 * lb_l * l_l ** 2 * lw_l * m_ll * sl * el) / (8 * l_l ** 2)
-    a[0, 3] = -lb_r * m_lr * (lb_l * sl - lw_l * el) * sr / 2.0
-    a[0, 4] = l_c * m_b * np.sin(phi_c) * (lb_l * sl - lw_l * el) / 2.0
-    a[1, 1] = -(2 * i_w * l_r ** 2 + r_w ** 2 * lb_r ** 2 * m_lr
-                + r_w ** 2 * l_r ** 2 * m_lr - r_w ** 2 * lw_r ** 2 * m_lr
-                + 2 * r_w ** 2 * l_r ** 2 * m_w) / (2 * r_w * l_r)
-    a[1, 2] = -lb_l * m_ll * (lb_r * sr - lw_r * er) * sl / 2.0
-    a[1, 3] = (8 * i_lr * l_r ** 2 + lb_r ** 4 * m_lr - 3 * l_r ** 4 * m_lr
-               + lw_r ** 4 * m_lr + 2 * lb_r ** 2 * l_r ** 2 * m_lr
-               - 2 * lb_r ** 2 * lw_r ** 2 * m_lr + 2 * l_r ** 2 * lw_r ** 2 * m_lr
-               + 4 * lb_r * l_r ** 2 * lw_r * m_lr * sr * er) / (8 * l_r ** 2)
-    a[1, 4] = l_c * m_b * np.sin(phi_c) * (lb_r * sr - lw_r * er) / 2.0
-    a[2, 0] = r_w * m_b / 2.0 + (i_w + r_w ** 2 * m_ll + r_w ** 2 * m_w) / r_w
-    a[2, 1] = r_w * m_b / 2.0 + (i_w + r_w ** 2 * m_lr + r_w ** 2 * m_w) / r_w
-    a[2, 2] = l_l * m_b / 2.0 + m_ll * (-lb_l ** 2 + l_l ** 2 + lw_l ** 2) / (2 * l_l)
-    a[2, 3] = l_r * m_b / 2.0 + m_lr * (-lb_r ** 2 + l_r ** 2 + lw_r ** 2) / (2 * l_r)
-    a[2, 4] = l_c * m_b * np.cos(phi_c)
-    a[3, 0] = -l_c * np.cos(phi_c) * (i_w + r_w ** 2 * m_ll + r_w ** 2 * m_w) / r_w
-    a[3, 1] = -l_c * np.cos(phi_c) * (i_w + r_w ** 2 * m_lr + r_w ** 2 * m_w) / r_w
-    a[3, 2] = -l_c * m_ll * np.cos(phi_c) * (-lb_l ** 2 + l_l ** 2 + lw_l ** 2) / (2 * l_l)
-    a[3, 3] = -l_c * m_lr * np.cos(phi_c) * (-lb_r ** 2 + l_r ** 2 + lw_r ** 2) / (2 * l_r)
-    a[3, 4] = m_b * l_c ** 2 * np.sin(phi_c) ** 2 + i_b
-    a[4, 0] = -(2 * i_w * r_l ** 2 + i_zz * r_w ** 2) / (2 * r_l * r_w)
-    a[4, 1] = (2 * i_w * r_l ** 2 + i_zz * r_w ** 2) / (2 * r_l * r_w)
-    a[4, 2] = -i_zz * l_l / (2 * r_l)
-    a[4, 3] = i_zz * l_r / (2 * r_l)
+    a[0, 0] = (r_w ** 2 * m_b / 4.0 + r_w ** 2 * m_ll + r_w ** 2 * m_w + i_w
+               + r_w ** 2 * i_zz / (4.0 * r_l ** 2))
+    a[0, 1] = r_w ** 2 * (r_l ** 2 * m_b - i_zz) / (4.0 * r_l ** 2)
+    a[0, 2] = r_w * (r_l ** 2 * (l_l ** 2 * m_b
+                                 + 2.0 * m_ll * (-lb_l ** 2 + l_l ** 2 + lw_l ** 2))
+                     + i_zz * l_l ** 2) / (4.0 * r_l ** 2 * l_l)
+    a[0, 3] = r_w * l_r * (r_l ** 2 * m_b - i_zz) / (4.0 * r_l ** 2)
+    a[0, 4] = r_w * l_c * m_b * cp / 2.0
+    a[1, 1] = (r_w ** 2 * m_b / 4.0 + r_w ** 2 * m_lr + r_w ** 2 * m_w + i_w
+               + r_w ** 2 * i_zz / (4.0 * r_l ** 2))
+    a[1, 2] = r_w * l_l * (r_l ** 2 * m_b - i_zz) / (4.0 * r_l ** 2)
+    a[1, 3] = r_w * (r_l ** 2 * (l_r ** 2 * m_b
+                                 + 2.0 * m_lr * (-lb_r ** 2 + l_r ** 2 + lw_r ** 2))
+                     + i_zz * l_r ** 2) / (4.0 * r_l ** 2 * l_r)
+    a[1, 4] = r_w * l_c * m_b * cp / 2.0
+    a[2, 2] = (i_ll + lb_l ** 2 * m_ll * sl ** 2 + l_l ** 2 * m_b / 4.0
+               + m_ll * (-lb_l ** 2 + l_l ** 2 + lw_l ** 2) ** 2 / (4.0 * l_l ** 2)
+               + i_zz * l_l ** 2 / (4.0 * r_l ** 2))
+    a[2, 3] = l_l * l_r * (r_l ** 2 * m_b - i_zz) / (4.0 * r_l ** 2)
+    a[2, 4] = l_c * l_l * m_b * cp / 2.0
+    a[3, 3] = (i_lr + lb_r ** 2 * m_lr * sr ** 2 + l_r ** 2 * m_b / 4.0
+               + m_lr * (-lb_r ** 2 + l_r ** 2 + lw_r ** 2) ** 2 / (4.0 * l_r ** 2)
+               + i_zz * l_r ** 2 / (4.0 * r_l ** 2))
+    a[3, 4] = l_c * l_r * m_b * cp / 2.0
+    a[4, 4] = i_b + l_c ** 2 * m_b
+    for i in range(5):
+        for j in range(i + 1, 5):
+            a[j, i] = a[i, j]
 
+    # ---- B_u: 执行器广义力 ----
+    # Twl: +θ_wl -θ_ll ; Twr: +θ_wr -θ_lr ; Tbl: +θ_ll -θ_b ; Tbr: +θ_lr -θ_b
     b_u = np.zeros((5, 4))
-    b_u[0, 0] = -(r_w + l_l) / r_w
-    b_u[0, 2] = 1.0
-    b_u[1, 1] = -(r_w + l_r) / r_w
-    b_u[1, 3] = 1.0
-    b_u[2, 0] = 1.0 / r_w
-    b_u[2, 1] = 1.0 / r_w
-    b_u[3, 0] = -l_c * np.cos(phi_c) / r_w
-    b_u[3, 1] = b_u[3, 0]
-    b_u[3, 2] = -1.0
-    b_u[3, 3] = -1.0
-    b_u[4, 0] = -r_l / r_w
-    b_u[4, 1] = r_l / r_w
+    b_u[0, 0] = 1.0
+    b_u[1, 1] = 1.0
+    b_u[2, 0] = -1.0
+    b_u[2, 2] = 1.0
+    b_u[3, 1] = -1.0
+    b_u[3, 3] = 1.0
+    b_u[4, 2] = -1.0
+    b_u[4, 3] = -1.0
 
+    # ---- B_x: 重力刚度 (列 = [θ_ll, θ_lr, θ_b]) ----
     b_x = np.zeros((5, 3))
-    b_x[0, 0] = 9.81 * (l_l ** 2 * m_b - lb_l ** 2 * m_ll + l_l ** 2 * m_lr
-                        + lw_l ** 2 * m_ll) / (2 * l_l)
-    b_x[1, 1] = 9.81 * (l_r ** 2 * m_b - lb_r ** 2 * m_lr + l_r ** 2 * m_ll
-                        + lw_r ** 2 * m_lr) / (2 * l_r)
-    b_x[3, 2] = 9.81 * l_c * m_b * np.cos(phi_c)
+    b_x[2, 0] = 9.81 * (l_l ** 2 * (m_b + m_lr)
+                        + m_ll * (-lb_l ** 2 + lw_l ** 2)) / (2.0 * l_l)
+    b_x[3, 1] = 9.81 * (l_r ** 2 * (m_b + m_ll)
+                        + m_lr * (-lb_r ** 2 + lw_r ** 2)) / (2.0 * l_r)
+    b_x[4, 2] = 9.81 * l_c * m_b * cp
 
-    bo1 = (9.81 * lb_l * sl * (m_b - m_ll + m_lr) / 2.0
-           - 9.81 * lw_l * el * (m_b + m_ll + m_lr) / 2.0)
-    bo2 = (9.81 * lb_r * sr * (m_b + m_ll - m_lr) / 2.0
-           - 9.81 * lw_r * er * (m_b + m_ll + m_lr) / 2.0)
-    b_offset = np.array([bo1, bo2, 0.0, 9.81 * l_c * m_b * np.sin(phi_c), 0.0])
+    # ---- B_offset: 重力常数 (腿行直接承载腿自重矩, 原 PDF 错塞进轮子行) ----
+    b_offset = np.zeros(5)
+    b_offset[2] = -9.81 * lb_l * m_ll * sl
+    b_offset[3] = -9.81 * lb_r * m_lr * sr
+    b_offset[4] = 9.81 * l_c * m_b * np.sin(phi_c)
 
     t_acc = np.zeros((5, 5))
     t_acc[0, 0] = r_w / 2.0
@@ -370,6 +372,11 @@ def main():
         kin[f'theta_{key}'], kin[f'err_theta_{key}'] = fit_poly2d(
             [s['front'] for s in arr], [s['rear'] for s in arr],
             [s['theta'] for s in arr])
+        if kin[f'err_l_{key}'] > 5.0e-4 or kin[f'err_theta_{key}'] > 5.0e-4:
+            raise RuntimeError(
+                f'{side}: kinematic fit exceeds tolerance '
+                f'(length={kin[f"err_l_{key}"]:.3g} m, '
+                f'theta={kin[f"err_theta_{key}"]:.3g} rad)')
         nominal = min(arr, key=lambda s: abs(s['l'] - l_mid) + 5.0 * abs(s['theta']))
         kin[f'front_nom_{key}'] = float(nominal['front'])
         kin[f'rear_nom_{key}'] = float(nominal['rear'])
@@ -469,10 +476,10 @@ def main():
         '',
         '/* poly3: value = c0 + c1*l + c2*l^2 + c3*l^3 */',
         '/* forward kinematics: l,theta = poly2d(front,rear), per physical side */',
-        'extern const float model_kin_l_right[10];',
-        'extern const float model_kin_theta_right[10];',
-        'extern const float model_kin_l_left[10];',
-        'extern const float model_kin_theta_left[10];',
+        'extern const float model_kin_l_right[21];',
+        'extern const float model_kin_theta_right[21];',
+        'extern const float model_kin_l_left[21];',
+        'extern const float model_kin_theta_left[21];',
         f'#define MODEL_KIN_FRONT_NOM_RIGHT {kin["front_nom_right"]:.9g}f',
         f'#define MODEL_KIN_REAR_NOM_RIGHT {kin["rear_nom_right"]:.9g}f',
         f'#define MODEL_KIN_L_NOM_RIGHT {kin["l_nom_right"]:.9g}f',
@@ -496,10 +503,10 @@ def main():
         '/* Generated by tools/chassis_model/generate_model.py. Do not edit. */',
         '#include "model_generated.h"',
         '',
-        'const float model_kin_l_right[10] = ' + carray(kin['l_right']) + ';',
-        'const float model_kin_theta_right[10] = ' + carray(kin['theta_right']) + ';',
-        'const float model_kin_l_left[10] = ' + carray(kin['l_left']) + ';',
-        'const float model_kin_theta_left[10] = ' + carray(kin['theta_left']) + ';',
+        'const float model_kin_l_right[21] = ' + carray(kin['l_right']) + ';',
+        'const float model_kin_theta_right[21] = ' + carray(kin['theta_right']) + ';',
+        'const float model_kin_l_left[21] = ' + carray(kin['l_left']) + ';',
+        'const float model_kin_theta_left[21] = ' + carray(kin['theta_left']) + ';',
         '',
         'const float model_poly3_lb[4] = ' + carray(poly_lb) + ';',
         'const float model_poly3_lw[4] = ' + carray(poly_lw) + ';',

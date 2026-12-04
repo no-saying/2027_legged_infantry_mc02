@@ -1,6 +1,6 @@
 /**
  * @file chassis_model.c
- * @brief PDF 式 (40)-(63) 的十维串联腿模型实现
+ * @brief 拉格朗日式 (40)-(63) 的十维串联腿模型实现
  *
  * 矩阵下标约定:
  *   Θ̈ = [θ̈_w,l, θ̈_w,r, θ̈_l,l, θ̈_l,r, θ̈_b]
@@ -139,11 +139,6 @@ static float sigma_of(float l, float lb, float lw)
     return sqrtf(fmaxf(0.0f, 1.0f - ratio * ratio));
 }
 
-static float eta_of(float l, float lb, float lw)
-{
-    float ratio = (-lb * lb + l * l + lw * lw) / (2.0f * l * lw);
-    return sqrtf(fmaxf(0.0f, 1.0f - ratio * ratio));
-}
 
 void ChassisModel_Init(void)
 {
@@ -170,7 +165,7 @@ int ChassisModel_Update(float leg_len_left, float leg_len_right)
     const float r_l = MODEL_R_HALF_TRACK;
 
     LegGeometry_t gl, gr;
-    float sl, el, sr, er;
+    float sl, sr;
     float l_l, l_r;
     float lb_l, lw_l, lb_r, lw_r;
     float i_ll, i_lr;
@@ -198,101 +193,88 @@ int ChassisModel_Update(float leg_len_left, float leg_len_right)
     i_lr = gr.ileg;
 
     sl = sigma_of(l_l, lb_l, lw_l);
-    el = eta_of(l_l, lb_l, lw_l);
     sr = sigma_of(l_r, lb_r, lw_r);
-    er = eta_of(l_r, lb_r, lw_r);
 
     memset(&model, 0, sizeof(model));
     model.leg_len[0] = l_l;
     model.leg_len[1] = l_r;
 
-    /* ---- A_orig, 式 (40)-(53) ---- */
-    model.a_orig[0][0] =
-        -(2.0f * i_w * l_l * l_l + r_w * r_w * lb_l * lb_l * m_ll
-          + r_w * r_w * l_l * l_l * m_ll + 2.0f * r_w * r_w * l_l * l_l * m_w
-          - r_w * r_w * lw_l * lw_l * m_ll) / (2.0f * r_w * l_l);
-    model.a_orig[0][2] =
-        (8.0f * i_ll * l_l * l_l + powf(lb_l, 4.0f) * m_ll
-         - 3.0f * powf(l_l, 4.0f) * m_ll + powf(lw_l, 4.0f) * m_ll
-         + 2.0f * lb_l * lb_l * l_l * l_l * m_ll
-         - 2.0f * lb_l * lb_l * lw_l * lw_l * m_ll
-         + 2.0f * l_l * l_l * lw_l * lw_l * m_ll
-         + 4.0f * lb_l * l_l * l_l * lw_l * m_ll * sl * el)
-        / (8.0f * l_l * l_l);
-    model.a_orig[0][3] = -lb_r * m_lr * (lb_l * sl - lw_l * el) * sr / 2.0f;
-    model.a_orig[0][4] = l_c * m_b * sinf(phi_c) * (lb_l * sl - lw_l * el) / 2.0f;
 
-    model.a_orig[1][1] =
-        -(2.0f * i_w * l_r * l_r + r_w * r_w * lb_r * lb_r * m_lr
-          + r_w * r_w * l_r * l_r * m_lr - r_w * r_w * lw_r * lw_r * m_lr
-          + 2.0f * r_w * r_w * l_r * l_r * m_w) / (2.0f * r_w * l_r);
-    model.a_orig[1][2] = -lb_l * m_ll * (lb_r * sr - lw_r * er) * sl / 2.0f;
-    model.a_orig[1][3] =
-        (8.0f * i_lr * l_r * l_r + powf(lb_r, 4.0f) * m_lr
-         - 3.0f * powf(l_r, 4.0f) * m_lr + powf(lw_r, 4.0f) * m_lr
-         + 2.0f * lb_r * lb_r * l_r * l_r * m_lr
-         - 2.0f * lb_r * lb_r * lw_r * lw_r * m_lr
-         + 2.0f * l_r * l_r * lw_r * lw_r * m_lr
-         + 4.0f * lb_r * l_r * l_r * lw_r * m_lr * sr * er)
-        / (8.0f * l_r * l_r);
-    model.a_orig[1][4] = l_c * m_b * sinf(phi_c) * (lb_r * sr - lw_r * er) / 2.0f;
+    /* ---- A_orig: 对称质量矩阵 M = ∂²T/∂Θ̇² (拉格朗日直接推导) ----
+     * Θ = [θ_wl, θ_wr, θ_ll, θ_lr, θ_b]; 行/列严格对称。
+     * 修正 PDF 式(40)-(53) 行序错位(第3/4/5行是前进/俯仰/偏航,
+     * 腿摆方程整个缺失)的 bug。 */
+    {
+        float cp = cosf(phi_c);
 
-    model.a_orig[2][0] = r_w * m_b / 2.0f
-        + (i_w + r_w * r_w * m_ll + r_w * r_w * m_w) / r_w;
-    model.a_orig[2][1] = r_w * m_b / 2.0f
-        + (i_w + r_w * r_w * m_lr + r_w * r_w * m_w) / r_w;
-    model.a_orig[2][2] = l_l * m_b / 2.0f
-        + m_ll * (-lb_l * lb_l + l_l * l_l + lw_l * lw_l) / (2.0f * l_l);
-    model.a_orig[2][3] = l_r * m_b / 2.0f
-        + m_lr * (-lb_r * lb_r + l_r * l_r + lw_r * lw_r) / (2.0f * l_r);
-    model.a_orig[2][4] = l_c * m_b * cosf(phi_c);
+        model.a_orig[0][0] = r_w * r_w * m_b / 4.0f + r_w * r_w * m_ll
+            + r_w * r_w * m_w + i_w + r_w * r_w * i_zz / (4.0f * r_l * r_l);
+        model.a_orig[0][1] = r_w * r_w * (r_l * r_l * m_b - i_zz)
+            / (4.0f * r_l * r_l);
+        model.a_orig[0][2] = r_w * (r_l * r_l * (l_l * l_l * m_b
+                                     + 2.0f * m_ll * (-lb_l * lb_l + l_l * l_l + lw_l * lw_l))
+                                     + i_zz * l_l * l_l) / (4.0f * r_l * r_l * l_l);
+        model.a_orig[0][3] = r_w * l_r * (r_l * r_l * m_b - i_zz)
+            / (4.0f * r_l * r_l);
+        model.a_orig[0][4] = r_w * l_c * m_b * cp / 2.0f;
 
-    model.a_orig[3][0] = -l_c * cosf(phi_c)
-        * (i_w + r_w * r_w * m_ll + r_w * r_w * m_w) / r_w;
-    model.a_orig[3][1] = -l_c * cosf(phi_c)
-        * (i_w + r_w * r_w * m_lr + r_w * r_w * m_w) / r_w;
-    model.a_orig[3][2] = -l_c * m_ll * cosf(phi_c)
-        * (-lb_l * lb_l + l_l * l_l + lw_l * lw_l) / (2.0f * l_l);
-    model.a_orig[3][3] = -l_c * m_lr * cosf(phi_c)
-        * (-lb_r * lb_r + l_r * l_r + lw_r * lw_r) / (2.0f * l_r);
-    model.a_orig[3][4] = m_b * l_c * l_c * sinf(phi_c) * sinf(phi_c) + i_b;
+        model.a_orig[1][1] = r_w * r_w * m_b / 4.0f + r_w * r_w * m_lr
+            + r_w * r_w * m_w + i_w + r_w * r_w * i_zz / (4.0f * r_l * r_l);
+        model.a_orig[1][2] = r_w * l_l * (r_l * r_l * m_b - i_zz)
+            / (4.0f * r_l * r_l);
+        model.a_orig[1][3] = r_w * (r_l * r_l * (l_r * l_r * m_b
+                                     + 2.0f * m_lr * (-lb_r * lb_r + l_r * l_r + lw_r * lw_r))
+                                     + i_zz * l_r * l_r) / (4.0f * r_l * r_l * l_r);
+        model.a_orig[1][4] = r_w * l_c * m_b * cp / 2.0f;
 
-    model.a_orig[4][0] = -(2.0f * i_w * r_l * r_l + i_zz * r_w * r_w)
-        / (2.0f * r_l * r_w);
-    model.a_orig[4][1] = (2.0f * i_w * r_l * r_l + i_zz * r_w * r_w)
-        / (2.0f * r_l * r_w);
-    model.a_orig[4][2] = -i_zz * l_l / (2.0f * r_l);
-    model.a_orig[4][3] = i_zz * l_r / (2.0f * r_l);
+        model.a_orig[2][2] = i_ll + lb_l * lb_l * m_ll * sl * sl
+            + l_l * l_l * m_b / 4.0f
+            + m_ll * (-lb_l * lb_l + l_l * l_l + lw_l * lw_l)
+              * (-lb_l * lb_l + l_l * l_l + lw_l * lw_l) / (4.0f * l_l * l_l)
+            + i_zz * l_l * l_l / (4.0f * r_l * r_l);
+        model.a_orig[2][3] = l_l * l_r * (r_l * r_l * m_b - i_zz)
+            / (4.0f * r_l * r_l);
+        model.a_orig[2][4] = l_c * l_l * m_b * cp / 2.0f;
 
-    /* ---- B_u, 式 (54) ---- */
-    model.b_u[0][0] = -(r_w + l_l) / r_w;
-    model.b_u[0][2] = 1.0f;
-    model.b_u[1][1] = -(r_w + l_r) / r_w;
-    model.b_u[1][3] = 1.0f;
-    model.b_u[2][0] = 1.0f / r_w;
-    model.b_u[2][1] = 1.0f / r_w;
-    model.b_u[3][0] = -l_c * cosf(phi_c) / r_w;
-    model.b_u[3][1] = model.b_u[3][0];
-    model.b_u[3][2] = -1.0f;
-    model.b_u[3][3] = -1.0f;
-    model.b_u[4][0] = -r_l / r_w;
-    model.b_u[4][1] = r_l / r_w;
+        model.a_orig[3][3] = i_lr + lb_r * lb_r * m_lr * sr * sr
+            + l_r * l_r * m_b / 4.0f
+            + m_lr * (-lb_r * lb_r + l_r * l_r + lw_r * lw_r)
+              * (-lb_r * lb_r + l_r * l_r + lw_r * lw_r) / (4.0f * l_r * l_r)
+            + i_zz * l_r * l_r / (4.0f * r_l * r_l);
+        model.a_orig[3][4] = l_c * l_r * m_b * cp / 2.0f;
 
-    /* ---- B_x, 式 (56) ---- */
-    model.b_x[0][0] = 9.81f * (l_l * l_l * m_b - lb_l * lb_l * m_ll
-                               + l_l * l_l * m_lr + lw_l * lw_l * m_ll)
+        model.a_orig[4][4] = i_b + l_c * l_c * m_b;
+
+        /* 对称填充下三角 */
+        for (i = 0; i < 5; i++)
+            for (j = i + 1; j < 5; j++)
+                model.a_orig[j][i] = model.a_orig[i][j];
+    }
+
+    /* ---- B_u: 执行器广义力 ----
+     * Twl: +θ_wl -θ_ll ; Twr: +θ_wr -θ_lr ; Tbl: +θ_ll -θ_b ; Tbr: +θ_lr -θ_b */
+    model.b_u[0][0] = 1.0f;
+    model.b_u[1][1] = 1.0f;
+    model.b_u[2][0] = -1.0f;
+    model.b_u[2][2] = 1.0f;
+    model.b_u[3][1] = -1.0f;
+    model.b_u[3][3] = 1.0f;
+    model.b_u[4][2] = -1.0f;
+    model.b_u[4][3] = -1.0f;
+
+    /* ---- B_x: 重力刚度 (列 = [θ_ll, θ_lr, θ_b]) ---- */
+    model.b_x[2][0] = 9.81f * (l_l * l_l * (m_b + m_lr)
+                               + m_ll * (-lb_l * lb_l + lw_l * lw_l))
         / (2.0f * l_l);
-    model.b_x[1][1] = 9.81f * (l_r * l_r * m_b - lb_r * lb_r * m_lr
-                               + l_r * l_r * m_ll + lw_r * lw_r * m_lr)
+    model.b_x[3][1] = 9.81f * (l_r * l_r * (m_b + m_ll)
+                               + m_lr * (-lb_r * lb_r + lw_r * lw_r))
         / (2.0f * l_r);
-    model.b_x[3][2] = 9.81f * l_c * m_b * cosf(phi_c);
+    model.b_x[4][2] = 9.81f * l_c * m_b * cosf(phi_c);
 
-    /* ---- B_offset, 式 (58)-(60) ---- */
-    model.b_offset[0] = 9.81f * lb_l * sl * (m_b - m_ll + m_lr) / 2.0f
-        - 9.81f * lw_l * el * (m_b + m_ll + m_lr) / 2.0f;
-    model.b_offset[1] = 9.81f * lb_r * sr * (m_b + m_ll - m_lr) / 2.0f
-        - 9.81f * lw_r * er * (m_b + m_ll + m_lr) / 2.0f;
-    model.b_offset[3] = 9.81f * l_c * m_b * sinf(phi_c);
+    /* ---- B_offset: 重力常数 (腿行直接承载腿自重矩) ---- */
+    model.b_offset[2] = -9.81f * lb_l * m_ll * sl;
+    model.b_offset[3] = -9.81f * lb_r * m_lr * sr;
+    model.b_offset[4] = 9.81f * l_c * m_b * sinf(phi_c);
 
     /* ---- T_acc, 式 (35) 在平衡点 ---- */
     model.t_acc[0][0] = r_w / 2.0f;

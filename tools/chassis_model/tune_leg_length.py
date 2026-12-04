@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """MuJoCo 里仿真腿长环调参 (架空, 无重力前馈, 解析雅可比)."""
-import numpy as np, mujoco, math, sys
+import numpy as np, mujoco, math, sys, re
 sys.path.insert(0, '.')
 from generate_model import build_kinematics, leg_stats
 
@@ -13,13 +13,24 @@ q_ref = np.array([3.83288538, 2.28721236, -2.45030296, 2.24642859])
 q0 = close(q_ref.copy(), np.zeros(len(pq)))
 
 # 左腿 = MJCF R: active[2]=thigh_R(front), active[3]=rocker_R1(rear)
-# 解析雅可比 (model_kin_l_left / theta_left)
-cl = [-0.0504386966,0.000252359862,0.288209011,6.53081346e-08,-0.00026355212,-0.207823954,1.05167993e-07,1.09410814e-07,6.81289684e-05,0.0689727225]
-ct = [-2.89687354,0.999398593,4.69854637,8.0794706e-07,0.000628764371,-2.56972388,-2.75175815e-07,-7.76033762e-07,-0.000162716915,0.545950363]
+def load_coeff(name):
+    source = open('application/chassis/model/model_generated.c', encoding='utf-8').read()
+    match = re.search(rf'const float {name}\[21\] = \{{([^}}]+)\}};', source)
+    if not match:
+        raise RuntimeError(f'cannot find generated coefficients: {name}')
+    return np.fromstring(match.group(1), sep=',')
+
+# 使用当前生成器的物理左腿拟合系数及其解析雅可比。
+cl = load_coeff('model_kin_l_left')
+ct = load_coeff('model_kin_theta_left')
 def poly2d_jac(c, a, b):
-    aa=a*a; bb=b*b
-    da = c[1]+2*c[3]*a+c[4]*b+3*c[6]*aa+2*c[7]*a*b+c[8]*bb
-    db = c[2]+c[4]*a+2*c[5]*b+c[7]*aa+2*c[8]*a*b+3*c[9]*bb
+    a2=a*a; a3=a2*a; a4=a3*a; b2=b*b; b3=b2*b; b4=b3*b
+    da = (c[1]+2*c[3]*a+c[4]*b+3*c[6]*a2+2*c[7]*a*b+c[8]*b2
+          +4*c[10]*a3+3*c[11]*a2*b+2*c[12]*a*b2+c[13]*b3
+          +5*c[15]*a4+4*c[16]*a3*b+3*c[17]*a2*b2+2*c[18]*a*b3+c[19]*b4)
+    db = (c[2]+c[4]*a+2*c[5]*b+c[7]*a2+2*c[8]*a*b+3*c[9]*b2
+          +c[11]*a3+2*c[12]*a2*b+3*c[13]*a*b2+4*c[14]*b3
+          +c[16]*a4+2*c[17]*a3*b+3*c[18]*a2*b2+4*c[19]*a*b3+5*c[20]*b4)
     return da, db
 
 def left_len():

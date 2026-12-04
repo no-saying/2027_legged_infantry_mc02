@@ -34,15 +34,15 @@ model_generated.h / model_generated.c / model_generated.json
 
 - `leg_kin_v3` 的原始 `cal_l/cal_sw` 常数**没有直接复用**：它的零点/坐标基准与当前 MJCF 不一致
   (驱动关节=0 时 L=0.0866，而当前 MJCF 髋-轮心距离为 0.105 m)。
-- 采用与 `leg_kin_v3` 相同的二维三次多项式形式，但用当前 MJCF 按**物理左右分别**重新拟合
-  `l(front,rear)`、`theta(front,rear)`（两侧主动关节零点不对称，不做镜像近似）。
-- 正常运动范围 **l = 0.167~0.330 m**；该范围内拟合误差：
-  - 右腿：长度 < 0.17 mm，角度 < 0.02°
-  - 左腿：同量级（生成脚本输出）
+- 用当前 MJCF 按**物理左右分别**拟合 `l(front,rear)`、`theta(front,rear)`，两侧主动关节零点
+  不对称，不做镜像近似。为覆盖 `l=0.125 m`，运动学由二维三次升为二维五次完全多项式。
+- 生成拟合范围 **l = 0.125~0.330 m**；当前采样点最大误差：右腿长度 0.13 mm、摆角
+  0.00039 rad；左腿长度 0.047 mm、摆角 0.000051 rad。生成脚本会在误差超过 0.5 mm 或
+  0.0005 rad 时中止。
 - 标定姿态 `l=0.330 m, theta=-90°` 在拟合范围内，正解误差 < 0.2 mm / 0.02°。
 - 输入关节角约定：**标定后的 MJCF 主动关节角**。实物 DM 电机角度先经
   `sense_algorithm/joint_calibration.c` 转换（标定点：l=0.330 m / theta=-90°）。
-- 逆解：名义点线性初值 + 4 次牛顿迭代；目标腿长限制在 0.167~0.330 m。
+- 逆解：名义点线性初值 + 4 次牛顿迭代；目标腿长限制在 0.125~0.330 m。
 - 力映射：`tau = J^T [F_l, M_theta]`，`J = d(l,theta)/d(q)`；关节力矩 -> 虚拟力用 `J^-T` 与
   `(L,sw) <-> (l,theta)` 的雅可比变换。
 
@@ -61,7 +61,8 @@ model_generated.h / model_generated.c / model_generated.json
 | l_c | 0.03412 m | base CoM 相对髋点 |
 | phi_c | 2.75707 rad | base CoM 方向(在髋点下方) |
 
-腿长相关量使用 poly3 拟合，系数见 `model_generated.h`。
+腿长相关质心/惯量使用 poly3 拟合；主动关节到虚拟腿状态使用二维五次拟合，系数见
+`model_generated.c`。
 
 ## 5. 生成与验证
 
@@ -70,7 +71,9 @@ python3 tools/chassis_model/generate_model.py
 ```
 
 - 输出 `model_generated.h/.c/.json`；修改 MJCF 或 `chassis_config.h` 后必须重新生成。
-- 生成脚本会检查 LQR 闭环谱半径 < 1；当前最大约 0.9982（腿长网格 0.167~0.330 m）。
+- 生成脚本会检查 LQR 闭环谱半径 < 1；当前最大约 0.99893（腿长网格 0.125~0.330 m）。
+- `A_orig` 使用拉格朗日对称质量矩阵，主机验证 `max|A-Aᵀ|=0`；当前开环不稳定实极点约
+  `+16.71`、`+24.29` rad/s。
 - 主机数值交叉验证：C 实现的 `A_L/B_L/U_d` 与 Python 模型一致(差异仅 float 舍入)；
   运动学正逆解往返误差 < 1e-5 rad；力映射往返一致。
 
@@ -80,9 +83,13 @@ python3 tools/chassis_model/generate_model.py
    `[N_l][N_r]` 双线性插值。
 2. **Q/R 为初始占位值** (`[100,10,100,10,500,20,500,20,2000,100]` / `0.5I`)，
    需按实车手感/稳定性重调。
-3. 腿长有效范围 **0.167~0.330 m**；超出后 `ChassisModel_Update` 会钳位。
+3. 腿长模型有效范围 **0.125~0.330 m**；超出后 `ChassisModel_Update` 会钳位。实车常用区间
+   仍建议保持在 0.167~0.330 m。
 4. DM 电机反馈角度到 CAD 主动关节角的零点/耦合标定见
    `sense_algorithm/joint_calibration.c`（标定点 2026-12-02）。
 5. 弹簧补偿、摩擦等未进入模型(文档也建议单独补偿)。
 6. 左右腿分别拟合：右腿(MJCF L)与左腿(MJCF R)的关节零点不同，镜像近似已在
    正常范围内验证，但仍建议再用第二个实测姿态交叉验证。
+7. 当前 MATURE 平衡环实际从 `model_generated.c` 读取解析模型生成的 K/u_d；`identify_lqr_table.py`
+   目前仅输出 `/tmp/id_table.npz`，尚未接入固件，而且当前平衡解出现约 8 N 的腿推力，不能支撑车体。
+   实车辨识表完成校验并接入前，生成的解析 K/u_d 不得用于实车平衡。
