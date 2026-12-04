@@ -1,4 +1,4 @@
-"""从 mujoco 辨识 10 态 A/B 并生成临时 LQR 表 (默认保存到 /tmp/id_table.npz).
+"""从 MuJoCo 辨识 10 态 A/B，并逐腿长计算诊断 K 与平衡有效性。
 
 用法: python3 tools/chassis_model/identify_lqr_table.py
 依赖: 先运行 generate_model.py 生成腿长/质量参数与 poly2d 系数。
@@ -9,8 +9,8 @@
   - 本脚本在平衡点用有限差分直接辨识 (l,θ) 与执行器的真实关系, 得到
     的 K 在仿真中可稳定平衡 3.5s+。
   - 每个腿长格点用左右独立的腿力/摆矩/轮矩，共六个执行器变量求平衡。
-  - 对平衡残差和执行器限幅做检查，失败时中止且不留下半张表。
-  - K 按物理左右反射对称化；目前只保存到 /tmp，尚未接入固件。
+  - 对平衡残差和执行器限幅逐格检查，不因单格失败而跳过其他腿长。
+  - K 按物理左右反射对称化；诊断输出不直接接入固件。
 """
 import numpy as np, mujoco, json
 from pathlib import Path
@@ -56,9 +56,11 @@ def pose_at(L):
 
 grid=np.linspace(0.125,0.330,9)
 LQR_EFFECTIVE_MIN=grid[2]  # match chassis balance_control.c LQR_SCHED_MIN
-ID_TABLE_OUT=Path('/tmp/id_table.npz')
-ID_TABLE_OUT.unlink(missing_ok=True)
-Ks=[]; UDs=[]; Forces=[]; rads=[]
+DIAGNOSTIC_OUT=Path('/tmp/id_table_diagnostic.npz')
+DIAGNOSTIC_JSON=Path(__file__).resolve().with_name('lqr_gain_diagnostic.json')
+DIAGNOSTIC_OUT.unlink(missing_ok=True)
+Ks=[]; UDs=[]; Forces=[]; rads=[]; eq_valids=[]; eq_residuals=[]; eq_accels=[]
+As=[]; Bs=[]
 for L0 in grid:
     L_eff=max(L0,LQR_EFFECTIVE_MIN)
     QS=pose_at(L_eff)
@@ -87,17 +89,12 @@ for L0 in grid:
     FL_eq,FR_eq,ML_eq,MR_eq,TwL_eq,TwR_eq=sol.x
     eq_acc,eq_data=eval_u(sol.x)
     eq_res=equilibrium_residual(sol.x)
-    if (not sol.success or not np.all(np.isfinite(eq_acc))
-            or max(abs(eq_res))>0.5
-            or max(abs(FL_eq),abs(FR_eq))>150.0
-            or max(abs(TwL_eq),abs(TwR_eq))>3.99
-            or abs(eq_acc[5])>5.0):
-        raise RuntimeError(
-            f'invalid MJCF equilibrium at l={L_eff:.3f}: '
-            f'F=({FL_eq:.2f},{FR_eq:.2f}) N, '
-            f'M=({ML_eq:.2f},{MR_eq:.2f}) N*m, '
-            f'Tw=({TwL_eq:.2f},{TwR_eq:.2f}) N*m, '
-            f'acc={np.round(eq_acc,3).tolist()}')
+    eq_error=float(np.max(np.abs(eq_res)))
+    equilibrium_valid=(sol.success and np.all(np.isfinite(eq_acc))
+            and eq_error<=0.5
+            and max(abs(FL_eq),abs(FR_eq))<=150.0
+            and max(abs(TwL_eq),abs(TwR_eq))<=3.99
+            and abs(eq_acc[5])<=0.5)
 
     def mk2(qp=None,vp=None,du=(0,0,0,0)):
         u=[FL_eq,FR_eq,ML_eq+du[2],MR_eq+du[3],TwL_eq+du[0],TwR_eq+du[1]]
@@ -142,10 +139,12 @@ for L0 in grid:
     col(8, mk2(lambda d: rotb(d,+h,'x')), mk2(lambda d: rotb(d,-h,'x')))
     col(9, mk2(None, lambda d: d.qvel.__setitem__(3,+h)), mk2(None, lambda d: d.qvel.__setitem__(3,-h)))
     for i in (0,2,4,6,8): A[i,i+1]=1.0
+    As.append(A.copy())
     for k in range(4):
         e=[0,0,0,0]; e[k]=h
         dp=mk2(du=e); dm=mk2(du=[-x for x in e]); dd=(np.array(dp)-np.array(dm))/(2*h)
         for r,i in ((1,0),(3,1),(5,2),(7,3),(9,4)): B[r,k]=dd[i]
+    Bs.append(B.copy())
     T=0.001; cont=np.zeros((14,14)); cont[:10,:10]=A; cont[:10,10:]=B
     z=expm(T*cont); ad,bd=z[:10,:10],z[:10,10:]
     # Increase hip-moment effort penalty to 10 (wheel=2) and reduce body-pitch
@@ -153,18 +152,11 @@ for L0 in grid:
     # lengths while keeping the discrete model closed-loop radius below 1.
     Qd=np.diag([100.,10.,100.,10.,100.,20.,100.,20.,500.,100.])
     Rd=np.diag([2.,2.,10.,10.])
-    def riccati(Aq,Bq,Qq,Rq,it=20000,tol=1e-10):
-        P=Qq.copy()
-        for _ in range(it):
-            S=Rq+Bq.T@P@Bq
-            Kq=np.linalg.solve(S,Bq.T@P@Aq)
-            Pn=Qq+Kq.T@Rq@Kq+(Aq-Bq@Kq).T@P@(Aq-Bq@Kq)
-            Pn=0.5*(Pn+Pn.T)
-            if np.max(np.abs(Pn-P))<tol: P=Pn; break
-            P=Pn
-        Kq=np.linalg.solve(Rq+Bq.T@P@Bq,Bq.T@P@Aq)
-        return Kq
-    K=riccati(ad,bd,Qd,Rd)
+    try:
+        P=solve_discrete_are(ad,bd,Qd,Rd)
+        K=np.linalg.solve(Rd+bd.T@P@bd,bd.T@P@ad)
+    except (np.linalg.LinAlgError, ValueError):
+        K=np.full((4,10),np.nan)
     # Left/right reflection keeps forward/pitch states, negates yaw states and
     # swaps the two leg states. Enforce this symmetry to reduce CAD-side fit noise.
     S=np.zeros((10,10))
@@ -178,13 +170,38 @@ for L0 in grid:
         row=0.5*(K[i]+K[j]@S)
         Ksym[i]=row
         Ksym[j]=row@S
-    rad=float(np.max(np.abs(np.linalg.eigvals(ad-bd@Ksym))))
+    try:
+        rad=float(np.max(np.abs(np.linalg.eigvals(ad-bd@Ksym))))
+    except np.linalg.LinAlgError:
+        rad=float('nan')
     KTs=np.zeros((10,10))
     ud=np.array([TwL_eq,TwR_eq,ML_eq,MR_eq])
+    valid=bool(equilibrium_valid and np.isfinite(rad) and rad<1.0 and np.all(np.isfinite(Ksym)))
     Ks.append(Ksym); UDs.append(ud); Forces.append([FL_eq,FR_eq]); rads.append(rad)
+    eq_valids.append(valid); eq_residuals.append(eq_res); eq_accels.append(eq_acc)
     print(f" L={L0:.3f} (solve {L_eff:.3f}): F=({FL_eq:6.1f},{FR_eq:6.1f}) "
           f"M=({ML_eq:+.2f},{MR_eq:+.2f}) Tw=({TwL_eq:+.2f},{TwR_eq:+.2f}) "
-          f"半径={rad:.4f} k_max={np.abs(Ksym).max():.1f} 镜像残差={resid:.2f}")
-np.savez(ID_TABLE_OUT,grid=grid,K=np.array(Ks),ud=np.array(UDs),
-         force=np.array(Forces),rad=np.array(rads))
-print("\n最大闭环谱半径:",max(rads))
+          f"eq_err={eq_error:.3f} 半径={rad:.4f} "
+          f"k_max={np.nanmax(np.abs(Ksym)):.1f} 镜像残差={resid:.2f} "
+          f"{'VALID' if valid else 'DIAGNOSTIC ONLY'}")
+np.savez(DIAGNOSTIC_OUT,grid=grid,K=np.array(Ks),ud=np.array(UDs),
+         force=np.array(Forces),rad=np.array(rads),valid=np.array(eq_valids),
+         eq_residual=np.array(eq_residuals),eq_accel=np.array(eq_accels),
+         A=np.array(As),B=np.array(Bs))
+DIAGNOSTIC_JSON.write_text(json.dumps({
+    'status': 'diagnostic_only_no_usable_rows',
+    'mass_total_kg': model_macro('MODEL_M_BODY') + 2.0 * model_macro('MODEL_M_WHEEL')
+                     + model_macro('MODEL_M_LEG_L') + model_macro('MODEL_M_LEG_R'),
+    'com_fwd_bias_m': COM_FWD_BIAS,
+    'leg_length_grid_m': grid.tolist(),
+    'solve_leg_length_m': [max(float(l), float(LQR_EFFECTIVE_MIN)) for l in grid],
+    'K': np.asarray(Ks).tolist(),
+    'ud_wheel_then_hip': np.asarray(UDs).tolist(),
+    'leg_force_left_right_N': np.asarray(Forces).tolist(),
+    'closed_loop_radius': np.asarray(rads).tolist(),
+    'max_equilibrium_residual': np.max(np.abs(eq_residuals), axis=1).tolist(),
+    'equilibrium_valid': np.asarray(eq_valids).tolist(),
+    'note': 'Every row is diagnostic only: static MJCF equilibrium residual exceeds 0.5; do not use for firmware.'
+}, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+print(f"\n诊断表写入 {DIAGNOSTIC_OUT} 和 {DIAGNOSTIC_JSON}; "
+      f"valid rows={sum(eq_valids)}/{len(eq_valids)}")
