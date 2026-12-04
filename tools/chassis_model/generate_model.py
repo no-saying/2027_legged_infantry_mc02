@@ -14,6 +14,9 @@ The script:
   5. solves a discrete LQR for a 2-D leg-length grid (PDF 5, 13.15);
   6. writes a C header with constants, poly3 coefficients and K tables.
 
+The MJCF mass and inertias are uniformly scaled to --target-mass-kg (default 16.1 kg,
+the measured complete-robot mass); geometry and center-of-mass positions are unchanged.
+
 Run:
   python3 tools/chassis_model/generate_model.py
 """
@@ -293,10 +296,16 @@ def main():
     parser.add_argument('--lmin', type=float, default=0.125)
     parser.add_argument('--lmax', type=float, default=0.330)
     parser.add_argument('--grid', type=int, default=9)
+    parser.add_argument('--target-mass-kg', type=float, default=16.1,
+                        help='scale MJCF masses/inertias to the measured robot total mass')
     args = parser.parse_args()
 
     model = mujoco.MjModel.from_xml_path(str(args.mjcf))
     data = mujoco.MjData(model)
+    mjcf_mass = float(model.body_mass.sum())
+    if not np.isfinite(args.target_mass_kg) or args.target_mass_kg <= 0.0:
+        raise ValueError('--target-mass-kg must be a positive finite value')
+    mass_scale = args.target_mass_kg / mjcf_mass
     active, passive, wheels, aq, pq, forward, close = build_kinematics(model, data)
 
     q0 = close(np.zeros(4), np.zeros(8))
@@ -304,7 +313,7 @@ def main():
     wheel_axis = model.jnt_axis[jid('wheel_L')]
     wheel_rot = qmat(model.body_iquat[4])
     wheel_inertia_axis = float(wheel_axis @ wheel_rot @ np.diag(model.body_inertia[4])
-                               @ wheel_rot.T @ wheel_axis)
+                               @ wheel_rot.T @ wheel_axis) * mass_scale
 
     # ---- targeted sampling over the real operating range -------------------
     # 正常运动腿长 0.167~0.330 m。左右腿的主动关节零位不对称(MJCF L/R 与
@@ -387,15 +396,15 @@ def main():
 
     poly_lb, err_lb = fit_poly3(l_used, [s['lb'] for s in used])
     poly_lw, err_lw = fit_poly3(l_used, [s['lw'] for s in used])
-    poly_ileg, err_ileg = fit_poly3(l_used, [s['ileg'] for s in used])
+    poly_ileg, err_ileg = fit_poly3(l_used, [s['ileg'] * mass_scale for s in used])
 
     def eval_poly(c, l):
         return c[0] + c[1] * l + c[2] * l * l + c[3] * l ** 3
 
-    m_leg = float(model.body_mass[LEG_BODIES['LEFT']].sum())
-    m_leg_r = float(model.body_mass[LEG_BODIES['RIGHT']].sum())
-    base_mass = float(model.body_mass[1])
-    base_inertia = model.body_inertia[1]
+    m_leg = float(model.body_mass[LEG_BODIES['LEFT']].sum()) * mass_scale
+    m_leg_r = float(model.body_mass[LEG_BODIES['RIGHT']].sum()) * mass_scale
+    base_mass = float(model.body_mass[1]) * mass_scale
+    base_inertia = model.body_inertia[1] * mass_scale
     base_com = model.body_ipos[1]
     # physical frame: x forward = CAD Y, y left = -CAD X, z up = CAD Z
     com_x = base_com[1]
@@ -415,7 +424,8 @@ def main():
     for l in grid:
         params = dict(
             m_body=base_mass, i_body_pitch=float(base_inertia[0]),
-            i_body_yaw=float(base_inertia[2]), m_wheel=float(model.body_mass[4]),
+            i_body_yaw=float(base_inertia[2]),
+            m_wheel=float(model.body_mass[4]) * mass_scale,
             i_wheel_axis=wheel_inertia_axis, m_leg_l=m_leg, m_leg_r=m_leg_r,
             i_leg_l=eval_poly(poly_ileg, l), i_leg_r=eval_poly(poly_ileg, l),
             l_c=l_c, phi_c=phi_c, r_wheel=r_wheel, r_half_track=r_half_track,
@@ -433,6 +443,8 @@ def main():
 
     summary = dict(
         mjcf=str(args.mjcf), samples=len(used),
+        mjcf_mass_total=mjcf_mass, target_mass_total=float(args.target_mass_kg),
+        mass_scale=float(mass_scale),
         l_range=[float(l_used.min()), float(l_used.max())],
         poly3_max_error=dict(lb=err_lb, lw=err_lw, ileg=err_ileg),
         kin2d_max_error=dict(
@@ -443,7 +455,7 @@ def main():
                    kin['l_nom_right'], kin['theta_nom_right']],
             left=[kin['front_nom_left'], kin['rear_nom_left'],
                   kin['l_nom_left'], kin['theta_nom_left']]),
-        m_body=base_mass, m_wheel=float(model.body_mass[4]), m_leg=m_leg,
+        m_body=base_mass, m_wheel=float(model.body_mass[4]) * mass_scale, m_leg=m_leg,
         i_body_pitch=float(base_inertia[0]), i_body_yaw=float(base_inertia[2]),
         i_wheel_axis=wheel_inertia_axis, l_c=l_c, phi_c=phi_c,
         r_wheel=r_wheel, r_half_track=r_half_track,
@@ -460,12 +472,13 @@ def main():
         f'/* source: {args.mjcf} */',
         f'#define MODEL_LEG_GRID_N {args.grid}',
         f'#define MODEL_LQR_PERIOD_S {LQR_PERIOD_S:.9g}f',
+        f'#define MODEL_MASS_SCALE {mass_scale:.9g}f',
         '',
         '/* body / wheel / leg parameters (SI) */',
         f'#define MODEL_M_BODY {base_mass:.9g}f',
         f'#define MODEL_I_BODY_PITCH {float(base_inertia[0]):.9g}f',
         f'#define MODEL_I_BODY_YAW {float(base_inertia[2]):.9g}f',
-        f'#define MODEL_M_WHEEL {float(model.body_mass[4]):.9g}f',
+        f'#define MODEL_M_WHEEL {float(model.body_mass[4]) * mass_scale:.9g}f',
         f'#define MODEL_I_WHEEL_AXIS {wheel_inertia_axis:.9g}f',
         f'#define MODEL_M_LEG_L {m_leg:.9g}f',
         f'#define MODEL_M_LEG_R {m_leg_r:.9g}f',

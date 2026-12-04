@@ -12,6 +12,7 @@
   - 当前结果尚未接入固件；若平衡解的腿推力远低于机体重力，不得作为运行表。
 """
 import numpy as np, mujoco, json
+from pathlib import Path
 from scipy.optimize import least_squares
 from scipy.linalg import expm, solve_discrete_are
 exec(open('tools/chassis_model/sim_balance.py').read().split("def run(")[0])
@@ -35,10 +36,12 @@ def rotb(d,ang,ax):
     d.qpos[3:7]= [c*qw-s*qx,c*qx+s*qw,c*qy-s*qz,c*qz+s*qy] if ax=='x' else [c*qw-s*qz,c*qx-s*qy,c*qy+s*qx,c*qz+s*qw]
 def pose_at(L):
     q=Q_STAND.copy()
+    theta_ref=-0.03/0.20  # chassis COM-forward compensation used by sim_balance.run()
     for side in ('R','L'):
         nm=('thigh_L','rocker_L1_joint') if side=='R' else ('thigh_R','rocker_R1_joint ')
         cl,ct=(KLR,KTR) if side=='R' else (KLL,KTL)
-        f=lambda v: np.array([p2(cl,v[0],v[1])[0]-L, p2(ct,v[0],v[1])[0]-0.0])
+        f=lambda v: np.array([p2(cl,v[0],v[1])[0]-L,
+                              p2(ct,v[0],v[1])[0]-theta_ref])
         q[jq(nm[0])],q[jq(nm[1])]=least_squares(f,[q[jq(nm[0])],q[jq(nm[1])]],xtol=1e-13,ftol=1e-13,gtol=1e-13).x
     q=close(q)
     # 调整基座高度, 让轮子刚好压在地面上 (1mm 预压)
@@ -48,6 +51,8 @@ def pose_at(L):
     return q
 
 grid=np.linspace(0.125,0.330,9)
+ID_TABLE_OUT=Path('/tmp/id_table.npz')
+ID_TABLE_OUT.unlink(missing_ok=True)
 Ks=[]; UDs=[]; rads=[]
 for L0 in grid:
     QS=pose_at(L0)
@@ -71,6 +76,18 @@ for L0 in grid:
         if vp: vp(d)
         apply_ctrl(d,F_eq,F_eq,M_eq+du[2],M_eq+du[3],Tw_eq+du[0],Tw_eq+du[1])
         mujoco.mj_forward(m,d); return acc5(d)
+    # Reject an equilibrium that only zeros forward/pitch/one-leg-length while
+    # leaving the two hip coordinates or vertical support accelerating. The old
+    # three-residual solve accepted such states and wrote unusable K/u_d rows.
+    eq_acc=np.asarray(mk2(),dtype=float)
+    if (not sol.success or not np.all(np.isfinite(eq_acc))
+            or abs(F_eq) > 200.0 or abs(Tw_eq) > 6.0
+            or max(abs(eq_acc[0]),abs(eq_acc[2]),abs(eq_acc[3]),
+                   abs(eq_acc[4]),abs(eq_acc[5]),abs(eq_acc[6])) > 5.0):
+        raise RuntimeError(
+            f'invalid MJCF equilibrium at l={L0:.3f}: '
+            f'F={F_eq:.2f} N, Tw={Tw_eq:.2f} N*m, '
+            f'acc={np.round(eq_acc,3).tolist()}')
     def pert(side,dth):
         def f_(d):
             q=d.qpos.copy()
@@ -122,5 +139,5 @@ for L0 in grid:
     KTs=np.zeros((10,10))
     Ks.append(Ksym); UDs.append([Tw_eq,Tw_eq,M_eq,M_eq]); rads.append(rad)
     print(f" L={L0:.3f}: F={F_eq:6.1f} M={M_eq:+.2f} Tw={Tw_eq:+.2f}  半径={rad:.4f}  k_max={np.abs(Ksym).max():.1f}  镜像残差={resid:.2f}")
-np.savez('/tmp/id_table.npz',grid=grid,K=np.array(Ks),ud=np.array(UDs),rad=np.array(rads))
+np.savez(ID_TABLE_OUT,grid=grid,K=np.array(Ks),ud=np.array(UDs),rad=np.array(rads))
 print("\n最大闭环谱半径:",max(rads))

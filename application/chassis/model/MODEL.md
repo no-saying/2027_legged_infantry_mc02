@@ -48,18 +48,22 @@ model_generated.h / model_generated.c / model_generated.json
 
 ## 4. 模型参数(由 MJCF 提取)
 
+MJCF 原始刚体总质量为 `16.42555 kg`；整车实测为 `16.1 kg`。生成器按比例 `0.9801804`
+缩放所有刚体质量和惯量，保留几何与质心位置。可用 `--target-mass-kg` 覆盖目标总质量。
+
 | 参数 | 值 | 来源 |
 |---|---:|---|
-| m_body | 13.481 kg | base_link |
-| I_body_pitch | 0.040247 kg·m² | base_link 绕 CAD X |
-| I_body_yaw | 0.022722 kg·m² | base_link 绕 CAD Z |
-| m_wheel | 0.748788 kg | wheel |
-| I_wheel_axis | 0.00193683 kg·m² | wheel 绕轮轴 |
-| m_leg | 0.723485 kg | 单腿 6 个 body 之和 |
+| m_body | 13.2138 kg | base_link，缩放后 |
+| I_body_pitch | 0.0394493 kg·m² | base_link 绕 CAD X，缩放后 |
+| I_body_yaw | 0.0222717 kg·m² | base_link 绕 CAD Z，缩放后 |
+| m_wheel | 0.733948 kg | wheel，缩放后 |
+| I_wheel_axis | 0.00189844 kg·m² | wheel 绕轮轴，缩放后 |
+| m_leg | 0.709146 kg | 单腿 6 个 body 之和，缩放后 |
 | R_wheel | 0.0735 m | wheel STL |
 | R_half_track | 0.2042 m | 两轮心横向距离一半 |
 | l_c | 0.03412 m | base CoM 相对髋点 |
 | phi_c | 2.75707 rad | base CoM 方向(在髋点下方) |
+| total_mass | 16.1 kg | 实车称重；MJCF 质量/惯量统一缩放 |
 
 腿长相关质心/惯量使用 poly3 拟合；主动关节到虚拟腿状态使用二维五次拟合，系数见
 `model_generated.c`。

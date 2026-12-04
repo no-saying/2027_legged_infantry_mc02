@@ -21,17 +21,32 @@ from scipy.optimize import least_squares
 from scipy.linalg import expm, solve_discrete_are
 
 SRC='/home/yeht/ZZU_LEG_CODE/model/mjcf/urdf总装_mujoco.xml'
+def model_macro(name):
+    header=open('application/chassis/model/model_generated.h',encoding='utf-8').read()
+    match=re.search(rf'#define {name} ([0-9.eE+-]+)f',header)
+    if not match: raise RuntimeError(f'cannot find generated model parameter: {name}')
+    return float(match.group(1))
+
+MASS_SCALE=model_macro('MODEL_MASS_SCALE')
+
 def build_xml(floor_z):
     t=open(SRC).read()
+    def scale_inertial(match):
+        mass=float(match.group(1))*MASS_SCALE
+        inertia=[float(v)*MASS_SCALE for v in match.group(2).split()]
+        return '<inertial mass="%.12g" fullinertia="%s"' % (
+            mass, ' '.join('%.12g' % v for v in inertia))
+    t=re.sub(r'<inertial mass="([^"]+)" fullinertia="([^"]+)"',
+             scale_inertial,t)
     t=t.replace('<option timestep="0.002" gravity="0 0 0" integrator="implicitfast" />',
                 '<option timestep="0.001" gravity="0 0 -9.81" integrator="implicitfast" />')
     t=t.replace('meshdir="../meshes"','meshdir="/home/yeht/ZZU_LEG_CODE/model/meshes"')
     t=t.replace('<body name="base_link">','<body name="base_link">\n      <freejoint name="base_free" />',1)
     t=t.replace('<geom contype="1" conaffinity="1" group="0" density="0" />',
                 '<geom contype="0" conaffinity="0" group="0" density="0" />')
-    t=re.sub(r'(<body name="wheel_L"[^>]*>)', r'\1\n            <geom type="sphere" size="0.0735" pos="0 0 0" contype="1" conaffinity="1" friction="1 0.01 0.001" />', t, count=1)
-    t=re.sub(r'(<body name="wheel_R"[^>]*>)', r'\1\n            <geom type="sphere" size="0.0735" pos="0 0 0" contype="1" conaffinity="1" friction="1 0.01 0.001" />', t, count=1)
-    t=t.replace('<worldbody>','<worldbody>\n    <geom name="floor" type="plane" size="10 10 0.1" pos="0 0 %.6f" friction="1 0.01 0.001" contype="1" conaffinity="1" />'%floor_z,1)
+    t=re.sub(r'(<body name="wheel_L"[^>]*>)', r'\1\n            <geom type="sphere" size="0.0735" pos="0 0 0" contype="1" conaffinity="1" friction="1 0.01 0.001" solref="0.003 1" solimp="0.95 0.99 0.001" />', t, count=1)
+    t=re.sub(r'(<body name="wheel_R"[^>]*>)', r'\1\n            <geom type="sphere" size="0.0735" pos="0 0 0" contype="1" conaffinity="1" friction="1 0.01 0.001" solref="0.003 1" solimp="0.95 0.99 0.001" />', t, count=1)
+    t=t.replace('<worldbody>','<worldbody>\n    <geom name="floor" type="plane" size="10 10 0.1" pos="0 0 %.6f" friction="1 0.01 0.001" contype="1" conaffinity="1" solref="0.003 1" solimp="0.95 0.99 0.001" />'%floor_z,1)
     open('/tmp/bal_scene.xml','w').write(t)
 
 def load_poly(name):
@@ -119,11 +134,19 @@ class PID:
         e=ref-meas; s.i=min(max(s.i+e*dt,-s.il),s.il); dv=(meas-s.p)/dt; s.p=meas
         return min(max(s.kp*e+s.ki*s.i-s.kd*dv,s.omn),s.omx)
 
-g=9.81; mb=13.481; ib=0.0402470005; izz=0.0227219949; mw=0.748788391; iw=0.00193682512
-mll=0.723485406; mlr=0.723485772; lc=0.0341173369; phic=2.75706945; Rl=0.20420019; Rw=0.0735000074
-poly_lb=[0.0899338453,0.0946760327,0.237623415,-0.0117040903]
-poly_lw=[0.127137667,0.0938347271,0.767891479,-0.580022617]
-poly_ileg=[0.00389926077,-0.0182292084,0.0862037167,-0.0540013062]
+def load_poly3(name):
+    source=open('application/chassis/model/model_generated.c',encoding='utf-8').read()
+    match=re.search(rf'const float {name}\[4\] = \{{([^}}]+)\}};',source)
+    if not match: raise RuntimeError(f'cannot find generated geometry fit: {name}')
+    return np.fromstring(match.group(1),sep=',')
+
+g=9.81; mb=model_macro('MODEL_M_BODY'); ib=model_macro('MODEL_I_BODY_PITCH')
+izz=model_macro('MODEL_I_BODY_YAW'); mw=model_macro('MODEL_M_WHEEL')
+iw=model_macro('MODEL_I_WHEEL_AXIS'); mll=model_macro('MODEL_M_LEG_L'); mlr=model_macro('MODEL_M_LEG_R')
+lc=model_macro('MODEL_L_C'); phic=model_macro('MODEL_PHI_C')
+Rl=model_macro('MODEL_R_HALF_TRACK'); Rw=model_macro('MODEL_R_WHEEL')
+poly_lb=load_poly3('model_poly3_lb'); poly_lw=load_poly3('model_poly3_lw')
+poly_ileg=load_poly3('model_poly3_ileg')
 def p3(c,x): return c[0]+c[1]*x+c[2]*x*x+c[3]*x*x*x
 def build_K(ll,Q,R):
     lr=ll; lb=p3(poly_lb,ll); lw=p3(poly_lw,ll); Il=max(p3(poly_ileg,ll),1e-5)
