@@ -1,0 +1,88 @@
+# chassis/model 说明
+
+本目录实现《串联腿机器人建模与控制开源文档》第一部分(第 3~8 节)的模型，数据来源为
+`ZZU_LEG_CODE/model/mjcf/urdf总装_mujoco.xml`，通过
+`tools/chassis_model/generate_model.py` 离线生成。
+
+## 1. 文件与数据流
+
+```
+MJCF (urdf总装_mujoco.xml)
+        │  generate_model.py: 闭链求解 + 腿长扫描 + poly3/poly2d 拟合 + LQR
+        ▼
+model_generated.h / model_generated.c / model_generated.json
+        │
+        ├── leg_kinematics.c   关节角 <-> (l, theta)，速度与力映射
+        ├── leg_geometry.c     l -> l_b, l_w, I_leg, phi_b, phi_w
+        ├── chassis_model.c    A_orig/B_u/B_x/B_offset -> A_L/B_L/U_d
+        └── lqr_gain.c         腿长调度的 K(4x10) 插值
+```
+
+## 2. 侧别约定(重要)
+
+**MJCF 的 L/R 与实物相反**：
+
+| 物理 | MJCF | 主动关节 | DM 电机 |
+|---|---|---|---|
+| 右 | `thigh_L`, `rocker_L1_joint` | 前/后 | RF ID2 / RR ID4 |
+| 左 | `thigh_R`, `rocker_R1_joint` | 前/后 | LF ID1 / LR ID3 |
+
+`leg_kinematics` 对外只暴露 `LEG_SIDE_LEFT / LEG_SIDE_RIGHT`(物理侧)。两侧使用
+**各自独立拟合**的多项式，不做镜像；生成脚本也按物理侧分别统计。
+
+## 3. 运动学
+
+- `leg_kin_v3` 的原始 `cal_l/cal_sw` 常数**没有直接复用**：它的零点/坐标基准与当前 MJCF 不一致
+  (驱动关节=0 时 L=0.0866，而当前 MJCF 髋-轮心距离为 0.105 m)。
+- 采用与 `leg_kin_v3` 相同的二维三次多项式形式，但用当前 MJCF 按**物理左右分别**重新拟合
+  `l(front,rear)`、`theta(front,rear)`（两侧主动关节零点不对称，不做镜像近似）。
+- 正常运动范围 **l = 0.167~0.330 m**；该范围内拟合误差：
+  - 右腿：长度 < 0.17 mm，角度 < 0.02°
+  - 左腿：同量级（生成脚本输出）
+- 标定姿态 `l=0.330 m, theta=-90°` 在拟合范围内，正解误差 < 0.2 mm / 0.02°。
+- 输入关节角约定：**标定后的 MJCF 主动关节角**。实物 DM 电机角度先经
+  `sense_algorithm/joint_calibration.c` 转换（标定点：l=0.330 m / theta=-90°）。
+- 逆解：名义点线性初值 + 4 次牛顿迭代；目标腿长限制在 0.167~0.330 m。
+- 力映射：`tau = J^T [F_l, M_theta]`，`J = d(l,theta)/d(q)`；关节力矩 -> 虚拟力用 `J^-T` 与
+  `(L,sw) <-> (l,theta)` 的雅可比变换。
+
+## 4. 模型参数(由 MJCF 提取)
+
+| 参数 | 值 | 来源 |
+|---|---:|---|
+| m_body | 13.481 kg | base_link |
+| I_body_pitch | 0.040247 kg·m² | base_link 绕 CAD X |
+| I_body_yaw | 0.022722 kg·m² | base_link 绕 CAD Z |
+| m_wheel | 0.748788 kg | wheel |
+| I_wheel_axis | 0.00193683 kg·m² | wheel 绕轮轴 |
+| m_leg | 0.723485 kg | 单腿 6 个 body 之和 |
+| R_wheel | 0.0735 m | wheel STL |
+| R_half_track | 0.2042 m | 两轮心横向距离一半 |
+| l_c | 0.03412 m | base CoM 相对髋点 |
+| phi_c | 2.75707 rad | base CoM 方向(在髋点下方) |
+
+腿长相关量使用 poly3 拟合，系数见 `model_generated.h`。
+
+## 5. 生成与验证
+
+```sh
+python3 tools/chassis_model/generate_model.py
+```
+
+- 输出 `model_generated.h/.c/.json`；修改 MJCF 或 `chassis_config.h` 后必须重新生成。
+- 生成脚本会检查 LQR 闭环谱半径 < 1；当前最大约 0.9982（腿长网格 0.167~0.330 m）。
+- 主机数值交叉验证：C 实现的 `A_L/B_L/U_d` 与 Python 模型一致(差异仅 float 舍入)；
+  运动学正逆解往返误差 < 1e-5 rad；力映射往返一致。
+
+## 6. 当前限制 / TODO
+
+1. **LQR 增益调度是一维(左右平均腿长)**；文档建议二维网格，后续可改为
+   `[N_l][N_r]` 双线性插值。
+2. **Q/R 为初始占位值** (`[100,10,100,10,500,20,500,20,2000,100]` / `0.5I`)，
+   需按实车手感/稳定性重调。
+3. 腿长有效范围 **0.167~0.330 m**；超出后 `ChassisModel_Update` 会钳位。
+4. DM 电机反馈角度到 CAD 主动关节角的零点/耦合标定见
+   `sense_algorithm/joint_calibration.c`（标定点 2026-12-02）。
+5. 弹簧补偿、摩擦等未进入模型(文档也建议单独补偿)。
+6. 左右腿分别拟合：右腿(MJCF L)与左腿(MJCF R)的关节零点不同，镜像近似已在
+   正常范围内验证，但仍建议再用第二个实测姿态交叉验证。

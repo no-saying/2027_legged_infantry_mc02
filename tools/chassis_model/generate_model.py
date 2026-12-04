@@ -1,0 +1,518 @@
+#!/usr/bin/env python3
+"""Generate application/chassis/model/model_generated.h from the MuJoCo model.
+
+Inputs:
+  - MJCF: /home/yeht/ZZU_LEG_CODE/model/mjcf/urdf总装_mujoco.xml
+  - PDF:  《串联腿机器人建模与控制开源文档》第 3~8 节
+
+The script:
+  1. solves the five-bar closures and sweeps the leg workspace;
+  2. computes leg composite mass/CoM/pitch inertia vs virtual leg length l;
+  3. fits poly3 for l_b(l), l_w(l), I_leg(l) (PDF 7.1);
+  4. assembles A_orig / B_u / B_x / B_offset (PDF 40-60), the 10-state
+     A_L/B_L and static feedforward U_d (PDF 36, 63);
+  5. solves a discrete LQR for a 2-D leg-length grid (PDF 5, 13.15);
+  6. writes a C header with constants, poly3 coefficients and K tables.
+
+Run:
+  python3 tools/chassis_model/generate_model.py
+"""
+import argparse
+import json
+import struct
+from pathlib import Path
+
+import numpy as np
+import mujoco
+from scipy.linalg import expm, solve_discrete_are
+from scipy.optimize import least_squares
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_MJCF = Path('/home/yeht/ZZU_LEG_CODE/model/mjcf/urdf总装_mujoco.xml')
+
+ACTIVE = ('thigh_L', 'rocker_L1_joint', 'thigh_R', 'rocker_R1_joint ')
+PASSIVE = ('knee_L', 'coupler_L1_join', 'rocker_L2_joint', 'coupler_L2_joint',
+           'knee_R', 'coupler_R1_joint', 'rocker_R2_joint', 'coupler_R2_joint')
+WHEELS = ('wheel_L', 'wheel_R')
+# IMPORTANT: the MJCF/Link names are mirrored relative to the real robot.
+#   MJCF *_L  == physical RIGHT leg   (motors 2/4, RF/RR)
+#   MJCF *_R  == physical LEFT  leg   (motors 1/3, LF/LR)
+# See ZZU_LEG_CODE/code/LINUXCODE/source/src/algorithms/slip_odometry.cpp.
+MJCF_SIDE = {'RIGHT': 'L', 'LEFT': 'R'}
+LEG_BODIES = {'RIGHT': [2, 3, 5, 6, 7, 8], 'LEFT': [9, 10, 12, 13, 14, 15]}
+
+# LQR weights (TODO: tune on hardware). State order:
+# [s, s_dot, phi, phi_dot, th_l, th_l_dot, th_r, th_r_dot, th_b, th_b_dot]
+LQR_Q = np.diag([100.0, 10.0, 100.0, 10.0, 500.0, 20.0, 500.0, 20.0, 2000.0, 100.0])
+# 输入顺序 [Twl, Twr, Tbl, Tbr]; 腿矩 R 放大到 10, 让 LQR 少用腿矩平衡俯仰、
+# 俯仰主要由轮子承担, 否则腿大幅摆动、轮子力矩拉满(曾损坏减速箱)。
+LQR_R = np.diag([0.5, 0.5, 10.0, 10.0])
+LQR_PERIOD_S = 0.001
+
+
+def qmat(quat):
+    mat = np.empty(9)
+    mujoco.mju_quat2Mat(mat, np.asarray(quat, dtype=np.float64))
+    return mat.reshape(3, 3)
+
+
+def build_kinematics(model, data):
+    jid = lambda name: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
+    active = np.array([jid(n) for n in ACTIVE])
+    passive = np.array([jid(n) for n in PASSIVE])
+    wheels = np.array([jid(n) for n in WHEELS])
+    aq = model.jnt_qposadr[active]
+    pq = model.jnt_qposadr[passive]
+    bodies = np.stack([model.eq_obj1id, model.eq_obj2id], axis=1).ravel()
+    anchors = model.eq_data[:, :6].reshape(8, 3)
+
+    def forward(q):
+        data.qpos[:] = q
+        mujoco.mj_kinematics(model, data)
+
+    def closure(q):
+        forward(q)
+        points = data.xpos[bodies] + np.einsum(
+            'nij,nj->ni', data.xmat[bodies].reshape(-1, 3, 3), anchors)
+        return (points[::2] - points[1::2]).ravel()
+
+    def close(coords, seed):
+        q = np.zeros(model.nq)
+        q[aq] = coords
+
+        def residual(value):
+            q[pq] = value
+            return closure(q)
+
+        sol = least_squares(residual, seed, xtol=1e-13, ftol=1e-13,
+                            gtol=1e-13, max_nfev=150)
+        q[pq] = sol.x
+        assert np.max(np.abs(closure(q))) < 1e-7
+        return q
+
+    return active, passive, wheels, aq, pq, forward, close
+
+
+def leg_stats(model, data, q, physical_side):
+    mjcf_side = MJCF_SIDE[physical_side]
+    hip_joint = 'thigh_L' if mjcf_side == 'L' else 'thigh_R'
+    wheel_joint = 'wheel_L' if mjcf_side == 'L' else 'wheel_R'
+    jid = lambda name: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
+    data.qpos[:] = q
+    mujoco.mj_kinematics(model, data)
+    hip = data.xanchor[jid(hip_joint)].copy()
+    wheel = data.xanchor[jid(wheel_joint)].copy()
+    ids = np.array(LEG_BODIES[physical_side])
+    mass = model.body_mass[ids].sum()
+    com = np.zeros(3)
+    for body in ids:
+        rot = data.xmat[body].reshape(3, 3)
+        com += model.body_mass[body] * (data.xpos[body] + rot @ model.body_ipos[body])
+    com /= mass
+    inertia_x = 0.0
+    for body in ids:
+        rot = data.xmat[body].reshape(3, 3)
+        inertial_rot = qmat(model.body_iquat[body])
+        inertia_world = inertial_rot @ np.diag(model.body_inertia[body]) @ inertial_rot.T
+        offset = data.xpos[body] + rot @ model.body_ipos[body] - com
+        inertia_x += inertia_world[0, 0] + model.body_mass[body] * (
+            offset[1] ** 2 + offset[2] ** 2)
+    delta = wheel - hip  # CAD: X lateral, Y forward, Z up
+    length = np.hypot(delta[1], delta[2])
+    # PDF 8.1: theta>0 = 腿向后摆 / 髋关节相对轮心前移
+    swing = np.arctan2(-delta[1], -delta[2])
+    com_from_hip = com - hip
+    com_from_wheel = com - wheel
+    lb = np.hypot(com_from_hip[1], com_from_hip[2])
+    lw = np.hypot(com_from_wheel[1], com_from_wheel[2])
+    q_front = float(data.qpos[model.jnt_qposadr[jid(hip_joint)]])
+    q_rear = float(data.qpos[model.jnt_qposadr[jid('rocker_L1_joint' if mjcf_side == 'L' else 'rocker_R1_joint ')]])
+    return dict(l=float(length), theta=float(swing), lb=float(lb),
+                lw=float(lw), ileg=float(inertia_x), front=q_front, rear=q_rear,
+                side=physical_side, com=com, hip=hip, wheel=wheel)
+
+
+def stl_radius(path):
+    raw = path.read_bytes()
+    count = struct.unpack('<I', raw[80:84])[0]
+    tris = np.frombuffer(raw[84:84 + count * 50], dtype=np.uint8).reshape(count, 50)
+    verts = np.frombuffer(tris[:, 12:48].tobytes(), dtype='<f4').reshape(-1, 3)
+    return float(np.max(np.hypot(verts[:, 0], verts[:, 1])))
+
+
+def fit_poly3(x, y):
+    descending = np.polyfit(np.asarray(x), np.asarray(y), 3)
+    error = np.max(np.abs(np.polyval(descending, x) - y))
+    return descending[::-1], float(error)
+
+
+def design2d(a, b):
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    return np.stack([np.ones_like(a), a, b, a * a, a * b, b * b,
+                     a ** 3, a * a * b, a * b * b, b ** 3], axis=1)
+
+
+def fit_poly2d(a, b, value):
+    coeff, *_ = np.linalg.lstsq(design2d(a, b), np.asarray(value, dtype=float), rcond=None)
+    error = np.max(np.abs(design2d(a, b) @ coeff - value))
+    return coeff, float(error)
+
+
+def model_matrices(p, l_l, l_r):
+    """PDF eq. (40)-(63). p is the parameter dict."""
+    m_b, i_b, i_zz = p['m_body'], p['i_body_pitch'], p['i_body_yaw']
+    m_w, i_w = p['m_wheel'], p['i_wheel_axis']
+    m_ll, m_lr = p['m_leg_l'], p['m_leg_r']
+    i_ll, i_lr = p['i_leg_l'], p['i_leg_r']
+    l_c, phi_c = p['l_c'], p['phi_c']
+    r_w, r_l = p['r_wheel'], p['r_half_track']
+
+    def sigma_eta(l, lb, lw):
+        s2 = 1.0 - ((lb * lb + l * l - lw * lw) ** 2) / (4.0 * lb * lb * l * l)
+        e2 = 1.0 - ((-lb * lb + l * l + lw * lw) ** 2) / (4.0 * l * l * lw * lw)
+        return float(np.sqrt(max(s2, 0.0))), float(np.sqrt(max(e2, 0.0)))
+
+    sl, el = sigma_eta(l_l, p['lb_l'], p['lw_l'])
+    sr, er = sigma_eta(l_r, p['lb_r'], p['lw_r'])
+    lb_l, lw_l = p['lb_l'], p['lw_l']
+    lb_r, lw_r = p['lb_r'], p['lw_r']
+
+    a = np.zeros((5, 5))
+    a[0, 0] = -(2 * i_w * l_l ** 2 + r_w ** 2 * lb_l ** 2 * m_ll
+                + r_w ** 2 * l_l ** 2 * m_ll + 2 * r_w ** 2 * l_l ** 2 * m_w
+                - r_w ** 2 * lw_l ** 2 * m_ll) / (2 * r_w * l_l)
+    a[0, 2] = (8 * i_ll * l_l ** 2 + lb_l ** 4 * m_ll - 3 * l_l ** 4 * m_ll
+               + lw_l ** 4 * m_ll + 2 * lb_l ** 2 * l_l ** 2 * m_ll
+               - 2 * lb_l ** 2 * lw_l ** 2 * m_ll + 2 * l_l ** 2 * lw_l ** 2 * m_ll
+               + 4 * lb_l * l_l ** 2 * lw_l * m_ll * sl * el) / (8 * l_l ** 2)
+    a[0, 3] = -lb_r * m_lr * (lb_l * sl - lw_l * el) * sr / 2.0
+    a[0, 4] = l_c * m_b * np.sin(phi_c) * (lb_l * sl - lw_l * el) / 2.0
+    a[1, 1] = -(2 * i_w * l_r ** 2 + r_w ** 2 * lb_r ** 2 * m_lr
+                + r_w ** 2 * l_r ** 2 * m_lr - r_w ** 2 * lw_r ** 2 * m_lr
+                + 2 * r_w ** 2 * l_r ** 2 * m_w) / (2 * r_w * l_r)
+    a[1, 2] = -lb_l * m_ll * (lb_r * sr - lw_r * er) * sl / 2.0
+    a[1, 3] = (8 * i_lr * l_r ** 2 + lb_r ** 4 * m_lr - 3 * l_r ** 4 * m_lr
+               + lw_r ** 4 * m_lr + 2 * lb_r ** 2 * l_r ** 2 * m_lr
+               - 2 * lb_r ** 2 * lw_r ** 2 * m_lr + 2 * l_r ** 2 * lw_r ** 2 * m_lr
+               + 4 * lb_r * l_r ** 2 * lw_r * m_lr * sr * er) / (8 * l_r ** 2)
+    a[1, 4] = l_c * m_b * np.sin(phi_c) * (lb_r * sr - lw_r * er) / 2.0
+    a[2, 0] = r_w * m_b / 2.0 + (i_w + r_w ** 2 * m_ll + r_w ** 2 * m_w) / r_w
+    a[2, 1] = r_w * m_b / 2.0 + (i_w + r_w ** 2 * m_lr + r_w ** 2 * m_w) / r_w
+    a[2, 2] = l_l * m_b / 2.0 + m_ll * (-lb_l ** 2 + l_l ** 2 + lw_l ** 2) / (2 * l_l)
+    a[2, 3] = l_r * m_b / 2.0 + m_lr * (-lb_r ** 2 + l_r ** 2 + lw_r ** 2) / (2 * l_r)
+    a[2, 4] = l_c * m_b * np.cos(phi_c)
+    a[3, 0] = -l_c * np.cos(phi_c) * (i_w + r_w ** 2 * m_ll + r_w ** 2 * m_w) / r_w
+    a[3, 1] = -l_c * np.cos(phi_c) * (i_w + r_w ** 2 * m_lr + r_w ** 2 * m_w) / r_w
+    a[3, 2] = -l_c * m_ll * np.cos(phi_c) * (-lb_l ** 2 + l_l ** 2 + lw_l ** 2) / (2 * l_l)
+    a[3, 3] = -l_c * m_lr * np.cos(phi_c) * (-lb_r ** 2 + l_r ** 2 + lw_r ** 2) / (2 * l_r)
+    a[3, 4] = m_b * l_c ** 2 * np.sin(phi_c) ** 2 + i_b
+    a[4, 0] = -(2 * i_w * r_l ** 2 + i_zz * r_w ** 2) / (2 * r_l * r_w)
+    a[4, 1] = (2 * i_w * r_l ** 2 + i_zz * r_w ** 2) / (2 * r_l * r_w)
+    a[4, 2] = -i_zz * l_l / (2 * r_l)
+    a[4, 3] = i_zz * l_r / (2 * r_l)
+
+    b_u = np.zeros((5, 4))
+    b_u[0, 0] = -(r_w + l_l) / r_w
+    b_u[0, 2] = 1.0
+    b_u[1, 1] = -(r_w + l_r) / r_w
+    b_u[1, 3] = 1.0
+    b_u[2, 0] = 1.0 / r_w
+    b_u[2, 1] = 1.0 / r_w
+    b_u[3, 0] = -l_c * np.cos(phi_c) / r_w
+    b_u[3, 1] = b_u[3, 0]
+    b_u[3, 2] = -1.0
+    b_u[3, 3] = -1.0
+    b_u[4, 0] = -r_l / r_w
+    b_u[4, 1] = r_l / r_w
+
+    b_x = np.zeros((5, 3))
+    b_x[0, 0] = 9.81 * (l_l ** 2 * m_b - lb_l ** 2 * m_ll + l_l ** 2 * m_lr
+                        + lw_l ** 2 * m_ll) / (2 * l_l)
+    b_x[1, 1] = 9.81 * (l_r ** 2 * m_b - lb_r ** 2 * m_lr + l_r ** 2 * m_ll
+                        + lw_r ** 2 * m_lr) / (2 * l_r)
+    b_x[3, 2] = 9.81 * l_c * m_b * np.cos(phi_c)
+
+    bo1 = (9.81 * lb_l * sl * (m_b - m_ll + m_lr) / 2.0
+           - 9.81 * lw_l * el * (m_b + m_ll + m_lr) / 2.0)
+    bo2 = (9.81 * lb_r * sr * (m_b + m_ll - m_lr) / 2.0
+           - 9.81 * lw_r * er * (m_b + m_ll + m_lr) / 2.0)
+    b_offset = np.array([bo1, bo2, 0.0, 9.81 * l_c * m_b * np.sin(phi_c), 0.0])
+
+    t_acc = np.zeros((5, 5))
+    t_acc[0, 0] = r_w / 2.0
+    t_acc[0, 1] = r_w / 2.0
+    t_acc[1, 0] = -r_w / (2 * r_l)
+    t_acc[1, 1] = r_w / (2 * r_l)
+    t_acc[1, 2] = -l_l / (2 * r_l)
+    t_acc[1, 3] = l_r / (2 * r_l)
+    t_acc[2, 2] = 1.0
+    t_acc[3, 3] = 1.0
+    t_acc[4, 4] = 1.0
+
+    m = t_acc @ np.linalg.inv(a)
+    b_acc = m @ b_u
+    a_stiff = m @ b_x
+
+    a10 = np.zeros((10, 10))
+    b10 = np.zeros((10, 4))
+    for row in (0, 2, 4, 6, 8):
+        a10[row, row + 1] = 1.0
+    for row, acc_row in ((1, 0), (3, 1), (5, 2), (7, 3), (9, 4)):
+        a10[row, [4, 6, 8]] = a_stiff[acc_row]
+        b10[row, :] = b_acc[acc_row]
+    u_d = np.linalg.lstsq(b_u, -b_offset, rcond=None)[0]
+    return a10, b10, u_d, a, b_u, b_x, b_offset
+
+
+def lqr_gain(a10, b10):
+    cont = np.zeros((14, 14))
+    cont[:10, :10] = a10
+    cont[:10, 10:] = b10
+    zoh = expm(LQR_PERIOD_S * cont)
+    ad, bd = zoh[:10, :10], zoh[:10, 10:]
+    p = solve_discrete_are(ad, bd, LQR_Q, LQR_R)
+    k = np.linalg.solve(LQR_R + bd.T @ p @ bd, bd.T @ p @ ad)
+    radius = float(np.max(np.abs(np.linalg.eigvals(ad - bd @ k))))
+    return k, radius
+
+
+def carray(values, fmt='.9g'):
+    if isinstance(values, (list, tuple, np.ndarray)):
+        return '{' + ', '.join(carray(v, fmt) for v in values) + '}'
+    return format(float(values), fmt)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--mjcf', type=Path, default=DEFAULT_MJCF)
+    parser.add_argument('--out', type=Path,
+                        default=ROOT / 'application/chassis/model/model_generated.h')
+    parser.add_argument('--lmin', type=float, default=0.125)
+    parser.add_argument('--lmax', type=float, default=0.330)
+    parser.add_argument('--grid', type=int, default=9)
+    args = parser.parse_args()
+
+    model = mujoco.MjModel.from_xml_path(str(args.mjcf))
+    data = mujoco.MjData(model)
+    active, passive, wheels, aq, pq, forward, close = build_kinematics(model, data)
+
+    q0 = close(np.zeros(4), np.zeros(8))
+    jid = lambda name: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
+    wheel_axis = model.jnt_axis[jid('wheel_L')]
+    wheel_rot = qmat(model.body_iquat[4])
+    wheel_inertia_axis = float(wheel_axis @ wheel_rot @ np.diag(model.body_inertia[4])
+                               @ wheel_rot.T @ wheel_axis)
+
+    # ---- targeted sampling over the real operating range -------------------
+    # 正常运动腿长 0.167~0.330 m。左右腿的主动关节零位不对称(MJCF L/R 与
+    # 实物相反, 且 CAD 两侧零点不同), 因此分别对物理右(MJCF L)和
+    # 物理左(MJCF R)反解/拟合, 不做镜像假设。
+    q_cal = close(np.array([3.83288538, 2.28721236, -2.45030296, 2.24642859]),
+                  np.zeros(8))
+    active_pair = {'RIGHT': (0, 1), 'LEFT': (2, 3)}
+    state = {
+        'RIGHT': dict(v=np.array([3.83288538, 2.28721236]), p=q_cal[pq].copy()),
+        'LEFT':  dict(v=np.array([-2.45030296, 2.24642859]), p=q_cal[pq].copy()),
+    }
+    samples = {'RIGHT': [], 'LEFT': []}
+
+    def eval_leg(side, v, passive_seed):
+        i, j = active_pair[side]
+        active = np.zeros(4)
+        active[i], active[j] = v[0], v[1]
+        q = close(active, passive_seed)
+        return q, leg_stats(model, data, q, side)
+
+    def solve_target(side, target_l, target_theta):
+        st0 = state[side]
+        def residual(v):
+            _, st = eval_leg(side, v, st0['p'])
+            return np.array([st['l'] - target_l, st['theta'] - target_theta])
+
+        try:
+            sol = least_squares(residual, st0['v'], xtol=1e-10, ftol=1e-10,
+                                gtol=1e-10, max_nfev=60)
+            q, st = eval_leg(side, sol.x, st0['p'])
+        except (AssertionError, ValueError, RuntimeError):
+            return None
+        if (sol.success and abs(st['l'] - target_l) < 2e-4
+                and abs(st['theta'] - target_theta) < 2e-3):
+            st0['v'] = sol.x.copy()
+            st0['p'] = q[pq].copy()
+            return st
+        return None
+
+    for side in ('RIGHT', 'LEFT'):
+        for target_l in np.linspace(args.lmax, args.lmin, 10):
+            for target_theta in np.linspace(-1.2, 1.2, 9):
+                st = solve_target(side, target_l, target_theta)
+                if st is not None:
+                    samples[side].append(st)
+        for target_theta in (-np.pi / 2, 0.0, np.pi / 2):
+            st = solve_target(side, args.lmax, target_theta)
+            if st is not None:
+                samples[side].append(st)
+
+    for side in ('RIGHT', 'LEFT'):
+        if len(samples[side]) < 20:
+            raise RuntimeError(f'targeted sampling failed for {side}')
+    used = samples['RIGHT'] + samples['LEFT']
+    l_used = np.array([s['l'] for s in used])
+
+    kin = {}
+    l_mid = 0.5 * (args.lmin + args.lmax)
+    for side, key in (('RIGHT', 'right'), ('LEFT', 'left')):
+        arr = samples[side]
+        kin[f'l_{key}'], kin[f'err_l_{key}'] = fit_poly2d(
+            [s['front'] for s in arr], [s['rear'] for s in arr],
+            [s['l'] for s in arr])
+        kin[f'theta_{key}'], kin[f'err_theta_{key}'] = fit_poly2d(
+            [s['front'] for s in arr], [s['rear'] for s in arr],
+            [s['theta'] for s in arr])
+        nominal = min(arr, key=lambda s: abs(s['l'] - l_mid) + 5.0 * abs(s['theta']))
+        kin[f'front_nom_{key}'] = float(nominal['front'])
+        kin[f'rear_nom_{key}'] = float(nominal['rear'])
+        kin[f'l_nom_{key}'] = float(nominal['l'])
+        kin[f'theta_nom_{key}'] = float(nominal['theta'])
+        print(f'{side}: kin max err l={kin[f"err_l_{key}"]:.2e} '
+              f'theta={kin[f"err_theta_{key}"]:.2e}')
+
+    poly_lb, err_lb = fit_poly3(l_used, [s['lb'] for s in used])
+    poly_lw, err_lw = fit_poly3(l_used, [s['lw'] for s in used])
+    poly_ileg, err_ileg = fit_poly3(l_used, [s['ileg'] for s in used])
+
+    def eval_poly(c, l):
+        return c[0] + c[1] * l + c[2] * l * l + c[3] * l ** 3
+
+    m_leg = float(model.body_mass[LEG_BODIES['LEFT']].sum())
+    m_leg_r = float(model.body_mass[LEG_BODIES['RIGHT']].sum())
+    base_mass = float(model.body_mass[1])
+    base_inertia = model.body_inertia[1]
+    base_com = model.body_ipos[1]
+    # physical frame: x forward = CAD Y, y left = -CAD X, z up = CAD Z
+    com_x = base_com[1]
+    com_z = base_com[2]
+    l_c = float(np.hypot(com_x, com_z))
+    phi_c = float(np.arctan2(com_x, com_z))
+    r_wheel = stl_radius(Path(args.mjcf).parent.parent / 'meshes' / 'wheel_L.STL')
+    forward(close(np.zeros(4), np.zeros(8)))
+    wheel_centers = data.xanchor[wheels]
+    r_half_track = float(abs(wheel_centers[1][0] - wheel_centers[0][0]) / 2.0)
+
+    # leg-length grid and LQR tables (symmetric legs; TODO: 2-D grid)
+    grid = np.linspace(args.lmin, args.lmax, args.grid)
+    gains = []
+    uds = []
+    radii = []
+    for l in grid:
+        params = dict(
+            m_body=base_mass, i_body_pitch=float(base_inertia[0]),
+            i_body_yaw=float(base_inertia[2]), m_wheel=float(model.body_mass[4]),
+            i_wheel_axis=wheel_inertia_axis, m_leg_l=m_leg, m_leg_r=m_leg_r,
+            i_leg_l=eval_poly(poly_ileg, l), i_leg_r=eval_poly(poly_ileg, l),
+            l_c=l_c, phi_c=phi_c, r_wheel=r_wheel, r_half_track=r_half_track,
+            lb_l=eval_poly(poly_lb, l), lw_l=eval_poly(poly_lw, l),
+            lb_r=eval_poly(poly_lb, l), lw_r=eval_poly(poly_lw, l))
+        a10, b10, ud, *_ = model_matrices(params, l, l)
+        k, radius = lqr_gain(a10, b10)
+        gains.append(k)
+        uds.append(ud)
+        radii.append(radius)
+    if max(radii) >= 1.0:
+        raise RuntimeError(f'LQR unstable, max radius {max(radii)}')
+    gains = np.array(gains)
+    uds = np.array(uds)
+
+    summary = dict(
+        mjcf=str(args.mjcf), samples=len(used),
+        l_range=[float(l_used.min()), float(l_used.max())],
+        poly3_max_error=dict(lb=err_lb, lw=err_lw, ileg=err_ileg),
+        kin2d_max_error=dict(
+            right=[kin['err_l_right'], kin['err_theta_right']],
+            left=[kin['err_l_left'], kin['err_theta_left']]),
+        kin_nominal=dict(
+            right=[kin['front_nom_right'], kin['rear_nom_right'],
+                   kin['l_nom_right'], kin['theta_nom_right']],
+            left=[kin['front_nom_left'], kin['rear_nom_left'],
+                  kin['l_nom_left'], kin['theta_nom_left']]),
+        m_body=base_mass, m_wheel=float(model.body_mass[4]), m_leg=m_leg,
+        i_body_pitch=float(base_inertia[0]), i_body_yaw=float(base_inertia[2]),
+        i_wheel_axis=wheel_inertia_axis, l_c=l_c, phi_c=phi_c,
+        r_wheel=r_wheel, r_half_track=r_half_track,
+        lqr_radius_max=float(max(radii)), grid=list(grid),
+        k_max=float(np.max(np.abs(gains))))
+    summary_path = Path(args.out).with_suffix('.json')
+    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n')
+
+    header = [
+        '/* Generated by tools/chassis_model/generate_model.py. Do not edit. */',
+        '#ifndef MODEL_GENERATED_H',
+        '#define MODEL_GENERATED_H',
+        '',
+        f'/* source: {args.mjcf} */',
+        f'#define MODEL_LEG_GRID_N {args.grid}',
+        f'#define MODEL_LQR_PERIOD_S {LQR_PERIOD_S:.9g}f',
+        '',
+        '/* body / wheel / leg parameters (SI) */',
+        f'#define MODEL_M_BODY {base_mass:.9g}f',
+        f'#define MODEL_I_BODY_PITCH {float(base_inertia[0]):.9g}f',
+        f'#define MODEL_I_BODY_YAW {float(base_inertia[2]):.9g}f',
+        f'#define MODEL_M_WHEEL {float(model.body_mass[4]):.9g}f',
+        f'#define MODEL_I_WHEEL_AXIS {wheel_inertia_axis:.9g}f',
+        f'#define MODEL_M_LEG_L {m_leg:.9g}f',
+        f'#define MODEL_M_LEG_R {m_leg_r:.9g}f',
+        f'#define MODEL_L_C {l_c:.9g}f',
+        f'#define MODEL_PHI_C {phi_c:.9g}f',
+        f'#define MODEL_R_WHEEL {r_wheel:.9g}f',
+        f'#define MODEL_R_HALF_TRACK {r_half_track:.9g}f',
+        '',
+        '/* poly3: value = c0 + c1*l + c2*l^2 + c3*l^3 */',
+        '/* forward kinematics: l,theta = poly2d(front,rear), per physical side */',
+        'extern const float model_kin_l_right[10];',
+        'extern const float model_kin_theta_right[10];',
+        'extern const float model_kin_l_left[10];',
+        'extern const float model_kin_theta_left[10];',
+        f'#define MODEL_KIN_FRONT_NOM_RIGHT {kin["front_nom_right"]:.9g}f',
+        f'#define MODEL_KIN_REAR_NOM_RIGHT {kin["rear_nom_right"]:.9g}f',
+        f'#define MODEL_KIN_L_NOM_RIGHT {kin["l_nom_right"]:.9g}f',
+        f'#define MODEL_KIN_THETA_NOM_RIGHT {kin["theta_nom_right"]:.9g}f',
+        f'#define MODEL_KIN_FRONT_NOM_LEFT {kin["front_nom_left"]:.9g}f',
+        f'#define MODEL_KIN_REAR_NOM_LEFT {kin["rear_nom_left"]:.9g}f',
+        f'#define MODEL_KIN_L_NOM_LEFT {kin["l_nom_left"]:.9g}f',
+        f'#define MODEL_KIN_THETA_NOM_LEFT {kin["theta_nom_left"]:.9g}f',
+        '',
+        'extern const float model_poly3_lb[4];',
+        'extern const float model_poly3_lw[4];',
+        'extern const float model_poly3_ileg[4];',
+        '',
+        'extern const float model_leg_grid[MODEL_LEG_GRID_N];',
+        'extern const float model_ud[MODEL_LEG_GRID_N][4];',
+        'extern const float model_lqr_K[MODEL_LEG_GRID_N][4][10];',
+        '',
+        '#endif /* MODEL_GENERATED_H */',
+        '']
+    source = [
+        '/* Generated by tools/chassis_model/generate_model.py. Do not edit. */',
+        '#include "model_generated.h"',
+        '',
+        'const float model_kin_l_right[10] = ' + carray(kin['l_right']) + ';',
+        'const float model_kin_theta_right[10] = ' + carray(kin['theta_right']) + ';',
+        'const float model_kin_l_left[10] = ' + carray(kin['l_left']) + ';',
+        'const float model_kin_theta_left[10] = ' + carray(kin['theta_left']) + ';',
+        '',
+        'const float model_poly3_lb[4] = ' + carray(poly_lb) + ';',
+        'const float model_poly3_lw[4] = ' + carray(poly_lw) + ';',
+        'const float model_poly3_ileg[4] = ' + carray(poly_ileg) + ';',
+        '',
+        'const float model_leg_grid[MODEL_LEG_GRID_N] = ' + carray(grid) + ';',
+        'const float model_ud[MODEL_LEG_GRID_N][4] = ' + carray(uds) + ';',
+        'const float model_lqr_K[MODEL_LEG_GRID_N][4][10] = ' + carray(gains) + ';',
+        '']
+    Path(args.out).write_text('\n'.join(header))
+    Path(args.out).with_suffix('.c').write_text('\n'.join(source))
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+
+
+if __name__ == '__main__':
+    main()

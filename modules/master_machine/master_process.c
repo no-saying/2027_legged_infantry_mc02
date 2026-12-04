@@ -1,0 +1,606 @@
+/**
+ * @file master_process.c
+ * @brief 上位机 USB 通信（VCP）
+ *
+ * 简化版:
+ *   - 只保留 USB 接收/发送，去掉 RFID、语音、BMI 诊断等依赖；
+ *   - CHASSIS_BOARD: 接收 "vx,az\n"，发送 S/L/D/IMU 遥测行；
+ *   - GIMBAL_BOARD: 接收 "yaw,pitch[,fire]\n"，发送 GIM/ VIS 行；
+ *   - ONE_BOARD 按底盘格式处理。
+ */
+#include "master_process.h"
+#include "robot_def.h"
+#include "main.h"
+#include "chassis.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define HOST_COMMAND_LINE_MAX 128U
+#define HOST_RX_BUFFER_SIZE   256U
+#define HOST_TX_BUFFER_SIZE   768U
+#define HOST_COMMAND_TIMEOUT_MS 500U
+#define HOST_SEND_PERIOD_MS    20U
+
+static Vision_Recv_s recv_data;
+static Vision_Send_s send_data;
+static Vision_Refree_Send_s send_data_refree;
+static Nav_Recv_s recv_data_nav;
+static void (*vision_application_callback)(void);
+
+static uint8_t *vis_recv_buff;
+static uint8_t host_rx_buffer[HOST_RX_BUFFER_SIZE];
+static volatile uint16_t host_rx_head;
+static volatile uint16_t host_rx_tail;
+static volatile uint8_t host_rx_overflow;
+
+static char host_command_line[HOST_COMMAND_LINE_MAX];
+static uint8_t host_command_length;
+static uint8_t host_command_discarding;
+static uint8_t host_command_valid;
+static uint8_t host_navigation_mode;
+static uint32_t host_last_command_ms;
+static uint32_t host_last_send_ms;
+static uint8_t host_vofa_mode = 1U; /* 默认 VOFA+ FireWater 输出; V,0 退回文本 */
+
+static int32_t HostToMilli(float value)
+{
+    float scaled;
+    if (!isfinite(value))
+        return 0;
+    scaled = value * 1000.0f;
+    if (scaled > 2147483000.0f)
+        return 2147483000;
+    if (scaled < -2147483000.0f)
+        return -2147483000;
+    return (int32_t)(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
+}
+
+static int32_t HostToMilliMeter(float value)
+{
+    return HostToMilli(value);
+}
+
+static void HostInvalidateCommand(void)
+{
+    host_command_valid = 0U;
+#if defined(GIMBAL_BOARD)
+    recv_data.yaw = 0.0f;
+    recv_data.pitch = 0.0f;
+    recv_data.fire_tem = 0U;
+#else
+    recv_data.v = 0.0f;
+    recv_data.w = 0.0f;
+#endif
+}
+
+static uint8_t HostParseFloat(char **cursor, float *value)
+{
+    char *end;
+    *value = strtof(*cursor, &end);
+    if (end == *cursor || !isfinite(*value))
+        return 0U;
+    while (*end == ' ' || *end == '\t' || *end == '\r')
+        end++;
+    if (*end == ',')
+        *cursor = end + 1;
+    else if (*end == '\0')
+        *cursor = end;
+    else
+        return 0U;
+    return 1U;
+}
+
+static int HostParseEstop(void)
+{
+    char code;
+
+    if (host_command_length < 3U || host_command_line[1] != ',')
+        return 0;
+    code = host_command_line[0];
+    if (code != 'E' && code != 'e')
+        return 0;
+
+    recv_data.estop = (strtol(host_command_line + 2, NULL, 10) != 0) ? 1U : 0U;
+    host_last_command_ms = HAL_GetTick();
+    host_command_valid = 1U;
+    if (vision_application_callback)
+        vision_application_callback();
+    return 1;
+}
+
+static void HostParseCommand(void)
+{
+    char *cursor = host_command_line;
+    float a, b;
+
+    if (HostParseEstop())
+        return;
+
+    /* VOFA+ 模式开关: V,1 进入 / V,0 退出 */
+    if ((host_command_line[0] == 'V' || host_command_line[0] == 'v') &&
+        host_command_line[1] == ',')
+    {
+        host_vofa_mode = (strtol(host_command_line + 2, NULL, 10) != 0) ? 1U : 0U;
+        host_last_command_ms = HAL_GetTick();
+        host_command_valid = 1U;
+        if (vision_application_callback)
+            vision_application_callback();
+        return;
+    }
+
+#if !defined(GIMBAL_BOARD)
+    /* 台架力矩测试: W,<左轮Nm>,<右轮Nm>,<ms> */
+    if ((host_command_line[0] == 'W' || host_command_line[0] == 'w') &&
+        host_command_line[1] == ',')
+    {
+        char *p = host_command_line + 2;
+        float l, r, ms;
+        if (HostParseFloat(&p, &l) && HostParseFloat(&p, &r) && HostParseFloat(&p, &ms))
+        {
+            int k;
+            chassis_bench.magic = CHASSIS_BENCH_MAGIC;
+            chassis_bench.wheel[0] = l;
+            chassis_bench.wheel[1] = r;
+            for (k = 0; k < 4; k++)
+                chassis_bench.leg[k] = 0.0f;
+            chassis_bench.timeout_ms = (uint32_t)(ms > 0.0f ? ms : 200.0f);
+            chassis_bench.seq++;
+            host_last_command_ms = HAL_GetTick();
+            host_command_valid = 1U;
+            if (vision_application_callback)
+                vision_application_callback();
+        }
+        return;
+    }
+    /* 台架力矩测试: J,<id 0..3=ID1..ID4>,<Nm>,<ms> */
+    if ((host_command_line[0] == 'J' || host_command_line[0] == 'j') &&
+        host_command_line[1] == ',')
+    {
+        char *p = host_command_line + 2;
+        float id, nm, ms;
+        if (HostParseFloat(&p, &id) && HostParseFloat(&p, &nm) && HostParseFloat(&p, &ms))
+        {
+            int k, idx = (int)id;
+            chassis_bench.magic = CHASSIS_BENCH_MAGIC;
+            chassis_bench.wheel[0] = 0.0f;
+            chassis_bench.wheel[1] = 0.0f;
+            for (k = 0; k < 4; k++)
+                chassis_bench.leg[k] = 0.0f;
+            if (idx >= 0 && idx < 4)
+                chassis_bench.leg[idx] = nm;
+            chassis_bench.timeout_ms = (uint32_t)(ms > 0.0f ? ms : 200.0f);
+            chassis_bench.seq++;
+            host_last_command_ms = HAL_GetTick();
+            host_command_valid = 1U;
+            if (vision_application_callback)
+                vision_application_callback();
+        }
+        return;
+    }
+    /* 台架腿长闭环: H,<左腿长mm>,<右腿长mm>,<ms> */
+    if ((host_command_line[0] == 'H' || host_command_line[0] == 'h') &&
+        host_command_line[1] == ',')
+    {
+        char *p = host_command_line + 2;
+        float l0, l1, ms;
+        if (HostParseFloat(&p, &l0) && HostParseFloat(&p, &l1) && HostParseFloat(&p, &ms))
+        {
+            chassis_legtest.magic = CHASSIS_LEGTEST_MAGIC;
+            chassis_legtest.leg_len[0] = l0 * 0.001f;
+            chassis_legtest.leg_len[1] = l1 * 0.001f;
+            /* ms=0 表示持续保持腿长(直到急停 E,1 或再次发 H) */
+            chassis_legtest.timeout_ms = (uint32_t)(ms > 0.0f ? ms : 0U);
+            chassis_legtest.seq++;
+            host_last_command_ms = HAL_GetTick();
+            host_command_valid = 1U;
+            if (vision_application_callback)
+                vision_application_callback();
+        }
+        return;
+    }
+    /* 台架 LQR 方向测试: L,<pitch参考deg>,<摆角参考deg>,<ms> */
+    if ((host_command_line[0] == 'L' || host_command_line[0] == 'l') &&
+        host_command_line[1] == ',')
+    {
+        char *p = host_command_line + 2;
+        float pitch, swing, ms;
+        if (HostParseFloat(&p, &pitch) && HostParseFloat(&p, &swing) && HostParseFloat(&p, &ms))
+        {
+            if (pitch > 10.0f) pitch = 10.0f;
+            if (pitch < -10.0f) pitch = -10.0f;
+            if (swing > 15.0f) swing = 15.0f;
+            if (swing < -15.0f) swing = -15.0f;
+            chassis_lqrtest.magic = CHASSIS_LQRTEST_MAGIC;
+            chassis_lqrtest.pitch_ref_deg = pitch;
+            chassis_lqrtest.swing_ref_deg = swing;
+            chassis_lqrtest.timeout_ms = (uint32_t)(ms > 0.0f ? ms : 2000.0f);
+            chassis_lqrtest.seq++;
+            host_last_command_ms = HAL_GetTick();
+            host_command_valid = 1U;
+            if (vision_application_callback)
+                vision_application_callback();
+        }
+        return;
+    }
+    /* 台架轮子速度环: S,<左rad/s>,<右rad/s>,<ms> (输出轴角速度, 与轮毂辨识一致) */
+    if ((host_command_line[0] == 'S' || host_command_line[0] == 's') &&
+        host_command_line[1] == ',')
+    {
+        char *p = host_command_line + 2;
+        float l, r, ms;
+        if (HostParseFloat(&p, &l) && HostParseFloat(&p, &r) && HostParseFloat(&p, &ms))
+        {
+            chassis_wheelspeed.magic = CHASSIS_WHEELSPEED_MAGIC;
+            if (l > 30.0f) l = 30.0f;
+            if (l < -30.0f) l = -30.0f;
+            if (r > 30.0f) r = 30.0f;
+            if (r < -30.0f) r = -30.0f;
+            chassis_wheelspeed.speed[0] = l;
+            chassis_wheelspeed.speed[1] = r;
+            chassis_wheelspeed.timeout_ms = (uint32_t)(ms > 0.0f ? ms : 2000.0f);
+            chassis_wheelspeed.seq++;
+            host_last_command_ms = HAL_GetTick();
+            host_command_valid = 1U;
+            if (vision_application_callback)
+                vision_application_callback();
+        }
+        return;
+    }
+    /* 主控制平衡使能: B,1 使能 / B,0 关闭 (默认关, 台架安全) */
+    if ((host_command_line[0] == 'B' || host_command_line[0] == 'b') &&
+        host_command_line[1] == ',')
+    {
+        chassis_balance_arm = (strtol(host_command_line + 2, NULL, 10) != 0) ? 1U : 0U;
+        host_last_command_ms = HAL_GetTick();
+        host_command_valid = 1U;
+        if (vision_application_callback)
+            vision_application_callback();
+        return;
+    }
+    /* 台架髋关节(摆角)闭环: T,<左摆角deg>,<右摆角deg>,<ms> (竖直=0) */
+    if ((host_command_line[0] == 'T' || host_command_line[0] == 't') &&
+        host_command_line[1] == ',')
+    {
+        char *p = host_command_line + 2;
+        float l, r, ms;
+        if (HostParseFloat(&p, &l) && HostParseFloat(&p, &r) && HostParseFloat(&p, &ms))
+        {
+            if (l > 45.0f) l = 45.0f;
+            if (l < -45.0f) l = -45.0f;
+            if (r > 45.0f) r = 45.0f;
+            if (r < -45.0f) r = -45.0f;
+            chassis_hiptest.magic = CHASSIS_HIPTEST_MAGIC;
+            chassis_hiptest.swing_deg[0] = l;
+            chassis_hiptest.swing_deg[1] = r;
+            chassis_hiptest.timeout_ms = (uint32_t)(ms > 0.0f ? ms : 2000.0f);
+            chassis_hiptest.seq++;
+            host_last_command_ms = HAL_GetTick();
+            host_command_valid = 1U;
+            if (vision_application_callback)
+                vision_application_callback();
+        }
+        return;
+    }
+#endif
+
+#if defined(GIMBAL_BOARD)
+    if (!HostParseFloat(&cursor, &a) || !HostParseFloat(&cursor, &b))
+        return;
+    if (fabsf(a) > 180.0f || fabsf(b) > 30.0f)
+        return;
+    recv_data.yaw = a;
+    recv_data.pitch = b;
+    recv_data.fire_tem = (uint8_t)strtol(cursor, NULL, 10);
+    if (recv_data.fire_tem > 1U)
+        recv_data.fire_tem = 1U;
+#else
+    if (!HostParseFloat(&cursor, &a) || !HostParseFloat(&cursor, &b))
+        return;
+    if (fabsf(a) > 2.0f || fabsf(b) > 10.0f)
+        return;
+    recv_data.v = a;
+    recv_data.w = b;
+#endif
+
+    host_last_command_ms = HAL_GetTick();
+    host_command_valid = 1U;
+    if (vision_application_callback)
+        vision_application_callback();
+}
+
+static uint8_t HostReadByte(uint8_t *byte)
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (host_rx_tail == host_rx_head)
+    {
+        if (primask == 0U)
+            __enable_irq();
+        return 0U;
+    }
+    *byte = host_rx_buffer[host_rx_tail];
+    host_rx_tail = (uint16_t)((host_rx_tail + 1U) % HOST_RX_BUFFER_SIZE);
+    if (primask == 0U)
+        __enable_irq();
+    return 1U;
+}
+
+static void HostRecoverRxOverflow(void)
+{
+    uint32_t primask = __get_PRIMASK();
+    uint8_t overflowed;
+
+    __disable_irq();
+    overflowed = host_rx_overflow;
+    if (overflowed)
+    {
+        host_rx_overflow = 0U;
+        host_rx_tail = host_rx_head;
+    }
+    if (primask == 0U)
+        __enable_irq();
+
+    if (overflowed)
+    {
+        host_command_length = 0U;
+        host_command_discarding = 1U;
+    }
+}
+
+static void DecodeVision(uint16_t len)
+{
+    uint16_t index;
+    if (vis_recv_buff == NULL)
+        return;
+    for (index = 0U; index < len; index++)
+    {
+        uint16_t next = (uint16_t)((host_rx_head + 1U) % HOST_RX_BUFFER_SIZE);
+        if (next == host_rx_tail)
+        {
+            host_rx_overflow = 1U;
+            break;
+        }
+        host_rx_buffer[host_rx_head] = vis_recv_buff[index];
+        host_rx_head = next;
+    }
+}
+
+Vision_Recv_s *VisionInit(UART_HandleTypeDef *_handle, void (*application_callback)(void))
+{
+    USB_Init_Config_s conf = {
+        .tx_cbk = NULL,
+        .rx_cbk = DecodeVision
+    };
+
+    (void)_handle;
+    vision_application_callback = application_callback;
+    memset(&recv_data, 0, sizeof(recv_data));
+    memset(&send_data, 0, sizeof(send_data));
+    host_rx_head = 0U;
+    host_rx_tail = 0U;
+    host_rx_overflow = 0U;
+    host_command_length = 0U;
+    host_command_discarding = 0U;
+    host_command_valid = 0U;
+    host_navigation_mode = 0U;
+    host_last_command_ms = HAL_GetTick();
+    host_last_send_ms = host_last_command_ms;
+    vis_recv_buff = USBInit(conf);
+    return &recv_data;
+}
+
+Nav_Recv_s *NavInit(UART_HandleTypeDef *_handle)
+{
+    (void)_handle;
+    memset(&recv_data_nav, 0, sizeof(recv_data_nav));
+    return &recv_data_nav;
+}
+
+void VisionProcess(void)
+{
+    uint8_t byte;
+
+    HostRecoverRxOverflow();
+    for (;;)
+    {
+        HostRecoverRxOverflow();
+        if (!HostReadByte(&byte))
+            break;
+
+        if (host_command_discarding)
+        {
+            if (byte == '\n')
+            {
+                host_command_discarding = 0U;
+                host_command_length = 0U;
+            }
+            continue;
+        }
+
+        if (byte == '\n')
+        {
+            if (host_command_length > 0U)
+            {
+                if (host_command_line[host_command_length - 1U] == '\r')
+                    host_command_length--;
+                host_command_line[host_command_length] = '\0';
+                HostParseCommand();
+            }
+            host_command_length = 0U;
+        }
+        else if (host_command_length < HOST_COMMAND_LINE_MAX - 1U)
+        {
+            host_command_line[host_command_length++] = (char)byte;
+        }
+        else
+        {
+            host_command_length = 0U;
+            host_command_discarding = 1U;
+        }
+    }
+
+    if (host_command_valid &&
+        HAL_GetTick() - host_last_command_ms > HOST_COMMAND_TIMEOUT_MS)
+        HostInvalidateCommand();
+}
+
+void VisionSend(void)
+{
+    char buffer[HOST_TX_BUFFER_SIZE];
+    uint32_t now = HAL_GetTick();
+    int length = 0;
+
+    if (!host_vofa_mode && (now - host_last_send_ms < HOST_SEND_PERIOD_MS))
+        return;
+    host_last_send_ms = now;
+
+#if defined(GIMBAL_BOARD)
+    length = snprintf(buffer, sizeof(buffer),
+                      "GIM,%lu,%ld,%ld,%ld\r\n",
+                      (unsigned long)now,
+                      (long)HostToMilli(send_data.yaw),
+                      (long)HostToMilli(send_data.pitch),
+                      (long)HostToMilli(send_data.roll));
+    if (length > 0 && length < (int)sizeof(buffer))
+    {
+        length += snprintf(buffer + length, sizeof(buffer) - (size_t)length,
+                           "VIS,%lu,%ld,%ld,%u\r\n",
+                           (unsigned long)now,
+                           (long)HostToMilli(recv_data.yaw),
+                           (long)HostToMilli(recv_data.pitch),
+                           (unsigned int)recv_data.fire_tem);
+    }
+#else
+    if (host_vofa_mode)
+    {
+        Chassis_Host_Feedback_s fb;
+        ChassisGetHostFeedback(&fb);
+        /* VOFA+ FireWater: 纯 CSV, 通道顺序见 BENCH_CHECKLIST.md */
+        length = snprintf(
+            buffer, sizeof(buffer),
+            "%.0f,%.0f,%.0f,%.0f,%.3f,%.2f,%.3f,%.3f,"
+            "%.1f,%.1f,%.2f,%.2f,%.1f,%.1f,%.3f,%.1f,%.1f,%.3f,"
+            "%.3f,%.3f,%.3f,%.3f,"
+            "%.3f,%.3f,%.3f,%.3f\n",
+            (double)fb.mode,
+            (double)fb.valid,
+            (double)fb.fault,
+            (double)(recv_data.estop ? 1.0f : 0.0f),
+            (double)(fb.pitch * 57.2957795f),
+            (double)(fb.pitch_dot * 57.2957795f),
+            (double)(fb.roll * 57.2957795f),
+            (double)fb.s_dot,
+            (double)(fb.leg_len[0] * 1000.0f),
+            (double)(fb.leg_len[1] * 1000.0f),
+            (double)(fb.leg_swing[0] * 57.2957795f),
+            (double)(fb.leg_swing[1] * 57.2957795f),
+            (double)(fb.leg_len_dot[0] * 1000.0f),
+            (double)(fb.leg_len_dot[1] * 1000.0f),
+            (double)fb.trust,
+            (double)fb.support[0],
+            (double)fb.support[1],
+            (double)fb.ltr,
+            (double)fb.wheel_raw_speed[0],
+            (double)fb.wheel_raw_speed[1],
+            (double)fb.wheel_ripple[0],
+            (double)fb.wheel_ripple[1],
+            (double)fb.lqr_u[0],
+            (double)fb.lqr_u[1],
+            (double)fb.lqr_u[2],
+            (double)fb.lqr_u[3]);
+    }
+    else
+    {
+        Chassis_Host_Feedback_s fb;
+        ChassisGetHostFeedback(&fb);
+        length = snprintf(
+            buffer, sizeof(buffer),
+            "S,%lu,%u,%u,%u,%u,%ld,%ld,%ld,%ld,%ld\r\n",
+            (unsigned long)now,
+            (unsigned int)fb.mode,
+            (unsigned int)fb.valid,
+            (unsigned int)fb.fault,
+            (unsigned int)(recv_data.estop ? 1U : 0U),
+            (long)HostToMilli(fb.s),
+            (long)HostToMilli(fb.s_dot),
+            (long)HostToMilli(fb.phi),
+            (long)HostToMilli(fb.pitch),
+            (long)HostToMilli(fb.roll));
+        if (length > 0 && length < (int)sizeof(buffer))
+            length += snprintf(
+                buffer + length, sizeof(buffer) - (size_t)length,
+                "L,%lu,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\r\n",
+                (unsigned long)now,
+                (long)HostToMilliMeter(fb.leg_len[0]),
+                (long)HostToMilliMeter(fb.leg_len[1]),
+                (long)HostToMilli(fb.leg_swing[0]),
+                (long)HostToMilli(fb.leg_swing[1]),
+                (long)HostToMilliMeter(fb.leg_len_dot[0]),
+                (long)HostToMilliMeter(fb.leg_len_dot[1]),
+                (long)HostToMilli(fb.leg_swing_dot[0]),
+                (long)HostToMilli(fb.leg_swing_dot[1]));
+        if (length > 0 && length < (int)sizeof(buffer))
+            length += snprintf(
+                buffer + length, sizeof(buffer) - (size_t)length,
+                "D,%lu,%ld,%ld,%ld,%ld,%ld\r\n",
+                (unsigned long)now,
+                (long)HostToMilli(fb.trust),
+                (long)HostToMilli(fb.support[0]),
+                (long)HostToMilli(fb.support[1]),
+                (long)HostToMilli(fb.ltr),
+                (long)HostToMilli(fb.wheel_torque[0]));
+        if (length > 0 && length < (int)sizeof(buffer))
+            length += snprintf(
+                buffer + length, sizeof(buffer) - (size_t)length,
+                "DMU,%lu,%u,%u,%lu,%lu,%lu,%lu,%lu,%ld,%ld,%ld\r\n",
+                (unsigned long)now,
+                (unsigned int)fb.dmimu_online,
+                (unsigned int)fb.dmimu_ack_code,
+                (unsigned long)fb.dmimu_ack_count,
+                (unsigned long)fb.dmimu_accel_count,
+                (unsigned long)fb.dmimu_gyro_count,
+                (unsigned long)fb.dmimu_euler_count,
+                (unsigned long)fb.dmimu_error_count,
+                (long)HostToMilli(fb.dmimu_roll),
+                (long)HostToMilli(fb.dmimu_pitch),
+                (long)HostToMilli(fb.dmimu_yaw));
+    }
+#endif
+
+    if (length <= 0 || length >= (int)sizeof(buffer))
+        return;
+    (void)USBTransmit((uint8_t *)buffer, (uint16_t)length);
+}
+
+void VisionSetNavigationMode(uint8_t enabled)
+{
+    host_navigation_mode = enabled ? 1U : 0U;
+}
+
+void VisionSetAltitude(float yaw, float pitch, float roll)
+{
+    send_data.yaw = yaw;
+    send_data.pitch = pitch;
+    send_data.roll = roll;
+}
+
+void VisionRefree_SetAltitude(float battery, float life, float color, float bullet, float game_mode)
+{
+    send_data_refree.battery = battery;
+    send_data_refree.life = life;
+    send_data_refree.color = color;
+    send_data_refree.bullet = bullet;
+    send_data_refree.game_mode = game_mode;
+}
+
+void Vision_Refree_Send(void)
+{
+    /* 简化版不再发送裁判/ RFID 数据 */
+}
+
+void Vision_Send_All(void)
+{
+    VisionSend();
+}

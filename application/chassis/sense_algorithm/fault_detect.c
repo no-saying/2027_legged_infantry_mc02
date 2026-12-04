@@ -1,0 +1,143 @@
+/**
+ * @file fault_detect.c
+ * @brief 异常分级与滞环计数
+ */
+#include "fault_detect.h"
+#include <math.h>
+
+#define DEG2RAD 0.017453292519943295f
+#define C_MAX   100000.0f
+
+static float clamp_counter(float value)
+{
+    if (value < 0.0f)
+        return 0.0f;
+    if (value > C_MAX)
+        return C_MAX;
+    return value;
+}
+
+void FaultDetect_Init(FaultDetect_t *fd)
+{
+    if (fd == 0)
+        return;
+    FaultDetect_Reset(fd);
+    fd->initialized = 1U;
+}
+
+void FaultDetect_Reset(FaultDetect_t *fd)
+{
+    if (fd == 0)
+        return;
+    fd->c1 = fd->c2 = fd->c_ot = 0.0f;
+}
+
+void FaultDetect_Update(FaultDetect_t *fd, const ChassisState_t *state,
+                        const JointState_t *joints, const IMUState_t *imu,
+                        const ChassisVirtualInput_t *u,
+                        uint8_t mode, float dt, ChassisDetect_t *detect)
+{
+    int a1 = 0, a2 = 0, dead = 0, over_turn = 0;
+    uint8_t flight;
+    int i;
+
+    if (fd == 0 || state == 0 || joints == 0 || imu == 0 || detect == 0)
+        return;
+    if (!fd->initialized)
+        FaultDetect_Init(fd);
+    if (!isfinite(dt) || dt <= 0.0f || dt > 0.05f)
+        dt = 0.005f;
+
+    /* PDF 11.2: 恢复流程中完全关闭异常检测 (由 Recovery 自己管理) */
+    if (mode == CHASSIS_MODE_RECOVERY)
+    {
+        detect->fault = FAULT_ALL_STABLE;
+        return;
+    }
+
+    /* 飞行/跳跃使用一套更宽的阈值: 空中无支撑、姿态变化大 */
+    flight = (mode == CHASSIS_MODE_FLIGHT || mode == CHASSIS_MODE_JUMP) ? 1U : 0U;
+
+    /* 立即致命项 (任何模式都生效)。摆角超过 35° 立即失能,
+     * 防止腿大幅摆动把轮子力矩逼到拉满(曾损坏减速箱)。 */
+    if (!isfinite(state->s) || !isfinite(state->s_dot) ||
+        !isfinite(state->phi) || !isfinite(state->theta_b) ||
+        fabsf(state->theta_l[0]) > 35.0f * DEG2RAD ||
+        fabsf(state->theta_l[1]) > 35.0f * DEG2RAD ||
+        fabsf(state->theta_b_dot) > 4.0f * 3.14159265f)
+        dead = 1;
+
+    if (!flight)
+    {
+        /* 一般异常 A1 */
+        if (imu->accel_b[2] < 0.1f * 9.81f) a1 = 1;
+        if (fabsf(imu->roll) > 45.0f * DEG2RAD) a1 = 1;
+        if (fabsf(state->theta_b) > 45.0f * DEG2RAD) a1 = 1;
+        if (fabsf(state->theta_b_dot) > 4.0f) a1 = 1;
+        if (fabsf(state->s_dot) > 6.0f) a1 = 1;
+        if (fabsf(state->theta_l[0] - state->theta_l[1]) > 60.0f * DEG2RAD) a1 = 1;
+
+        /* 严重异常 A2: 更严格的阈值 */
+        if (fabsf(state->theta_b) > 60.0f * DEG2RAD) a2 = 1;
+        if (fabsf(state->theta_b_dot) > 6.0f) a2 = 1;
+        if (fabsf(state->s_dot) > 7.5f) a2 = 1;
+    }
+    else
+    {
+        /* 飞行模式: 放宽阈值, 且不做失重判据 (空中本来就没有支撑力) */
+        if (fabsf(state->theta_b) > 60.0f * DEG2RAD) a1 = 1;
+        if (fabsf(state->theta_b_dot) > 6.0f) a1 = 1;
+        if (fabsf(state->s_dot) > 8.0f) a1 = 1;
+        if (fabsf(state->theta_l[0] - state->theta_l[1]) > 90.0f * DEG2RAD) a1 = 1;
+
+        if (fabsf(state->theta_b) > 75.0f * DEG2RAD) a2 = 1;
+        if (fabsf(state->theta_b_dot) > 8.0f) a2 = 1;
+        if (fabsf(state->s_dot) > 10.0f) a2 = 1;
+    }
+
+    for (i = 0; i < CHASSIS_LEG_NUM; i++)
+    {
+        const LegState_t *leg = &joints->leg[i];
+        float swing = fabsf(leg->swing);
+        float swing_rate = fabsf(leg->swing_dot);
+        float swing_a1 = flight ? 70.0f : 55.0f;
+        float rate_a1 = flight ? 720.0f : 540.0f;
+        float swing_a2 = flight ? 85.0f : 70.0f;
+        float rate_a2 = flight ? 900.0f : 720.0f;
+
+        if (swing > swing_a1 * DEG2RAD) a1 = 1;
+        if (swing_rate > rate_a1 * DEG2RAD) a1 = 1;
+        if (fabsf(leg->tau_front) > 50.0f || fabsf(leg->tau_rear) > 50.0f) a1 = 1;
+        if (!flight && leg->length > 0.30f && swing > 30.0f * DEG2RAD) a1 = 1;
+
+        if (swing > swing_a2 * DEG2RAD) a2 = 1;
+        if (swing_rate > rate_a2 * DEG2RAD) a2 = 1;
+    }
+
+    /* LQR 输出饱和 (PDF 11.2): 轮 >6 N·m 或 摆矩 >50 N·m 视为异常 */
+    if (!flight && u != NULL)
+    {
+        for (i = 0; i < CHASSIS_WHEEL_NUM; i++)
+            if (fabsf(u->wheel_torque[i]) >= 5.9f) a1 = 1;
+        for (i = 0; i < CHASSIS_LEG_NUM; i++)
+            if (fabsf(u->leg_torque[i]) >= 49.0f) a1 = 1;
+    }
+
+    /* 翻倒判据只在落地模式有意义 */
+    if (!flight && imu->accel_b[2] < 0.3f * 9.81f) over_turn = 1;
+
+    fd->c1 = clamp_counter(fd->c1 + (a1 ? 1.0f : -1.0f));
+    fd->c2 = clamp_counter(fd->c2 + (a2 ? 1.0f : -1.0f));
+    fd->c_ot = clamp_counter(fd->c_ot + (over_turn ? 1.0f : -1.0f));
+
+    if (dead)
+        detect->fault = FAULT_DEAD;
+    else if (fd->c1 * dt > 0.30f || fd->c2 * dt > 0.05f)
+        detect->fault = FAULT_DANGEROUS;
+    else if (fd->c1 * dt > 0.20f || fd->c2 * dt > 0.03f)
+        detect->fault = FAULT_WARN;
+    else if (fd->c_ot * dt > 0.60f)
+        detect->fault = FAULT_OVER_TURN;
+    else
+        detect->fault = FAULT_ALL_STABLE;
+}
