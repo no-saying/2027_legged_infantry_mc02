@@ -67,4 +67,17 @@ void LegKinematics_VirtualToJoint(LegSide_e side, float front, float rear,
                                   float force_l, float moment_theta,
                                   float *tau_front, float *tau_rear);
 
+/** @brief 虚拟广义力 -> 关节力矩 (三角解耦)
+ *
+ * 机构雅可比是上三角: ∂l/∂q_front ≈ 0, 前关节是**纯摆角执行器**,
+ * 后关节才改腿长 (∂l/∂q_rear) 但同时强耦合摆角 (∂θ/∂q_rear ≈ 0.84)。
+ * 用 J^T 映射时, 摆矩 M 会以 0.84·M 打进后关节, 把腿长打飞、机构折叠。
+ * 这里改成:
+ *   τ_front = ∂θ/∂q_front · M     (摆角只走前关节, 不影响腿长)
+ *   τ_rear  = ∂l/∂q_rear  · F_l   (腿长只走后关节)
+ * 摆角控制由此与腿长彻底解耦, 折叠/左右分叉消失。 */
+void LegKinematics_VirtualToJointDecoupled(LegSide_e side, float front, float rear,
+                                           float force_l, float moment_theta,
+                                           float *tau_front, float *tau_rear);
+
 #endif /* CHASSIS_LEG_KINEMATICS_H */

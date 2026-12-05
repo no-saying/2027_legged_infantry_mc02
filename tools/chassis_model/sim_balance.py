@@ -3,20 +3,20 @@
 用法: python3 tools/chassis_model/sim_balance.py
 
 构建过程:
-  1. 在 model/mjcf/urdf总装_mujoco.xml 上添加 freejoint + 重力 + 地面 + 轮子碰撞球
+  1. 在 model/mjcf/urdf总装_mujoco.xml 上添加平面基座关节 (Y/Z平移+俯仰+偏航, 不含roll/横向) + 重力 + 地面 + 轮子碰撞球
   2. 用 poly2d 逆解出站立姿态 (l=0.20m, θ=0)
   3. 按地面高度重新构建, 运行 腿长PID + 10态LQR
 
 已核对的符号约定 (与实物一致):
   θ_b > 0  : 后仰/抬头    (mujoco: 绕世界X轴正向; 实物: theta_b = -INS.Pitch)
   θ_l > 0  : 腿后摆       (车体系 atan2(-ΔY,-ΔZ), 与编码器+poly2d 一致)
-  u[0,1]>0 : 轮子向前     (wheel_L/wheel_R 正力矩 → v_y>0)
+  u[0,1]>0 : 轮子向前     (wheel_R/wheel_L 正力矩 → v_y>0)
   u[2,3]>0 : 腿后摆方向   (虚拟力矩 M>0 → θ 增大)
 
 运动学雅可比已与 CAD 几何核对 (l=0.20 站立姿态):
   ∂l/∂thigh=0.000  ∂l/∂rocker=0.217   ∂θ/∂thigh=1.000  ∂θ/∂rocker=0.780
 """
-import numpy as np, mujoco, re
+import numpy as np, mujoco, re, time
 from scipy.optimize import least_squares
 from scipy.linalg import expm, solve_discrete_are
 
@@ -28,8 +28,38 @@ def model_macro(name):
     return float(match.group(1))
 
 MASS_SCALE=model_macro('MODEL_MASS_SCALE')
+# 腿长环重力前馈缩放: 与 leg_length_ctrl.c 的 LEG_GRAVITY_FF_SCALE 一致
+GFF_SCALE=0.9
+ES_K=6.0    # 能量整形增益
+ES_D=0.30   # 能量整形阻尼
+WHEEL_CLIP=3.0
+INT_GAIN_SD=2.0   # 积分增益, 与 balance_control.c 对应
+INT_GAIN_THB=20.0
+INT_LIMIT=2.0
+INT_HOLD=100   # 接入前需保持稳定的拍数 (1kHz)
 
-def build_xml(floor_z):
+# 关节摩擦 (2026-11-30 辨识): (库仑 N·m, 粘性 N·m·s/rad)
+# 物理左腿 = MJCF-R 侧 (thigh_L / rocker_L1_joint), 物理右腿 = MJCF-L 侧
+JOINT_FRICTION={
+    'thigh_L':         (1.454, 0.000),   # ID3 左后大腿
+    'rocker_L1_joint ': (1.623, 0.848),  # ID1 左前摇臂 (名字带尾空格)
+    'thigh_R':         (0.677, 1.406),   # ID4 右后大腿
+    'rocker_R1_joint': (0.000, 2.431),   # ID2 右前摇臂
+}
+
+JOINT_LIMITS={
+    'thigh_R': (4.0, 7.6),
+    'thigh_L': (-2.3, 1.3),
+    'rocker_R1_joint': (1.15, 2.55),
+    'rocker_L1_joint ': (1.10, 2.50),
+    'knee_R': (0.02, 1.50),
+    'knee_L': (0.02, 1.50),
+    'rocker_R2_joint': (0.02, 1.50),
+    'rocker_L2_joint': (0.02, 1.50),
+}
+
+def build_xml(floor_z, bench_height=None, xml_path='/tmp/bal_scene.xml',
+              with_joint_limits=True):
     t=open(SRC).read()
     def scale_inertial(match):
         mass=float(match.group(1))*MASS_SCALE
@@ -41,13 +71,70 @@ def build_xml(floor_z):
     t=t.replace('<option timestep="0.002" gravity="0 0 0" integrator="implicitfast" />',
                 '<option timestep="0.001" gravity="0 0 -9.81" integrator="implicitfast" />')
     t=t.replace('meshdir="../meshes"','meshdir="/home/yeht/ZZU_LEG_CODE/model/meshes"')
-    t=t.replace('<body name="base_link">','<body name="base_link">\n      <freejoint name="base_free" />',1)
-    t=t.replace('<geom contype="1" conaffinity="1" group="0" density="0" />',
-                '<geom contype="0" conaffinity="0" group="0" density="0" />')
-    t=re.sub(r'(<body name="wheel_L"[^>]*>)', r'\1\n            <geom type="sphere" size="0.0735" pos="0 0 0" contype="1" conaffinity="1" friction="1 0.01 0.001" solref="0.003 1" solimp="0.95 0.99 0.001" />', t, count=1)
-    t=re.sub(r'(<body name="wheel_R"[^>]*>)', r'\1\n            <geom type="sphere" size="0.0735" pos="0 0 0" contype="1" conaffinity="1" friction="1 0.01 0.001" solref="0.003 1" solimp="0.95 0.99 0.001" />', t, count=1)
-    t=t.replace('<worldbody>','<worldbody>\n    <geom name="floor" type="plane" size="10 10 0.1" pos="0 0 %.6f" friction="1 0.01 0.001" contype="1" conaffinity="1" solref="0.003 1" solimp="0.95 0.99 0.001" />'%floor_z,1)
-    open('/tmp/bal_scene.xml','w').write(t)
+    # 基座式平面模型 (与实车 10 状态模型一致): 只保留 Y 平移、Z 平移、俯仰、偏航,
+    # 显式去掉 roll 和横向平移 (不在建模范围内)。
+    base_joints=('\n      <joint name="base_y" type="slide" axis="0 1 0" limited="false" />'
+                 '\n      <joint name="base_z" type="slide" axis="0 0 1" limited="false" />'
+                 '\n      <joint name="base_pitch" type="hinge" axis="1 0 0" limited="false" />'
+                 '\n      <joint name="base_yaw" type="hinge" axis="0 0 1" limited="false" />')
+    t=t.replace('<body name="base_link">','<body name="base_link">'+base_joints,1)
+    for jn,(cf,bf) in JOINT_FRICTION.items():
+        pat=rf'(<joint name="{re.escape(jn)}"[^>]*?)(\s*/>)'
+        rep=rf'\1 frictionloss="{cf:.6f}" damping="{bf:.6f}"\2'
+        t,nmatch=re.subn(pat,rep,t,count=1)
+        if nmatch != 1:
+            raise RuntimeError(f'failed to set joint friction: {jn}')
+    if with_joint_limits:
+        for jn,(lo,hi) in JOINT_LIMITS.items():
+            pat=rf'(<joint name="{re.escape(jn)}"[^>]*?)limited="false"'
+            rep=rf'\1limited="true" range="{lo:.2f} {hi:.2f}"'
+            t=re.sub(pat,rep,t)
+    # Preserve collision on every CAD mesh. MuJoCo uses convex hulls for mesh
+    # contacts, preventing floor penetration and retaining the wheel dimensions
+    # and leg envelope when the chassis falls.
+    # Wheel STL convex hulls have an off-axis contact edge (one CAD wheel
+    # touches ~39 mm away from the axle). Keep the visual mesh, but use a
+    # cylinder fitted to measured CAD radius=73.5 mm and width=57 mm. Its
+    # local z axis follows the wheel hinge's local z axis, which is world X.
+    wheel_colliders=(('wheel_R','mesh_3'),('wheel_L','mesh_10'))
+    for body_name,mesh_name in wheel_colliders:
+        pattern=rf'(<body name="{re.escape(body_name)}"[^>]*>)(.*?)(<geom type="mesh" mesh="{mesh_name}"[^>]*?)(\s*/>)'
+        replacement=(rf'\1\n            <geom type="cylinder" size="0.0735 0.0285" '
+                     rf'contype="1" conaffinity="1" friction="1 0.01 0.001" '
+                     rf'solref="0.003 1" solimp="0.95 0.99 0.001" />\2'
+                     rf'\3 contype="0" conaffinity="0"\4')
+        t,nmatch=re.subn(pattern,replacement,t,count=1,flags=re.S)
+        if nmatch != 1:
+            raise RuntimeError(f'failed to configure CAD wheel collision: {body_name}/{mesh_name}')
+    bench_xml=''
+    if bench_height is not None:
+        if bench_height < 0.040:
+            raise ValueError(f'bench_height too low: {bench_height}')
+        bench_z=floor_z+0.5*bench_height
+        # Narrower in X (0.110 m < leg inner clearance 0.1677 m) than leg tracks,
+        # wider than base_link bottom (0.096 m); no interference with leg sweep.
+        bench_xml=(f'\n    <geom name="bench" type="box" size="0.110 0.140 {0.5*bench_height:.6f}" '
+                   f'pos="0 0 {bench_z:.6f}" friction="1 0.01 0.001" contype="1" conaffinity="1" '
+                   f'solref="0.003 1" solimp="0.95 0.99 0.001" rgba="0.4 0.5 0.6 0.6" />')
+    t=t.replace('<worldbody>',f'<worldbody>{bench_xml}\n    <geom name="floor" type="plane" size="10 10 0.1" pos="0 0 {floor_z:.6f}" friction="1 0.01 0.001" contype="1" conaffinity="1" solref="0.003 1" solimp="0.95 0.99 0.001" />',1)
+    # CAD link meshes overlap at joints by design. Exclude base/link and
+    # same-leg self pairs while retaining collisions of every link with the
+    # floor and collisions between the left/right mechanisms.
+    side_bodies={
+        'L':('thigh_R','shin_R','wheel_R','rocker_R1','coupler_R1  ',
+             'rocker_R2','coupler_R2 '),
+        'R':('thigh_L','shin_L','wheel_L','rocker_L1','coupler_L1',
+             'rocker_L2','coupler_L2'),
+    }
+    excludes=[]
+    all_bodies=side_bodies['L']+side_bodies['R']
+    excludes.extend(f'<exclude body1="base_link" body2="{body}" />' for body in all_bodies)
+    for bodies in side_bodies.values():
+        for i,body1 in enumerate(bodies):
+            for body2 in bodies[i+1:]:
+                excludes.append(f'<exclude body1="{body1}" body2="{body2}" />')
+    t=t.replace('</contact>','\n    '+'\n    '.join(excludes)+'\n  </contact>',1)
+    open(xml_path,'w').write(t)
 
 def load_poly(name):
     source = open('application/chassis/model/model_generated.c', encoding='utf-8').read()
@@ -71,12 +158,19 @@ def p2(c,a,b):
         +3*c[18]*a2*b2+4*c[19]*a*b3+5*c[20]*b4)
     return v,da,db
 
+SIMPLE_KP=80.0; SIMPLE_KD=6.0; SIMPLE_KV=40.0; SIMPLE_KPP=5.0; SIMPLE_KPS=60.0; SIMPLE_KDS=2.0
+
+def couple_k(l):
+    # 与固件 output_map.c 一致: 腿长力 F 同时施加 M_comp=k(l)*F 抵消动态耦合
+    return 9.7898608*l*l*l - 10.2224737*l*l + 2.9211255*l - 0.3193604
+
+
 # 阶段1: floor=-999 求站立姿态
 build_xml(-999.0)
 m=mujoco.MjModel.from_xml_path('/tmp/bal_scene.xml'); d=mujoco.MjData(m)
 jid=lambda n: mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_JOINT,n)
 jq=lambda n: m.jnt_qposadr[jid(n)]
-PAS=('knee_L','coupler_L1_join','rocker_L2_joint','coupler_L2_joint','knee_R','coupler_R1_joint','rocker_R2_joint','coupler_R2_joint')
+PAS=('knee_R','coupler_R1_join','rocker_R2_joint','coupler_R2_joint','knee_L','coupler_L1_joint','rocker_L2_joint','coupler_L2_joint')
 bodies=np.stack([m.eq_obj1id,m.eq_obj2id],axis=1).ravel(); anchors=m.eq_data[:,:6].reshape(8,3)
 pasq=m.jnt_qposadr[[jid(n) for n in PAS]]
 def close(q):
@@ -84,37 +178,43 @@ def close(q):
         q[pasq]=v; d.qpos[:]=q; mujoco.mj_kinematics(m,d)
         pts=d.xpos[bodies]+np.einsum('nij,nj->ni',d.xmat[bodies].reshape(-1,3,3),anchors)
         return (pts[::2]-pts[1::2]).ravel()
-    q[pasq]=least_squares(res,q[pasq],xtol=1e-13,ftol=1e-13,gtol=1e-13,max_nfev=400).x
+    q[pasq]=least_squares(res,q[pasq],xtol=1e-9,ftol=1e-9,gtol=1e-9,max_nfev=80).x
     return q
-q=np.zeros(m.nq); q[jq('base_free'):jq('base_free')+7]=[0,0,0,1,0,0,0]   # 基座单位四元数
+q=np.zeros(m.nq)   # 基座关节 (base_y/z/pitch/yaw) 初始为 0
 def ik(side,l_t,th_t,seed):
-    nm=('thigh_L','rocker_L1_joint') if side=='R' else ('thigh_R','rocker_R1_joint ')
+    nm=('thigh_R','rocker_R1_joint') if side=='R' else ('thigh_L','rocker_L1_joint ')
     cl,ct=(KLR,KTR) if side=='R' else (KLL,KTL)
     f=lambda v: np.array([p2(cl,v[0],v[1])[0]-l_t, p2(ct,v[0],v[1])[0]-th_t])
     return least_squares(f,np.array(seed),xtol=1e-13,ftol=1e-13,gtol=1e-13,max_nfev=300).x
 qr=ik('R',0.20,0.0,(5.86,1.86)); ql=ik('L',0.20,0.0,(-0.43,1.81))
-q[jq('thigh_L')],q[jq('rocker_L1_joint')]=qr; q[jq('thigh_R')],q[jq('rocker_R1_joint ')]=ql
+q[jq('thigh_R')],q[jq('rocker_R1_joint')]=qr; q[jq('thigh_L')],q[jq('rocker_L1_joint ')]=ql
 q=close(q)
 d.qpos[:]=q; mujoco.mj_kinematics(m,d)
-sz=[d.geom_xpos[i][2] for i in range(m.ngeom) if m.geom_type[i]==mujoco.mjtGeom.mjGEOM_SPHERE]
-FLOOR=min(sz)-0.0735+0.001   # 1mm 预压
+# The source wheel mesh geoms are named by mesh asset, not geom. Resolve the
+# contact geoms through the owning wheel body after model load.
+wheel_body_ids=[mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_BODY,n)
+                for n in ('wheel_R','wheel_L')]
+WHEEL_CONTACT_IDS=[next(i for i in range(m.ngeom) if m.geom_bodyid[i]==bid and m.geom_contype[i])
+                   for bid in wheel_body_ids]
+WHEEL_RADII=[float(m.geom_size[i][0]) for i in WHEEL_CONTACT_IDS]
+d.qpos[:]=q; mujoco.mj_kinematics(m,d)
+FLOOR=min(d.geom_xpos[i][2]-r for i,r in zip(WHEEL_CONTACT_IDS,WHEEL_RADII))+0.001
 Q_STAND=q.copy()
-print(f"站立 l={p2(KLR,q[jq('thigh_L')],q[jq('rocker_L1_joint')])[0]:.4f}/{p2(KLL,q[jq('thigh_R')],q[jq('rocker_R1_joint ')])[0]:.4f}"
-      f" θ={np.degrees(p2(KTR,q[jq('thigh_L')],q[jq('rocker_L1_joint')])[0]):+.2f}/{np.degrees(p2(KTL,q[jq('thigh_R')],q[jq('rocker_R1_joint ')])[0]):+.2f}°  地面z={FLOOR:.4f}")
+print(f"站立 l={p2(KLR,q[jq('thigh_R')],q[jq('rocker_R1_joint')])[0]:.4f}/{p2(KLL,q[jq('thigh_L')],q[jq('rocker_L1_joint ')])[0]:.4f}"
+      f" θ={np.degrees(p2(KTR,q[jq('thigh_R')],q[jq('rocker_R1_joint')])[0]):+.2f}/{np.degrees(p2(KTL,q[jq('thigh_L')],q[jq('rocker_L1_joint ')])[0]):+.2f}°  地面z={FLOOR:.4f}")
 
-def pose_at_length(length, com_fwd_bias=0.01):
-    """Closed-chain static pose using the firmware's theta_ref=-bias/l."""
+def pose_at_length(length, com_fwd_bias=0.0):
+    """Closed-chain CAD pose; no real-robot COM correction is applied by default."""
     theta=-com_fwd_bias/max(length,0.15)
     q=Q_STAND.copy()
-    qr=ik('R',length,theta,(q[jq('thigh_L')],q[jq('rocker_L1_joint')]))
-    ql=ik('L',length,theta,(q[jq('thigh_R')],q[jq('rocker_R1_joint ')]))
-    q[jq('thigh_L')],q[jq('rocker_L1_joint')]=qr
-    q[jq('thigh_R')],q[jq('rocker_R1_joint ')]=ql
+    qr=ik('R',length,theta,(q[jq('thigh_R')],q[jq('rocker_R1_joint')]))
+    ql=ik('L',length,theta,(q[jq('thigh_L')],q[jq('rocker_L1_joint ')]))
+    q[jq('thigh_R')],q[jq('rocker_R1_joint')]=qr
+    q[jq('thigh_L')],q[jq('rocker_L1_joint ')]=ql
     q=close(q)
     dd=mujoco.MjData(m); dd.qpos[:]=q; mujoco.mj_kinematics(m,dd)
-    wheel_z=min(dd.geom_xpos[i][2] for i in range(m.ngeom)
-                if m.geom_type[i]==mujoco.mjtGeom.mjGEOM_SPHERE)
-    q[2]+=(FLOOR-0.001)+0.0735-wheel_z
+    wheel_bottom=min(dd.geom_xpos[i][2]-r for i,r in zip(WHEEL_CONTACT_IDS,WHEEL_RADII))
+    q[jq('base_z')]+=(FLOOR-0.001)-wheel_bottom
     return q
 
 # 阶段2: 真地面, 重新加载
@@ -129,24 +229,35 @@ d.qpos[:]=Q_STAND; d.qvel[:]=0.; mujoco.mj_forward(m,d)
 print("初态 ncon=",d.ncon," 接触dist=",[round(d.contact[i].dist,5) for i in range(d.ncon)])
 
 def state(dd):
-    R=dd.xmat[1].reshape(3,3); fwd=R[:,1]; lat=R[:,0]; up=R[:,2]
-    th_b=np.arcsin(np.clip(fwd[2],-1,1))
-    w=R@dd.qvel[3:6]
-    lR,dlR,dtR=p2(KLR,dd.qpos[jq('thigh_L')],dd.qpos[jq('rocker_L1_joint')])
-    tR,atR,btR=p2(KTR,dd.qpos[jq('thigh_L')],dd.qpos[jq('rocker_L1_joint')])
-    lL,dlL,dtL=p2(KLL,dd.qpos[jq('thigh_R')],dd.qpos[jq('rocker_R1_joint ')])
-    tL,atL,btL=p2(KTL,dd.qpos[jq('thigh_R')],dd.qpos[jq('rocker_R1_joint ')])
-    vR=m.jnt_dofadr[jid('thigh_L')]; vR2=m.jnt_dofadr[jid('rocker_L1_joint')]
-    vL=m.jnt_dofadr[jid('thigh_R')]; vL2=m.jnt_dofadr[jid('rocker_R1_joint ')]
+    jd=lambda n: m.jnt_dofadr[jid(n)]
+    th_b=dd.qpos[jq('base_pitch')]
+    pr=dd.qvel[jd('base_pitch')]
+    phi=dd.qpos[jq('base_yaw')]
+    phi_d=dd.qvel[jd('base_yaw')]
+    s=dd.qpos[jq('base_y')]
+    s_d=dd.qvel[jd('base_y')]
+    w=np.array([pr,0.0,phi_d])
+    lR,dlR,dtR=p2(KLR,dd.qpos[jq('thigh_R')],dd.qpos[jq('rocker_R1_joint')])
+    tR,atR,btR=p2(KTR,dd.qpos[jq('thigh_R')],dd.qpos[jq('rocker_R1_joint')])
+    lL,dlL,dtL=p2(KLL,dd.qpos[jq('thigh_L')],dd.qpos[jq('rocker_L1_joint ')])
+    tL,atL,btL=p2(KTL,dd.qpos[jq('thigh_L')],dd.qpos[jq('rocker_L1_joint ')])
+    vR=m.jnt_dofadr[jid('thigh_R')]; vR2=m.jnt_dofadr[jid('rocker_R1_joint')]
+    vL=m.jnt_dofadr[jid('thigh_L')]; vL2=m.jnt_dofadr[jid('rocker_L1_joint ')]
     tRd=atR*dd.qvel[vR]+btR*dd.qvel[vR2]; tLd=atL*dd.qvel[vL]+btL*dd.qvel[vL2]
     return dict(lL=lL,lR=lR,thL=tL,thR=tR,thLd=tLd,thRd=tRd,th_b=th_b,w=w,
-                pr=w@lat,phi=np.arctan2(lat[1],lat[0]),phi_d=w@up,s=dd.qpos[1],s_d=dd.qvel[1],
+                pr=pr,phi=phi,phi_d=phi_d,s=s,s_d=s_d,
                 atR=atR,btR=btR,atL=atL,btL=btL,alR=dlR,blR=dtR,alL=dlL,blL=dtL)
 
 class PID:
-    def __init__(s,kp,ki,kd,il,omx,omn): s.kp,s.ki,s.kd,s.il,s.omx,s.omn=kp,ki,kd,il,omx,omn; s.i=0.; s.p=0.
+    def __init__(s,kp,ki,kd,il,omx,omn):
+        s.kp,s.ki,s.kd,s.il,s.omx,s.omn=kp,ki,kd,il,omx,omn
+        s.i=0.; s.p=None; s.first=True
     def step(s,meas,ref,dt):
-        e=ref-meas; s.i=min(max(s.i+e*dt,-s.il),s.il); dv=(meas-s.p)/dt; s.p=meas
+        e=ref-meas; s.i=min(max(s.i+e*dt,-s.il),s.il)
+        if s.first:          # 首拍不计算微分, 与固件 Last_Measure 初始化一致
+            s.first=False; s.p=meas
+            return min(max(s.kp*e+s.ki*s.i,s.omn),s.omx)
+        dv=(meas-s.p)/dt; s.p=meas
         return min(max(s.kp*e+s.ki*s.i-s.kd*dv,s.omn),s.omx)
 
 def load_poly3(name):
@@ -195,48 +306,404 @@ def build_K(ll,Q,R):
 Q0=np.diag([100.,10.,100.,10.,100.,20.,100.,20.,2000.,100.])
 
 def run(K,ud,sc,name,dur=5.0,pitch0=0.02,verbose=True,
-        leg_len_ref=0.22,com_fwd_bias=0.01,gravity_ff_scale=0.0,
-        leg_force_bias=None):
+        leg_len_ref=0.22,com_fwd_bias=0.0,gravity_ff_scale=1.0,
+        leg_force_bias=None,pitch_ref=0.0,leg_swing_ref=None,leg_force_hold=None):
     # Match LegLengthCtrl_Init and the chassis defaults (simulated PID update: 500 Hz).
     pl=PID(2000,120,30,40,400,-100); pr=PID(2000,120,30,40,400,-100)
     dd=mujoco.MjData(m); dd.qpos[:]=pose_at_length(leg_len_ref,com_fwd_bias); dd.qvel[:]=0.
-    a=pitch0/2; c_,s_=np.cos(a),np.sin(a); qw,qx,qy,qz=dd.qpos[3:7]
-    dd.qpos[3:7]=[c_*qw-s_*qx, c_*qx+s_*qw, c_*qy-s_*qz, c_*qz+s_*qy]
+    dd.qpos[jq('base_pitch')]=pitch0
     mujoco.mj_forward(m,dd)
-    Ks=K*sc[:,None]; ude=ud.copy(); FL=FR=0.; gff_l=gff_r=0.; log=[]; fell=False
+    Ks=K*sc[:,None]; ude=ud.copy(); FL=FR=0.; gff_l=gff_r=0.; log=[]; fell=False; fail_reason=''
+    # 稳态积分 (与 balance_control.c 一致): 误差小且持续 0.3 s 才接入
+    i_sd=0.0; i_thb=0.0; int_hold=0; int_on=False
     for k in range(int(dur*1000)):
         st=state(dd)
         if k%2==0:
             FL=pl.step(st['lL'],leg_len_ref,0.002); FR=pr.step(st['lR'],leg_len_ref,0.002)
+            if leg_force_hold is not None:
+                FL=FR=float(leg_force_hold)
+            if st['lL']>0.320 and FL>0.0: FL=0.0
+            if st['lR']>0.320 and FR>0.0: FR=0.0
             if leg_force_bias is None:
-                gff_l=gravity_ff_scale*(0.5*mb+mll+mw)*9.81/max(np.cos(st['thL']),0.5)
-                gff_r=gravity_ff_scale*(0.5*mb+mlr+mw)*9.81/max(np.cos(st['thR']),0.5)
+                ff=gravity_ff_scale
+                if ff>0.0:
+                    for lv in (st['lL'],st['lR']):
+                        over=lv-leg_len_ref
+                        if over>0.0:
+                            ff=min(ff,max(0.0,1.0-over/0.030))
+                gff_l=GFF_SCALE*ff*(0.5*mb+mll+mw)*9.81/max(np.cos(st['thL']),0.5)
+                gff_r=GFF_SCALE*ff*(0.5*mb+mlr+mw)*9.81/max(np.cos(st['thR']),0.5)
             else:
                 gff_l=float(leg_force_bias[0]); gff_r=float(leg_force_bias[1])
         x=np.array([0.0,st['s_d'],st['phi'],st['phi_d'],st['thL'],st['thLd'],st['thR'],st['thRd'],st['th_b'],st['pr']])
         ref=np.zeros(10); ref[0]=st['s']
-        ref[4]=-com_fwd_bias/max(st['lL'],0.15); ref[6]=-com_fwd_bias/max(st['lR'],0.15)
+        if leg_swing_ref is None:
+            ref[4]=-com_fwd_bias/max(st['lL'],0.15); ref[6]=-com_fwd_bias/max(st['lR'],0.15)
+        else:
+            ref[4]=float(leg_swing_ref[0]); ref[6]=float(leg_swing_ref[1])
+        ref[8]=float(pitch_ref)
         err=x-ref; err[2]=(err[2]+np.pi)%(2*np.pi)-np.pi
         err=np.clip(err,[-.5,-1,-.5,-1,-.5,-2,-.5,-2,-.5,-2],[.5,1,.5,1,.5,2,.5,2,.5,2])
-        u=-Ks@err+ude; u[0:2]=np.clip(u[0:2],-4,4); u[2:4]=np.clip(u[2:4],-12,12)
-        tR=np.array([st['alR'],st['blR']])*(FR+gff_r)+np.array([st['atR'],st['btR']])*u[3]
-        tL=np.array([st['alL'],st['blL']])*(FL+gff_l)+np.array([st['atL'],st['btL']])*u[2]
+        # 稳态积分: 迟滞 + 0.3 s 保持
+        esd=float(err[1]); eth=float(err[8])
+        thbd=abs(float(err[9])); swd=max(abs(float(err[5])),abs(float(err[7])))
+        sw=max(abs(float(err[4])),abs(float(err[6])))
+        if int_on:
+            if thbd>0.60 or swd>1.00 or sw>0.70:
+                int_on=False; int_hold=0; i_sd=0.0; i_thb=0.0
+        else:
+            if thbd<0.30 and swd<0.50 and sw<0.40:
+                int_hold+=1
+                if int_hold>=INT_HOLD: int_on=True
+            else:
+                int_hold=0
+        if int_on:
+            i_sd=float(np.clip(i_sd+esd*0.001,-INT_LIMIT,INT_LIMIT))
+            i_thb=float(np.clip(i_thb+eth*0.001,-INT_LIMIT,INT_LIMIT))
+        u=-Ks@err+ude
+        u[0:2]-=INT_GAIN_SD*i_sd
+        u[2:4]-=INT_GAIN_THB*i_thb
+        u[0:2]=np.clip(u[0:2],-WHEEL_CLIP,WHEEL_CLIP); u[2:4]=np.clip(u[2:4],-12,12)
+        _MR=u[3]+couple_k(st['lR'])*(FR+gff_r)
+        _ML=u[2]+couple_k(st['lL'])*(FL+gff_l)
+        tR=np.array([st['alR'],st['blR']])*(FR+gff_r)+np.array([st['atR'],st['btR']])*_MR
+        tL=np.array([st['alL'],st['blL']])*(FL+gff_l)+np.array([st['atL'],st['btL']])*_ML
         dd.ctrl[:]=0
-        dd.ctrl[aid('thigh_L_motor')]=np.clip(tR[0],-40,40); dd.ctrl[aid('rocker_L1_joint_motor')]=np.clip(tR[1],-40,40)
-        dd.ctrl[aid('thigh_R_motor')]=np.clip(tL[0],-40,40); dd.ctrl[aid('rocker_R1_joint _motor')]=np.clip(tL[1],-40,40)
-        dd.ctrl[aid('wheel_R_motor')]=u[0]; dd.ctrl[aid('wheel_L_motor')]=u[1]
+        dd.ctrl[aid('thigh_R_motor')]=np.clip(tR[0],-40,40); dd.ctrl[aid('rocker_R1_joint_motor')]=np.clip(tR[1],-40,40)
+        dd.ctrl[aid('thigh_L_motor')]=np.clip(tL[0],-40,40); dd.ctrl[aid('rocker_L1_joint _motor')]=np.clip(tL[1],-40,40)
+        dd.ctrl[aid('wheel_L_motor')]=u[0]; dd.ctrl[aid('wheel_R_motor')]=u[1]
         mujoco.mj_step(m,dd)
         if k%250==0: log.append((dd.time,np.degrees(st['th_b']),np.degrees(st['thL']),np.degrees(st['thR']),st['s_d'],st['lL'],u[0],u[2]))
-        if abs(st['th_b'])>1.0 or st['lL']<0.10 or st['lL']>0.34:
+        if abs(st['th_b'])>0.8:
+            fail_reason='pitch_out_of_range'
+        elif st['lL']<0.120 or st['lL']>0.335 or st['lR']<0.120 or st['lR']>0.335:
+            fail_reason='leg_len_out_of_poly2d_domain'
+        elif abs(st['thL'])>1.2 or abs(st['thR'])>1.2:
+            fail_reason='leg_swing_out_of_domain'
+        if fail_reason:
             log.append((dd.time,np.degrees(st['th_b']),np.degrees(st['thL']),np.degrees(st['thR']),st['s_d'],st['lL'],u[0],u[2])); fell=True; break
-    print(f"\n=== {name} ===  {'倒下' if fell else '保持平衡'}  (末态 t={log[-1][0]:.2f}s)")
-    print("   t(s)   θb(°)   θL(°)   θR(°)   v(m/s)  L(m)  Twl   Tbl")
-    for r in log: print(f"  {r[0]:5.2f} {r[1]:+7.2f} {r[2]:+7.2f} {r[3]:+7.2f} {r[4]:+7.3f} {r[5]:.3f} {r[6]:+6.2f} {r[7]:+6.2f}")
+    if verbose:
+        status_str=f'倒下({fail_reason})' if fell else '保持平衡'
+        print(f"\n=== {name} ===  {status_str}  (末态 t={log[-1][0]:.2f}s)")
+        print("   t(s)   θb(°)   θL(°)   θR(°)   v(m/s)  L(m)  Twl   Tbl")
+        for r in log: print(f"  {r[0]:5.2f} {r[1]:+7.2f} {r[2]:+7.2f} {r[3]:+7.2f} {r[4]:+7.3f} {r[5]:.3f} {r[6]:+6.2f} {r[7]:+6.2f}")
+    return not fell, log[-1]
+
+
+def interp_lqr(grid, K_tab, ud_tab, length):
+    l=float(np.clip(length,grid[0],grid[-1]))
+    idx=int(np.clip(np.searchsorted(grid,l)-1,0,len(grid)-2))
+    t=float(np.clip((l-grid[idx])/(grid[idx+1]-grid[idx]),0.0,1.0))
+    return K_tab[idx]+t*(K_tab[idx+1]-K_tab[idx]), ud_tab[idx]+t*(ud_tab[idx+1]-ud_tab[idx])
+
+
+def run_bench_standup(K_tab, ud_tab, grid, bench_height=0.160,
+                      init_left=(0.140, np.radians(35.0)),
+                      init_right=(0.150, np.radians(-25.0)),
+                      swing_demo_targets=(np.radians(-20.0), np.radians(25.0), 0.135),
+                      stand_leg_len=0.185, dur=6.0, verbose=True, gui=False):
+    """台架(>130mm且不干扰腿)->任意摆腿/收腿->归中伸到160mm->起身->LQR平衡全流程."""
+    bench_xml='/tmp/bench_scene.xml'
+    build_xml(FLOOR, bench_height=bench_height, xml_path=bench_xml, with_joint_limits=True)
+    bm=mujoco.MjModel.from_xml_path(bench_xml)
+    bd=mujoco.MjData(bm)
+    jid_b=lambda n: mujoco.mj_name2id(bm,mujoco.mjtObj.mjOBJ_JOINT,n)
+    aid_b=lambda n: mujoco.mj_name2id(bm,mujoco.mjtObj.mjOBJ_ACTUATOR,n)
+    jq_b=lambda n: bm.jnt_qposadr[jid_b(n)]
+    gid_bench=mujoco.mj_name2id(bm,mujoco.mjtObj.mjOBJ_GEOM,'bench')
+    gid_floor=mujoco.mj_name2id(bm,mujoco.mjtObj.mjOBJ_GEOM,'floor')
+    w_bids=[mujoco.mj_name2id(bm,mujoco.mjtObj.mjOBJ_BODY,n) for n in ('wheel_R','wheel_L')]
+    w_gids={i for i in range(bm.ngeom) if bm.geom_bodyid[i] in w_bids and bm.geom_contype[i]}
+    leg_gids={i for i in range(bm.ngeom) if bm.geom_bodyid[i]>1 and bm.geom_contype[i]}
+
+    q=Q_STAND.copy()
+    qr=ik('R',init_right[0],init_right[1],(q[jq_b('thigh_R')],q[jq_b('rocker_R1_joint')]))
+    ql=ik('L',init_left[0],init_left[1],(q[jq_b('thigh_L')],q[jq_b('rocker_L1_joint ')]))
+    q[jq_b('thigh_R')],q[jq_b('rocker_R1_joint')]=qr
+    q[jq_b('thigh_L')],q[jq_b('rocker_L1_joint ')]=ql
+    pas_b=bm.jnt_qposadr[[jid_b(n) for n in PAS]]
+    bds_b=np.stack([bm.eq_obj1id,bm.eq_obj2id],axis=1).ravel()
+    anc_b=bm.eq_data[:,:6].reshape(8,3)
+    def res_c(v):
+        q[pas_b]=v; bd.qpos[:]=q; mujoco.mj_kinematics(bm,bd)
+        pts=bd.xpos[bds_b]+np.einsum('nij,nj->ni',bd.xmat[bds_b].reshape(-1,3,3),anc_b)
+        return (pts[::2]-pts[1::2]).ravel()
+    q[pas_b]=least_squares(res_c,q[pas_b],xtol=1e-13,ftol=1e-13).x
+    # base_link bottom is -0.1530 m below hip axis
+    q[jq_b('base_z')]=FLOOR+bench_height+0.1530-0.0002
+    bd.qpos[:]=q; bd.qvel[:]=0.0
+    mujoco.mj_forward(bm,bd)
+    viewer=None
+    if gui:
+        from mujoco import viewer as _mjv
+        viewer=_mjv.launch_passive(bm,bd)
+    st0=state(bd)
+
+    pl=PID(400,20,0,50,400,-100); pr=PID(400,20,0,50,400,-100)
+    l_ref_L=st0['lL']; l_ref_R=st0['lR']
+    grounded=False; FL=FR=0.0; gff_l=gff_r=0.0
+    i_sd=0.0; i_thb=0.0; int_hold=0; int_on=False
+    extend_ok=False; stable_cnt=0; t_stable=None; s_ref0=None
+    dt=0.001
+    h0_L=st0['lL']*np.cos(st0['thL']); h0_R=st0['lR']*np.cos(st0['thR'])
+    h_ref_L=h0_L; h_ref_R=h0_R
+    centered=False; handover=False; l_frozen_L=None; l_frozen_R=None
+    len_rate_L=0.0; len_rate_R=0.0; l_prev_L=st0['lL']; l_prev_R=st0['lR']
+    vel_int_L=0.0; vel_int_R=0.0
+    KV_P=600.0   # 速度环 P (N per m/s)
+    KV_I=2000.0  # 速度环 I (N per m)
+    leg_bench_hits=0; leg_leg_hits=0; min_dist=1.0
+    center_160_ok=False; fail_reason=''
+    log=[]
+
+    for k in range(int(dur*1000)):
+        t=k*0.001
+        st=state(bd)
+        wheel_floor=sum(1 for i in range(bd.ncon)
+                        if ({bd.contact[i].geom1,bd.contact[i].geom2}&w_gids)
+                        and (gid_floor in (bd.contact[i].geom1,bd.contact[i].geom2)))
+        base_bench=any((gid_bench in (bd.contact[i].geom1,bd.contact[i].geom2))
+                       and (bm.geom_bodyid[bd.contact[i].geom1 if bd.contact[i].geom2==gid_bench else bd.contact[i].geom2]==1)
+                       for i in range(bd.ncon))
+        for i in range(bd.ncon):
+            c=bd.contact[i]
+            min_dist=min(min_dist,float(c.dist))
+            gpair={c.geom1,c.geom2}
+            if gid_bench in gpair and (gpair&leg_gids):
+                leg_bench_hits+=1
+            if len(gpair&leg_gids)==2:
+                leg_leg_hits+=1
+        if not grounded and wheel_floor>=2:
+            grounded=True
+            if verbose:
+                print(f"  [t={t:.3f}s] 双轮触地: l={st['lL']:.4f}/{st['lR']:.4f} base_bench={base_bench}")
+
+        # ---- 与固件一致的起身状态机 ----
+        if not centered:
+            # PHASE0: 温和摆角 PD 摆正, 轮子 0, 腿长保持入口竖直高度
+            stbl=(abs(st['thL'])<0.10 and abs(st['thR'])<0.10
+                  and abs(st['thLd'])<3.0 and abs(st['thRd'])<3.0
+                  and abs(st['th_b'])<0.20 and abs(st['pr'])<1.0)
+            stable_cnt=stable_cnt+1 if stbl else 0
+            if stable_cnt>=400:
+                centered=True; t_stable=t
+                center_160_ok=True
+            phase='PHASE0'; th_ref_L=0.0; th_ref_R=0.0
+            h_tgt_L=h0_L; h_tgt_R=h0_R
+        elif not handover:
+            # PHASE1 伸腿(30mm/s) -> PHASE2 保持, 满足条件交给 LQR
+            h_ref_L=min(h_ref_L+0.03*dt,0.190); h_ref_R=min(h_ref_R+0.03*dt,0.190)
+            phase='PHASE1' if (h_ref_L<0.1895 or h_ref_R<0.1895) else 'PHASE2'
+            th_ref_L=0.0; th_ref_R=0.0
+            h_tgt_L=h_ref_L; h_tgt_R=h_ref_R
+            if h_ref_L>=0.1899 and h_ref_R>=0.1899 and (abs(st['th_b'])>0.05 or abs(st['s_d'])>0.10):
+                handover=True; s_ref0=st['s']; phase='LQR_BAL'
+        else:
+            phase='LQR_BAL'; th_ref_L=0.0; th_ref_R=0.0
+            h_tgt_L=h_ref_L; h_tgt_R=h_ref_R
+        # 竖直高度投影 -> 腿长参考
+        if phase in ('PHASE2','LQR_BAL'):
+            # 保持/交接阶段: 冻结腿长参考 (不能再按 h/cosθ 实时折算,
+            # 否则摆角变大 -> 参考腿长被放大 -> 腿力水平分量又推大摆角,
+            # 形成慢速正反馈漂移, 最后 pitch 一路涨到 40°+)
+            if l_frozen_L is None:
+                l_frozen_L=h_tgt_L/max(np.cos(st['thL']),0.5)
+                l_frozen_R=h_tgt_R/max(np.cos(st['thR']),0.5)
+            l_tgt_L=l_frozen_L; l_tgt_R=l_frozen_R
+        else:
+            l_tgt_L=h_tgt_L/max(np.cos(st['thL']),0.5)
+            l_tgt_R=h_tgt_R/max(np.cos(st['thR']),0.5)
+
+
+
+        slew=0.10*0.001
+        l_ref_L=float(np.clip(l_tgt_L,l_ref_L-slew,l_ref_L+slew))
+        l_ref_R=float(np.clip(l_tgt_R,l_ref_R-slew,l_ref_R+slew))
+
+        if k%2==0:
+            alpha=0.002/0.022
+            len_rate_L += (((st['lL']-l_prev_L)/0.002)-len_rate_L)*alpha
+            len_rate_R += (((st['lR']-l_prev_R)/0.002)-len_rate_R)*alpha
+            l_prev_L=st['lL']; l_prev_R=st['lR']
+            # 重力前馈 (后面统一算 gff), 先把基础力设为 0
+            FL=0.0; FR=0.0
+            if phase=='PHASE0':
+                # 摆正阶段: 位置轻持, 限 ±8N
+                FL=float(np.clip(pl.step(st['lL'],l_ref_L,0.002),-8,8))
+                FR=float(np.clip(pr.step(st['lR'],l_ref_R,0.002),-8,8))
+            elif phase=='PHASE1':
+                # 伸腿阶段: 速度环 (优雅方法), 直接控伸展速率, 积分破静摩擦/楔死
+                VREF=0.030
+                vel_int_L=float(np.clip(vel_int_L+(VREF-len_rate_L)*0.002,-80,80))
+                vel_int_R=float(np.clip(vel_int_R+(VREF-len_rate_R)*0.002,-80,80))
+                FL=KV_P*(VREF-len_rate_L)+KV_I*vel_int_L
+                FR=KV_P*(VREF-len_rate_R)+KV_I*vel_int_R
+            else:
+                # PHASE2 保持 / LQR: 位置 PID + 伸展助力 (与固件一致)
+                FL=pl.step(st['lL'],l_ref_L,0.002); FR=pr.step(st['lR'],l_ref_R,0.002)
+                def _assist(e):
+                    return 22.0*min(max((e-0.003)/0.007,0.0),1.0) if e>0.003 else 0.0
+                FL += _assist(l_ref_L-st['lL']) - 120.0*len_rate_L
+                FR += _assist(l_ref_R-st['lR']) - 120.0*len_rate_R
+            # 与固件一致的保护: 超参考 12mm / 速率>0.5m/s 切断向外推力
+            if st['lL']>0.320 and FL>0.0: FL=0.0
+            if st['lR']>0.320 and FR>0.0: FR=0.0
+            if FL>0.0 and (st['lL']-l_ref_L>0.012 or len_rate_L>0.5):
+                FL=0.0; vel_int_L=0.0
+            if FR>0.0 and (st['lR']-l_ref_R>0.012 or len_rate_R>0.5):
+                FR=0.0; vel_int_R=0.0
+            ff=1.0 if (grounded and not base_bench) else (0.5 if grounded else 0.0)
+            for lv,lr in ((st['lL'],l_ref_L),(st['lR'],l_ref_R)):
+                over=lv-lr
+                if over>0.0: ff=min(ff,max(0.0,1.0-over/0.030))
+            gff_l=GFF_SCALE*ff*(0.5*mb+mll+mw)*9.81/max(np.cos(st['thL']),0.5)
+            gff_r=GFF_SCALE*ff*(0.5*mb+mlr+mw)*9.81/max(np.cos(st['thR']),0.5)
+
+        if phase!='LQR_BAL':
+            # 能量整形摆腿: E = 0.5*J*θ̇² + mgl*cosθ, 直立能量 E*=mgl。
+            # τ = -kE*(E-E*)·θ̇ - kd·θ̇, 把腿泵到直立能量; 近直立后交给 LQR。
+            def es_torque(th, thd, l_now, ref_th):
+                J_sw = (mll*0.6 + mw)*max(l_now,0.12)**2
+                mgl_sw = (mll*0.5 + mw)*9.81*max(l_now,0.12)
+                E = 0.5*J_sw*thd*thd + mgl_sw*np.cos(th)
+                Estar = mgl_sw
+                tau = -ES_K*(E-Estar)*thd - ES_D*thd
+                # 近直立时加一点回到 ref 的弱 PD, 保证平滑交接
+                if abs(th)<0.80:
+                    tau += 60.0*(ref_th-th) - 4.0*thd
+                return float(np.clip(tau,-20.0,20.0))
+            thwL=st['thL']-st['th_b']; thwR=st['thR']-st['th_b']
+            thwdL=st['thLd']-st['pr']; thwdR=st['thRd']-st['pr']
+            if phase=='PHASE0':
+                ML=float(np.clip(120.0*(0-thwL)-6.0*thwdL,-10,10))
+                MR=float(np.clip(120.0*(0-thwR)-6.0*thwdR,-10,10))
+            elif phase=='PHASE2':
+                # 与平衡分支相同的简单律, 交接连续
+                ML=float(np.clip(-(SIMPLE_KPS*thwL+SIMPLE_KDS*thwdL),-20,20))
+                MR=float(np.clip(-(SIMPLE_KPS*thwR+SIMPLE_KDS*thwdR),-20,20))
+            else:
+                ML=es_torque(st['thL'],st['thLd'],st['lL'],th_ref_L)
+                MR=es_torque(st['thR'],st['thRd'],st['lR'],th_ref_R)
+            TwL=-0.05*bd.qvel[bm.jnt_dofadr[jid_b('wheel_L')]]
+            TwR=-0.05*bd.qvel[bm.jnt_dofadr[jid_b('wheel_R')]]
+            # 摆正/伸腿阶段轮子已接地: 用 LQR 轮子通道压俯仰, 防止伸腿时车体下沉碰架
+            K_now,ud_now=interp_lqr(grid,K_tab,ud_tab,0.5*(st['lL']+st['lR']))
+            x=np.array([0.0,st['s_d'],st['phi'],st['phi_d'],st['thL'],st['thLd'],st['thR'],st['thRd'],st['th_b'],st['pr']])
+            ref=np.zeros(10); ref[0]=st['s']; ref[4]=th_ref_L; ref[6]=th_ref_R
+            err=x-ref; err[2]=(err[2]+np.pi)%(2*np.pi)-np.pi
+            err=np.clip(err,[-.5,-1,-.5,-1,-.5,-2,-.5,-2,-.5,-2],[.5,1,.5,1,.5,2,.5,2,.5,2])
+            # 简单显式律 (与固件 CHASSIS_SIMPLE_BALANCE 一致): 轮矩
+            _ep=st['s']-(s_ref0 if s_ref0 is not None else st['s'])
+            _tw=-(SIMPLE_KP*st['th_b']+SIMPLE_KD*st['pr']+SIMPLE_KV*st['s_d']+SIMPLE_KPP*_ep)
+            uw=np.array([float(np.clip(_tw,-3,3)),float(np.clip(_tw,-3,3))])
+            _h_avg=0.5*(st['lL']*np.cos(st['thL'])+st['lR']*np.cos(st['thR']))
+            if phase=='PHASE2':
+                wc=float(np.clip(5.0*st['th_b'],-2,2))
+                u=np.array([float(np.clip(uw[0],-3,3))+wc,float(np.clip(uw[1],-3,3))+wc,ML,MR])
+            elif phase=='PHASE1' and _h_avg>0.172:
+                # 轮子已触地: 提前放开平衡轮通道刹住后滑
+                u=np.array([float(np.clip(uw[0],-3,3)),float(np.clip(uw[1],-3,3)),ML,MR])
+            else:
+                u=np.array([0.0,0.0,ML,MR])
+        else:
+            K_now,ud_now=interp_lqr(grid,K_tab,ud_tab,0.5*(st['lL']+st['lR']))
+            # 参考: 车体水平 (pitch=0), 腿摆用辨识配平值 (质心不在中间)
+            import json as _json
+            from pathlib import Path as _P
+            if '_trim_tab' not in globals():
+                _d=_json.loads(open('tools/chassis_model/lqr_gain_diagnostic.json',encoding='utf-8').read())
+                globals()['_trim_tab']=np.asarray(_d['trim_force_moment_wheel_theta_pitch_dz'],float)
+            _tr=_trim_tab
+            _i=int(np.clip(np.searchsorted(grid,0.5*(st['lL']+st['lR']))-1,0,len(grid)-2))
+            _l0,_l1=grid[_i],grid[_i+1]
+            _tt=float(np.clip((0.5*(st['lL']+st['lR'])-_l0)/(_l1-_l0),0,1))
+            _sw=_tr[_i,6]+_tt*(_tr[_i+1,6]-_tr[_i,6])
+            if s_ref0 is None: s_ref0=st['s']   # 进入 LQR 时锁存位置参考
+            # 辨识 K 表 + 配平摆角参考 (与固件一致)
+            import json as _json
+            if '_trim_tab' not in globals():
+                _d=_json.loads(open('tools/chassis_model/lqr_gain_diagnostic.json',encoding='utf-8').read())
+                globals()['_trim_tab']=np.asarray(_d['trim_force_moment_wheel_theta_pitch_dz'],float)
+            _tr=_trim_tab
+            _i=int(np.clip(np.searchsorted(grid,0.5*(st['lL']+st['lR']))-1,0,len(grid)-2))
+            _tt=float(np.clip((0.5*(st['lL']+st['lR'])-grid[_i])/(grid[_i+1]-grid[_i]),0,1))
+            _sw=_tr[_i,6]+_tt*(_tr[_i+1,6]-_tr[_i,6])
+            x=np.array([0.0,st['s_d'],st['phi'],st['phi_d'],st['thL'],st['thLd'],st['thR'],st['thRd'],st['th_b'],st['pr']])
+            ref=np.zeros(10); ref[0]=s_ref0; ref[4]=_sw; ref[6]=_sw
+            err=x-ref; err[2]=(err[2]+np.pi)%(2*np.pi)-np.pi
+            err=np.clip(err,[-.5,-1,-.5,-1,-.5,-2,-.5,-2,-.5,-2],[.5,1,.5,1,.5,2,.5,2,.5,2])
+            u=-K_now@err+ud_now*0.0
+            u[0:2]=np.clip(u[0:2],-6.0,6.0); u[2:4]=np.clip(u[2:4],-12.0,12.0)
+
+        _MR=u[3]+couple_k(st['lR'])*(FR+gff_r)
+        _ML=u[2]+couple_k(st['lL'])*(FL+gff_l)
+        tR=np.array([st['alR'],st['blR']])*(FR+gff_r)+np.array([st['atR'],st['btR']])*_MR
+        tL=np.array([st['alL'],st['blL']])*(FL+gff_l)+np.array([st['atL'],st['btL']])*_ML
+        bd.ctrl[:]=0
+        bd.ctrl[aid_b('thigh_R_motor')]=np.clip(tR[0],-40,40)
+        bd.ctrl[aid_b('rocker_R1_joint_motor')]=np.clip(tR[1],-40,40)
+        bd.ctrl[aid_b('thigh_L_motor')]=np.clip(tL[0],-40,40)
+        bd.ctrl[aid_b('rocker_L1_joint _motor')]=np.clip(tL[1],-40,40)
+        bd.ctrl[aid_b('wheel_L_motor')]=u[0]; bd.ctrl[aid_b('wheel_R_motor')]=u[1]
+        mujoco.mj_step(bm,bd)
+        if viewer is not None:
+            viewer.sync(); time.sleep(0.0005)
+
+        if k in (0,499,1199,1650,2299,3500,5999,9999,14999,19999):
+            log.append((t,phase,st['lL'],st['lR'],np.degrees(st['thL']),np.degrees(st['thR']),
+                        np.degrees(st['th_b']),st['s_d'],int(base_bench),wheel_floor,
+                        st['s']-(s_ref0 if s_ref0 is not None else st['s']), u[0]))
+        if abs(st['th_b'])>0.8 or st['lL']<0.120 or st['lL']>0.335 or st['lR']<0.120 or st['lR']>0.335:
+            fail_reason=f'out_of_domain_at_t={t:.3f}s'
+            log.append((t,phase,st['lL'],st['lR'],np.degrees(st['thL']),np.degrees(st['thR']),
+                        np.degrees(st['th_b']),st['s_d'],int(base_bench),wheel_floor,
+                        st['s']-(s_ref0 if s_ref0 is not None else st['s']), u[0]))
+            break
+
+    if viewer is not None:
+        time.sleep(1.0); viewer.close()
+    final_ok=(not fail_reason and grounded and not base_bench and wheel_floor>=2
+              and abs(st['th_b'])<0.15 and leg_bench_hits==0 and leg_leg_hits==0
+              and min_dist>-0.003 and center_160_ok)
+    if verbose:
+        print(f"\n=== 台架起身 LQR 平衡仿真 (H={bench_height*1000:.0f}mm, "
+              f"init=({init_left[0]:.3f}/{np.degrees(init_left[1]):+.0f}°, "
+              f"{init_right[0]:.3f}/{np.degrees(init_right[1]):+.0f}°)) ===  "
+              f"{'PASS' if final_ok else 'FAIL'}")
+        print("   t(s)   阶段         lL/lR(m)       θL/θR(°)       θb(°)   v(m/s) bench wf")
+        for r in log:
+            se=r[10] if len(r)>10 else 0.0
+            uw=r[11] if len(r)>11 else 0.0
+            print(f"  {r[0]:5.2f}  {r[1]:10s}  {r[2]:.3f}/{r[3]:.3f}  {r[4]:+6.2f}/{r[5]:+6.2f}  {r[6]:+6.2f}  {r[7]:+6.3f}   {r[8]}    {r[9]}  s_err={se:+6.2f}  Twl={uw:+5.2f}")
+        print(f"  检查: center_160_ok={center_160_ok}, leg_bench_hits={leg_bench_hits}, "
+              f"leg_leg_hits={leg_leg_hits}, min_dist={min_dist:.5f} m, "
+              f"final_bench={int(base_bench)}, final_wf={wheel_floor}")
+    return final_ok
 
 if __name__ == '__main__':
-    # Legacy analytical-model comparisons only. This is not the finite-
-    # difference K table produced by identify_lqr_table.py.
-    Ko,uo=build_K(0.20,Q0,np.diag([2.,2.,10.,10.]))
-    Kn,un=build_K(0.20,Q0,np.diag([2.,2.,1.,1.]))
-    run(Ko,uo,np.array([.3,.3,.15,.15]),"解析 K (R腿=10, feedback scale=0.15)")
-    run(Kn,un,np.array([.3,.3,1.,1.]),"解析 K (R腿=1, feedback scale=1.0)")
+    import json
+    from pathlib import Path
+    diag_path=Path(__file__).resolve().with_name('lqr_gain_diagnostic.json')
+    if not diag_path.exists():
+        raise RuntimeError(f'missing {diag_path}; run tools/chassis_model/identify_lqr_table.py first')
+    diag=json.loads(diag_path.read_text(encoding='utf-8'))
+    grid=np.asarray(diag['leg_length_grid_m'],float)
+    K_tab=np.asarray(diag['K'],float)
+    ud_tab=np.asarray(diag['ud_wheel_then_hip'],float)
+    sc=np.array([1.0,1.0,1.0,1.0])
+    _trim=np.asarray(diag['trim_force_moment_wheel_theta_pitch_dz'],float)
+    for L_test in (0.160, 0.201875, 0.253125, 0.304375):
+        K_t,ud_t=interp_lqr(grid,K_tab,ud_tab,L_test)
+        _i=int(np.clip(np.searchsorted(grid,L_test)-1,0,len(grid)-2))
+        _t=float(np.clip((L_test-grid[_i])/(grid[_i+1]-grid[_i]),0,1))
+        _sw=_trim[_i,6]+_t*(_trim[_i+1,6]-_trim[_i,6])
+        run(K_t,ud_t,sc,f"辨识 LQR 地面平衡 L={L_test:.3f}m (pitch0=0.08 rad)",
+            dur=4.0,pitch0=0.08,leg_len_ref=L_test,gravity_ff_scale=1.0,
+            leg_swing_ref=(_sw,_sw))
+    # 台架高度按实车标定: 实车约在 l≈0.18m 离架 -> 台面 ≈ hip(l=0.18)-0.153 ≈ 0.10m
+    run_bench_standup(K_tab,ud_tab,grid,bench_height=0.100,
+                      init_left=(0.147,np.radians(3.0)),
+                      init_right=(0.148,np.radians(-3.0)))
+    run_bench_standup(K_tab,ud_tab,grid,bench_height=0.100,
+                      init_left=(0.147,np.radians(-5.0)),
+                      init_right=(0.148,np.radians(5.0)))

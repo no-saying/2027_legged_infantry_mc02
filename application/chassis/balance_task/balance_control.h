@@ -15,6 +15,11 @@ typedef struct
     float x_err[10];
     float u_d[4];   /* 辨识表查出的平衡前馈 */
     float u[4];
+    /* 稳态积分: 消除恒定偏置 (速度/俯仰), 误差小且持续稳定后才接入 */
+    float i_sd;
+    float i_thb;
+    uint16_t int_hold;
+    uint8_t int_on;
     uint8_t valid;
 } BalanceControl_t;
 

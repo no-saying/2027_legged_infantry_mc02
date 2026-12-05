@@ -83,23 +83,73 @@ int OutputMap_Apply(const JointState_t *joints, const LegLengthCtrl_t *leg_ctrl,
         wheels == 0 || legs == 0)
         return -1;
 
-    /* 物理右: active[0]=thigh_L, active[1]=rocker_L1 */
-    LegKinematics_VirtualToJoint(LEG_SIDE_RIGHT,
-                                 joints->q_active[0], joints->q_active[1],
-                                 leg_ctrl->force[LEG_SIDE_RIGHT],
-                                 u->leg_torque[LEG_SIDE_RIGHT],
-                                 &tau_front_r, &tau_rear_r);
-    /* 物理左: active[2]=thigh_R, active[3]=rocker_R1 */
-    LegKinematics_VirtualToJoint(LEG_SIDE_LEFT,
-                                 joints->q_active[2], joints->q_active[3],
-                                 leg_ctrl->force[LEG_SIDE_LEFT],
-                                 u->leg_torque[LEG_SIDE_LEFT],
-                                 &tau_front_l, &tau_rear_l);
+    /* 腿长/摆角动态解耦 (已拟合的 k(l)):
+     * 机构质量矩阵非对角, 给腿长力 F 会同时产生 θ̈。按 k(l) 同时施加
+     * M_comp = k(l)·F 抵消 F 对摆角的激励, 这样腿长环和摆角 PD 在
+     * (l, θ) 坐标里互不打架。注意 k2 (M->l 方向) 实测非单调, 未启用。 */
+    {
+        float m_r = u->leg_torque[LEG_SIDE_RIGHT];
+        float m_l = u->leg_torque[LEG_SIDE_LEFT];
+        float l_r = joints->leg[LEG_SIDE_RIGHT].length;
+        float l_l = joints->leg[LEG_SIDE_LEFT].length;
+        if (isfinite(l_r))
+            m_r += couple_k(l_r) * leg_ctrl->force[LEG_SIDE_RIGHT];
+        if (isfinite(l_l))
+            m_l += couple_k(l_l) * leg_ctrl->force[LEG_SIDE_LEFT];
+
+        /* 物理右: active[0]=thigh_L, active[1]=rocker_L1 */
+        LegKinematics_VirtualToJoint(LEG_SIDE_RIGHT,
+                                     joints->q_active[0], joints->q_active[1],
+                                     leg_ctrl->force[LEG_SIDE_RIGHT],
+                                     m_r,
+                                     &tau_front_r, &tau_rear_r);
+        /* 物理左: active[2]=thigh_R, active[3]=rocker_R1 */
+        LegKinematics_VirtualToJoint(LEG_SIDE_LEFT,
+                                     joints->q_active[2], joints->q_active[3],
+                                     leg_ctrl->force[LEG_SIDE_LEFT],
+                                     m_l,
+                                     &tau_front_l, &tau_rear_l);
+    }
 
     tau_front_r = clampf(tau_front_r, -JOINT_TORQUE_MAX, JOINT_TORQUE_MAX);
     tau_rear_r = clampf(tau_rear_r, -JOINT_TORQUE_MAX, JOINT_TORQUE_MAX);
     tau_front_l = clampf(tau_front_l, -JOINT_TORQUE_MAX, JOINT_TORQUE_MAX);
     tau_rear_l = clampf(tau_rear_l, -JOINT_TORQUE_MAX, JOINT_TORQUE_MAX);
+
+    /* 过死点/关节硬限位保护 (所有输出路径共用):
+     * 机构翻过死点后, 拟合出的腿长/摆角不再随关节角变化, 控制看不出误差会
+     * 持续给力矩, 关节就被驱动着转圈 (实测右髋转过 421mm/−74° 后一直转)。
+     * 这里按关节本身兜底:
+     *   1) 关节角相对标定零点超 ±3.0rad -> 该腿力矩清零;
+     *   2) 关节角速率 >8rad/s 但腿长/摆角速率都很小 -> 判定过死点, 清零。
+     * 正常运动实测 |delta|可达 2.52rad (140mm/+15°), 关节速率峰值约 2~3rad/s。 */
+    {
+        float qref[4];
+        int s;
+        JointCalibration_GetActiveRef(qref);
+        for (s = 0; s < CHASSIS_LEG_NUM; s++)
+        {
+            const LegState_t *lg = &joints->leg[s];
+            int f = (s == LEG_SIDE_RIGHT) ? 0 : 2;
+            int r = f + 1;
+            int bad = 0;
+            float *tf = (s == LEG_SIDE_RIGHT) ? &tau_front_r : &tau_front_l;
+            float *tr = (s == LEG_SIDE_RIGHT) ? &tau_rear_r : &tau_rear_l;
+
+            if (fabsf(joints->q_active[f] - qref[f]) > 3.0f ||
+                fabsf(joints->q_active[r] - qref[r]) > 3.0f)
+                bad = 1;
+            if ((fabsf(joints->q_rate_active[f]) > 8.0f ||
+                 fabsf(joints->q_rate_active[r]) > 8.0f) &&
+                fabsf(lg->length_dot) < 0.05f && fabsf(lg->swing_dot) < 0.3f)
+                bad = 1;
+            if (bad)
+            {
+                *tf = 0.0f;
+                *tr = 0.0f;
+            }
+        }
+    }
 
     /* 主动关节顺序 [thigh_L, rocker_L1, thigh_R, rocker_R1] */
     tau_active[0] = tau_front_r;

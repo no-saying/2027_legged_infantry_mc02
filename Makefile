@@ -155,6 +155,7 @@ application/chassis/model/leg_geometry.c \
 application/chassis/model/chassis_model.c \
 application/chassis/model/lqr_gain.c \
 application/chassis/model/model_generated.c \
+application/chassis/model/lqr_ident_table.c \
 application/chassis/sense_algorithm/sensor_snapshot.c \
 application/chassis/sense_algorithm/chassis_estimator.c \
 application/chassis/sense_algorithm/joint_calibration.c \

@@ -102,9 +102,14 @@ void WheelOdometry_Update(const JointState_t *joints, const float wheel_omega[2]
         /* 投影到近世界系前向 */
         relative = cp * vx + sp * sr * vy + sp * cr * vz;
 
-        /* 轮子绝对角速度 (前向为正) */
+        /* 轮子绝对角速度 (前向为正)。
+         * 车体速度 = 轮子滚动速度 - 轮心相对机体的速度 (relative):
+         * 不打滑时轮心对地速度就等于 R·ω, 而轮心相对机体的运动 (腿伸缩/
+         * 摆动 + 机体旋转) 已经包含在滚动里, 必须减掉。
+         * 原来写 "+ relative" 等于把腿的运动算两遍: 腿一伸一摆, 静止的车
+         * 也会被算出 0.2~0.7 m/s 的假速度, 位置/速度环因此不可用 (实测). */
         omega = wheel_omega[side] * cfg.wheel_dir_sign[side];
-        vwheel = cfg.wheel_radius * (omega - wy) + relative;
+        vwheel = cfg.wheel_radius * (omega - wy) - relative;
 
         if (side == 0)
             out->left = vwheel;

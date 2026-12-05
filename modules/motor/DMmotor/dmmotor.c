@@ -824,7 +824,20 @@ uint32_t DMMotorControlStep(DMMotorInstance *motor)
         return 20U;
     DMMotorApplyTuning(motor);
     if (!DMMotorPrepareControlMode(motor))
+    {
+        /* 只有电机确实已在 MIT 模式 (已确认或上报 MIT) 时才发零力矩帧。
+         * 刚上电时电机可能还在 flash 保存的位置模式: 同样的 8 字节帧会被
+         * 它当成位置指令 (全 0 = 去位置 0), 上电瞬间把关节驱动过去
+         * (实测腿往前摆)。未切到 MIT 时这里不发帧, 由 PrepareControlMode
+         * 先发复位停止内部伺服, 关节保持自由态。 */
+        if (motor->control_mode == DM_CTRL_MIT &&
+            (motor->control_mode_confirmed ||
+             motor->reported_control_mode == DM_CTRL_MIT))
+        {
+            DMMotorTransmitTorque(motor, 0.0f);
+        }
         return 20U;
+    }
     if (motor->stop_flag == MOTOR_STOP)
     {
         DMMotorResetControl(motor);

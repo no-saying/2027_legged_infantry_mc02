@@ -14,6 +14,28 @@ typedef struct
     PIDInstance pid[CHASSIS_LEG_NUM];
     float force[CHASSIS_LEG_NUM];
     float gravity_scale; /* 1=正常落地支撑; 0=架空测试(无体重压在腿上) */
+    /* 车体俯仰角 (模型约定, 抬头为正, rad), 由调用方每拍更新。
+     * 重力沿腿的分量取决于腿相对世界系的夹角 = 摆角 + 车体俯仰;
+     * 只用机体系摆角会在车体俯仰时把补偿相位算错。 */
+    float body_pitch;
+    /* 突破推力 (N): 折叠段(130~148mm)需要远大于 90N 的力才能越过。
+     * 由调用方平滑斜坡给出/撤掉, 叠加到腿长力的输出上。 */
+    float breakaway;
+    /* 腿长速率一阶低通状态 (用于阻尼项, 避免编码器噪声)。左右腿各一个,
+     * 不能共用一个状态: 500Hz 循环里先算左腿再算右腿, 共用会互相污染滤波值,
+     * 一条腿动会把阻尼扰动串到另一条腿。 */
+    float len_rate_f[CHASSIS_LEG_NUM];
+    /* 伸展速度环 (抬升阶段用, 比位置 PID+突破力优雅):
+     * vel_ref>0 时直接控伸展速率, 积分项自动破静摩擦/楔死, 力按需增长;
+     * vel_ref==0 时回退到位置 PID。 */
+    float vel_ref;                          /* m/s, 0=位置模式 */
+    float vel_integ[CHASSIS_LEG_NUM];       /* 速度环积分 (N) */
+    /* 抬升伸展助力 (1=启用, 0=关闭): 车重全部压到腿上后, 几何减速 +
+     * 关节摩擦让位置环在 5~10mm 误差处只能出几牛, 腿会停在目标下面几毫米
+     * (实测 162.7/167.3 距目标 7.6mm 静止, 力 85N≈车重)。启用后在
+     * 误差 >3mm 时平滑叠加最多 22N 助力, 误差收敛到 3mm 内自动消失,
+     * 不会像常值推力那样顶过头。 */
+    float extend_assist;
 } LegLengthCtrl_t;
 
 void LegLengthCtrl_Init(LegLengthCtrl_t *ll);

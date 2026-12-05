@@ -64,4 +64,10 @@ void JointCalibration_ActiveToMotorForce(const float tau_active[4], float tau_mo
 void JointCalibration_GetLegJoints(const float e_id[4], LegSide_e side,
                                    float *front, float *rear);
 
+/**
+ * @brief 取标定参考姿态的主动关节角 [thigh_L, rocker_L1, thigh_R, rocker_R1]
+ *        供输出层做过死点/关节硬限位判断。
+ */
+void JointCalibration_GetActiveRef(float q_ref[4]);
+
 #endif /* CHASSIS_JOINT_CALIBRATION_H */

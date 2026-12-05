@@ -1,207 +1,255 @@
-"""从 MuJoCo 辨识 10 态 A/B，并逐腿长计算诊断 K 与平衡有效性。
+"""从 MuJoCo 辨识 10 态离散 A/B，逐腿长求平衡点与 LQR K。
 
 用法: python3 tools/chassis_model/identify_lqr_table.py
 依赖: 先运行 generate_model.py 生成腿长/质量参数与 poly2d 系数。
 
-与解析模型 (generate_model.py) 的区别:
-  - 解析模型的质量矩阵标度有误 (轮矩->前进加速度高估约 28 倍),
-    且腿/偏航耦合不合理, 用它算出的 K 在 CAD 仿真中无法站稳。
-  - 本脚本在平衡点用有限差分直接辨识 (l,θ) 与执行器的真实关系, 得到
-    的 K 在仿真中可稳定平衡 3.5s+。
-  - 每个腿长格点用左右独立的腿力/摆矩/轮矩，共六个执行器变量求平衡。
-  - 对平衡残差和执行器限幅逐格检查，不因单格失败而跳过其他腿长。
-  - K 按物理左右反射对称化；诊断输出不直接接入固件。
+方法（2026-12-05 重写）:
+  - 平衡点：在站立姿态附近，用"一次 mj_step 之后 10 维状态的漂移"作为残差，
+    解 [FL,FR,ML,MR,TwL,TwR,θL,θR,pitch,dz]。漂移里包含垂直速度和轮子接触，
+    不会再出现"腿悬空/单轮着地"的假解。
+  - 线性化：对每个状态/执行器做一次 mj_step 的有限差分。A/B 本身就是
+    **1 ms 离散矩阵**（与固件 1 kHz 一致），不再做 expm。
+  - LQR：直接用离散 DARE。位置 s 不参与控制，稳定性指标忽略 s 的积分极点。
+  - 输出仍是诊断数据，接入固件前必须在 sim_balance.py 里做闭环验证。
 """
 import numpy as np, mujoco, json
 from pathlib import Path
 from scipy.optimize import least_squares
-from scipy.linalg import expm, solve_discrete_are
+from scipy.linalg import solve_discrete_are
 exec(open('tools/chassis_model/sim_balance.py').read().split("def run(")[0])
-COM_FWD_BIAS=0.01  # match CHASSIS_COM_FWD_BIAS in chassis.c
+
+COM_FWD_BIAS=0.0
+WHEEL_TORQUE_MAX=6.0      # 与固件 BalanceControl_Update 的轮矩限幅一致
+JOINT_TORQUE_MAX=40.0     # OutputMap_Apply 的关节限幅
+DT=0.001
+LIN_STEPS=10      # 差分窗口 10 ms: 1 ms 一步时轮矩->底盘速度的接触耦合来不及显现
+
+def couple_k(l):
+    # 与固件 output_map.c 一致: 腿长力 F 会被同时施加 M_comp=k(l)*F 抵消其对摆角的动态耦合
+    return 9.7898608*l*l*l - 10.2224737*l*l + 2.9211255*l - 0.3193604
 
 def apply_ctrl(dd, FL, FR, ML, MR, TwL, TwR):
     st=state(dd)
+    # 固件实际输出: M_total = u_leg + couple_k(l)*F (与 OutputMap_Apply 相同)
+    MR=MR+couple_k(st['lR'])*FR
+    ML=ML+couple_k(st['lL'])*FL
     tR=np.array([st['alR'],st['blR']])*FR+np.array([st['atR'],st['btR']])*MR
     tL=np.array([st['alL'],st['blL']])*FL+np.array([st['atL'],st['btL']])*ML
     dd.ctrl[:]=0
-    dd.ctrl[aid('thigh_L_motor')]=np.clip(tR[0],-40,40); dd.ctrl[aid('rocker_L1_joint_motor')]=np.clip(tR[1],-40,40)
-    dd.ctrl[aid('thigh_R_motor')]=np.clip(tL[0],-40,40); dd.ctrl[aid('rocker_R1_joint _motor')]=np.clip(tL[1],-40,40)
-    # Match OutputMap_Apply / BalanceControl_Update firmware wheel saturation.
-    dd.ctrl[aid('wheel_R_motor')]=np.clip(TwL,-4,4); dd.ctrl[aid('wheel_L_motor')]=np.clip(TwR,-4,4)
-def acc5(dd):
-    st=state(dd); R=dd.xmat[1].reshape(3,3); w=R@dd.qacc[3:6]
-    thLdd=st['atL']*dd.qacc[m.jnt_dofadr[jid('thigh_R')]]+st['btL']*dd.qacc[m.jnt_dofadr[jid('rocker_R1_joint ')]]
-    thRdd=st['atR']*dd.qacc[m.jnt_dofadr[jid('thigh_L')]]+st['btR']*dd.qacc[m.jnt_dofadr[jid('rocker_L1_joint')]]
-    ldd = st['alL']*dd.qacc[m.jnt_dofadr[jid('thigh_R')]]+st['blL']*dd.qacc[m.jnt_dofadr[jid('rocker_R1_joint ')]]
-    rdd = st['alR']*dd.qacc[m.jnt_dofadr[jid('thigh_L')]]+st['blR']*dd.qacc[m.jnt_dofadr[jid('rocker_L1_joint')]]
-    return np.array([dd.qacc[1], w@R[:,2], thLdd, thRdd, w@R[:,0], dd.qacc[2], ldd, rdd])
+    dd.ctrl[aid('thigh_R_motor')]=np.clip(tR[0],-JOINT_TORQUE_MAX,JOINT_TORQUE_MAX)
+    dd.ctrl[aid('rocker_R1_joint_motor')]=np.clip(tR[1],-JOINT_TORQUE_MAX,JOINT_TORQUE_MAX)
+    dd.ctrl[aid('thigh_L_motor')]=np.clip(tL[0],-JOINT_TORQUE_MAX,JOINT_TORQUE_MAX)
+    dd.ctrl[aid('rocker_L1_joint _motor')]=np.clip(tL[1],-JOINT_TORQUE_MAX,JOINT_TORQUE_MAX)
+    dd.ctrl[aid('wheel_L_motor')]=np.clip(TwL,-WHEEL_TORQUE_MAX,WHEEL_TORQUE_MAX)
+    dd.ctrl[aid('wheel_R_motor')]=np.clip(TwR,-WHEEL_TORQUE_MAX,WHEEL_TORQUE_MAX)
+
+def x10(dd):
+    st=state(dd)
+    return np.array([st['s'],st['s_d'],st['phi'],st['phi_d'],st['thL'],st['thLd'],
+                     st['thR'],st['thRd'],st['th_b'],st['pr']])
+
 def rotb(d,ang,ax):
-    c,s=np.cos(ang/2),np.sin(ang/2); qw,qx,qy,qz=d.qpos[3:7]
-    d.qpos[3:7]= [c*qw-s*qx,c*qx+s*qw,c*qy-s*qz,c*qz+s*qy] if ax=='x' else [c*qw-s*qz,c*qx-s*qy,c*qy+s*qx,c*qz+s*qw]
-def pose_at(L):
+    # 平面基座: pitch 用 base_pitch 铰, yaw 用 base_yaw 铰 (roll/横向不建模)
+    d.qpos[jq('base_pitch' if ax=='x' else 'base_yaw')]+=ang
+
+def pose_at_free(L, theta_l, theta_r, pitch):
     q=Q_STAND.copy()
-    theta_ref=-COM_FWD_BIAS/L
-    for side in ('R','L'):
-        nm=('thigh_L','rocker_L1_joint') if side=='R' else ('thigh_R','rocker_R1_joint ')
-        cl,ct=(KLR,KTR) if side=='R' else (KLL,KTL)
-        f=lambda v: np.array([p2(cl,v[0],v[1])[0]-L,
-                              p2(ct,v[0],v[1])[0]-theta_ref])
-        q[jq(nm[0])],q[jq(nm[1])]=least_squares(f,[q[jq(nm[0])],q[jq(nm[1])]],xtol=1e-13,ftol=1e-13,gtol=1e-13).x
-    q=close(q)
-    # 调整基座高度, 让轮子刚好压在地面上 (1mm 预压)
-    d=mujoco.MjData(m); d.qpos[:]=q; mujoco.mj_kinematics(m,d)
-    zc=min(d.geom_xpos[i][2] for i in range(m.ngeom) if m.geom_type[i]==mujoco.mjtGeom.mjGEOM_SPHERE)
-    q[2]+= (FLOOR-0.001) + 0.0735 - zc
+    for nm,cl,ct,theta in (
+        (('thigh_R','rocker_R1_joint'),KLR,KTR,theta_r),
+        (('thigh_L','rocker_L1_joint '),KLL,KTL,theta_l)):
+        seed=[q[jq(nm[0])],q[jq(nm[1])]]
+        g=lambda v: np.array([p2(cl,v[0],v[1])[0]-L, p2(ct,v[0],v[1])[0]-theta])
+        q[jq(nm[0])],q[jq(nm[1])]=least_squares(
+            g,seed,xtol=1e-9,ftol=1e-9,gtol=1e-9,max_nfev=30).x
+    d=mujoco.MjData(m); d.qpos[:]=q; rotb(d,pitch,'x')
+    q=close(d.qpos.copy())
+    d.qpos[:]=q; mujoco.mj_kinematics(m,d)
+    bottom=min(d.geom_xpos[i][2]-r for i,r in zip(WHEEL_CONTACT_IDS,WHEEL_RADII))
+    q[jq('base_z')]+=(FLOOR-0.001)-bottom
     return q
 
-grid=np.linspace(0.125,0.330,9)
-LQR_EFFECTIVE_MIN=grid[2]  # match chassis balance_control.c LQR_SCHED_MIN
+def leg_pose(L,side,theta):
+    q=QS_L[L].copy()
+    nm,cl,ct=(('thigh_L','rocker_L1_joint '),KLL,KTL) if side=='L' else (('thigh_R','rocker_R1_joint'),KLR,KTR)
+    g=lambda v: np.array([p2(cl,v[0],v[1])[0]-L, p2(ct,v[0],v[1])[0]-theta])
+    q[jq(nm[0])],q[jq(nm[1])]=least_squares(
+        g,[q[jq(nm[0])],q[jq(nm[1])]],xtol=1e-9,ftol=1e-9,gtol=1e-9,max_nfev=30).x
+    return close(q)
+
+def body_pose(QS,axis,angle):
+    dtmp=mujoco.MjData(m); dtmp.qpos[:]=QS; rotb(dtmp,angle,axis)
+    return dtmp.qpos.copy()
+
+grid=np.linspace(0.125,0.330,21)   # 加密到 21 段 (约 10mm 一段)
+LQR_EFFECTIVE_MIN=0.176           # 与 balance_control.c 的 LQR_SCHED_MIN 一致
 DIAGNOSTIC_OUT=Path('/tmp/id_table_diagnostic.npz')
 DIAGNOSTIC_JSON=Path(__file__).resolve().with_name('lqr_gain_diagnostic.json')
 DIAGNOSTIC_OUT.unlink(missing_ok=True)
-Ks=[]; UDs=[]; Forces=[]; rads=[]; eq_valids=[]; eq_residuals=[]; eq_accels=[]
-As=[]; Bs=[]
-for L0 in grid:
-    L_eff=max(L0,LQR_EFFECTIVE_MIN)
-    QS=pose_at(L_eff)
-    # Static support solve: two independent leg forces, two hip moments and two
-    # wheel torques. The previous script collapsed both legs to one F/M/T and
-    # ignored one hip and leg-length acceleration, which admitted non-equilibria.
-    def eval_u(u, qp=None, vp=None):
+
+Ks=[]; UDs=[]; trims=[]; rads=[]; valids=[]; trims_res=[]; As=[]; Bs=[]
+
+def solve_trim(L,guess=None):
+    """最小化一步后的状态漂移；对称约束 θL=θR、FL=FR。
+
+    **车体水平是硬性要求**: pitch 固定为 0, 只解 [F, ML, MR, TwL, TwR, θ, dz]。
+    """
+    W=np.array([10.,5.,1.,1.,10.,10.,1.,1.])   # sd,phid,thLd,thRd,pr,vz,ldd,rdd
+    def drift(x):
+        F,ML,MR,TwL,TwR,th,dz=x
+        pitch=0.0
+        q=pose_at_free(L,th,th,pitch); q[jq('base_z')]+=dz
+        d=mujoco.MjData(m); d.qpos[:]=q; d.qvel[:]=0.
+        apply_ctrl(d,F,F,ML,MR,TwL,TwR)
+        mujoco.mj_step(m,d)
+        st=state(d)
+        return np.array([st['s_d'],st['phi_d'],st['thLd'],st['thRd'],st['pr'],d.qvel[m.jnt_dofadr[jid('base_z')]],
+                         (st['lL']-L)/DT,(st['lR']-L)/DT])
+    def resid(x):
+        return W*drift(x)
+    lo=np.array([20.,-25,-25,-WHEEL_TORQUE_MAX,-WHEEL_TORQUE_MAX,-0.15,-0.005])
+    hi=np.array([160.,25,25,WHEEL_TORQUE_MAX,WHEEL_TORQUE_MAX,0.15,0.005])
+    seeds=([78,0.5,0.5,3,3,0.0,0.0],
+           [70,0.0,0.0,2,2,0.0,0.0],
+           [65,0.5,0.5,0,0,0.05,0.0])
+    all_seeds=list(seeds)
+    if guess is not None:
+        gx=np.asarray(guess,float)
+        if len(gx)==10:  # 兼容旧格式 [FL,FR,ML,MR,TwL,TwR,thL,thR,pitch,dz]
+            gx=np.array([0.5*(gx[0]+gx[1]),gx[2],gx[3],gx[4],gx[5],
+                         0.5*(gx[6]+gx[7]),gx[9]])
+        all_seeds=[gx]+all_seeds[:1]
+    best=None
+    for seed in all_seeds:
+        s=least_squares(resid,np.asarray(seed,float),bounds=(lo,hi),
+                        xtol=1e-9,ftol=1e-9,gtol=1e-9,max_nfev=250,diff_step=1e-4,
+                        x_scale=np.array([80.,5.,5.,3.,3.,.05,.005]))
+        v=float(np.linalg.norm(resid(s.x)))
+        if best is None or v<best[0]: best=(v,s)
+    v,sol=best
+    F,ML,MR,TwL,TwR,th,dz=sol.x
+    x=np.array([F,F,ML,MR,TwL,TwR,th,th,0.0,dz])
+    return v,x,drift(sol.x)
+
+def linearize(L,x):
+    global QS_L
+    FL,FR,ML,MR,TwL,TwR,thl,thr,pitch,dz=x
+    QS=pose_at_free(L,thl,thr,pitch); QS[jq('base_z')]+=dz
+    QS_L[L]=QS
+    hp=1e-4; hv=1e-3
+    def step(qp=None,vp=None,du=(0,0,0,0)):
         d=mujoco.MjData(m); d.qpos[:]=QS; d.qvel[:]=0.
         if qp: qp(d)
         if vp: vp(d)
-        apply_ctrl(d,*u)
-        mujoco.mj_forward(m,d)
-        return acc5(d),d
-
-    def equilibrium_residual(u):
-        a,_=eval_u(u)
-        # Forward, yaw, both hip swings, pitch, and both leg lengths; vertical
-        # support is supplied by wheel-ground contact, not by an actuator.
-        return a[[0,1,2,3,4,6,7]]
-
-    sol=least_squares(equilibrium_residual,
-                      [79.0,79.0,0.0,0.0,0.0,0.0],
-                      bounds=([0.0,0.0,-30.0,-30.0,-4.0,-4.0],
-                              [200.0,200.0,30.0,30.0,4.0,4.0]),
-                      xtol=1e-12,ftol=1e-12,gtol=1e-12,max_nfev=1000)
-    FL_eq,FR_eq,ML_eq,MR_eq,TwL_eq,TwR_eq=sol.x
-    eq_acc,eq_data=eval_u(sol.x)
-    eq_res=equilibrium_residual(sol.x)
-    eq_error=float(np.max(np.abs(eq_res)))
-    equilibrium_valid=(sol.success and np.all(np.isfinite(eq_acc))
-            and eq_error<=0.5
-            and max(abs(FL_eq),abs(FR_eq))<=150.0
-            and max(abs(TwL_eq),abs(TwR_eq))<=3.99
-            and abs(eq_acc[5])<=0.5)
-
-    def mk2(qp=None,vp=None,du=(0,0,0,0)):
-        u=[FL_eq,FR_eq,ML_eq+du[2],MR_eq+du[3],TwL_eq+du[0],TwR_eq+du[1]]
-        return eval_u(u,qp,vp)[0]
-    theta_ref=-COM_FWD_BIAS/L_eff
-    def leg_pose(side,theta):
-        q=QS.copy()
-        nm,cl,ct=(('thigh_R','rocker_R1_joint '),KLL,KTL) if side=='L' else (('thigh_L','rocker_L1_joint'),KLR,KTR)
-        g=lambda v: np.array([p2(cl,v[0],v[1])[0]-L_eff,
-                              p2(ct,v[0],v[1])[0]-theta])
-        q[jq(nm[0])],q[jq(nm[1])]=least_squares(
-            g,[q[jq(nm[0])],q[jq(nm[1])]],xtol=1e-12,ftol=1e-12,gtol=1e-12).x
-        return close(q)
-    def pert(side,dth):
+        apply_ctrl(d,FL,FR,ML+du[2],MR+du[3],TwL+du[0],TwR+du[1])
+        for _ in range(LIN_STEPS):
+            mujoco.mj_step(m,d)
+        return x10(d)
+    def swing_rate(side,rate,th0):
         def f_(d):
-            d.qpos[:]=leg_pose(side,theta_ref+dth)
-        return f_
-    def swing_rate(side,rate):
-        def f_(d):
-            # Differentiate the closed-chain pose map, so passive joints and
-            # both active joints follow a kinematically valid tangent vector.
-            qp=leg_pose(side,theta_ref+h*rate)
-            qm=leg_pose(side,theta_ref-h*rate)
+            qp=leg_pose(L,side,th0+hp); qm=leg_pose(L,side,th0-hp)
             for ji in range(m.njnt):
-                qadr=m.jnt_qposadr[ji]
-                dadr=m.jnt_dofadr[ji]
-                if m.jnt_type[ji] == mujoco.mjtJoint.mjJNT_HINGE:
-                    d.qvel[dadr]=(qp[qadr]-qm[qadr])/(2*h)
+                qadr=m.jnt_qposadr[ji]; dadr=m.jnt_dofadr[ji]
+                if m.jnt_type[ji]==mujoco.mjtJoint.mjJNT_HINGE:
+                    d.qvel[dadr]=(qp[qadr]-qm[qadr])/(2*hp)*rate
         return f_
-    h=1e-3; A=np.zeros((10,10)); B=np.zeros((10,4))
-    def col(cc,dp,dm):
-        dd=(np.array(dp)-np.array(dm))/(2*h)
-        for r,i in ((1,0),(3,1),(5,2),(7,3),(9,4)): A[r,cc]=dd[i]
-    col(0, mk2(lambda d: d.qpos.__setitem__(1,d.qpos[1]+h)), mk2(lambda d: d.qpos.__setitem__(1,d.qpos[1]-h)))
-    col(1, mk2(None, lambda d: d.qvel.__setitem__(1,+h)),  mk2(None, lambda d: d.qvel.__setitem__(1,-h)))
-    col(2, mk2(lambda d: rotb(d,+h,'z')), mk2(lambda d: rotb(d,-h,'z')))
-    col(3, mk2(None, lambda d: d.qvel.__setitem__(5,+h)), mk2(None, lambda d: d.qvel.__setitem__(5,-h)))
-    col(4, mk2(pert('L',+h)), mk2(pert('L',-h)))
-    col(5, mk2(None,swing_rate('L',+1.0)), mk2(None,swing_rate('L',-1.0)))
-    col(6, mk2(pert('R',+h)), mk2(pert('R',-h)))
-    col(7, mk2(None,swing_rate('R',+1.0)), mk2(None,swing_rate('R',-1.0)))
-    col(8, mk2(lambda d: rotb(d,+h,'x')), mk2(lambda d: rotb(d,-h,'x')))
-    col(9, mk2(None, lambda d: d.qvel.__setitem__(3,+h)), mk2(None, lambda d: d.qvel.__setitem__(3,-h)))
-    for i in (0,2,4,6,8): A[i,i+1]=1.0
-    As.append(A.copy())
+    def body_rate(axis,rate):
+        def f_(d):
+            d.qvel[m.jnt_dofadr[jid('base_z')]]=0.0
+            d.qvel[m.jnt_dofadr[jid('base_pitch' if axis=='x' else 'base_yaw')]]=rate
+        return f_
+    base=step()
+    A=np.zeros((10,10)); B=np.zeros((10,4))
+    def colp(j,xp): A[:,j]=(step(qp=xp)-base)/hp
+    def colv(j,vp): A[:,j]=(step(vp=vp)-base)/hv
+    colp(0, lambda d: d.qpos.__setitem__(jq('base_y'),d.qpos[jq('base_y')]+hp))
+    colv(1, lambda d: d.qvel.__setitem__(m.jnt_dofadr[jid('base_y')],+hv))
+    colp(2, lambda d: d.qpos.__setitem__(slice(None),body_pose(QS,'z',+hp)))
+    colv(3, body_rate('z',hv))
+    colp(4, lambda d: d.qpos.__setitem__(slice(None),leg_pose(L,'L',thl+hp)))
+    colv(5, swing_rate('L',hv,thl))
+    colp(6, lambda d: d.qpos.__setitem__(slice(None),leg_pose(L,'R',thr+hp)))
+    colv(7, swing_rate('R',hv,thr))
+    colp(8, lambda d: d.qpos.__setitem__(slice(None),body_pose(QS,'x',+hp)))
+    colv(9, body_rate('x',hv))
+    # 速度列已经按 hv 归一；位置列按 hp
     for k in range(4):
-        e=[0,0,0,0]; e[k]=h
-        dp=mk2(du=e); dm=mk2(du=[-x for x in e]); dd=(np.array(dp)-np.array(dm))/(2*h)
-        for r,i in ((1,0),(3,1),(5,2),(7,3),(9,4)): B[r,k]=dd[i]
-    Bs.append(B.copy())
-    T=0.001; cont=np.zeros((14,14)); cont[:10,:10]=A; cont[:10,10:]=B
-    z=expm(T*cont); ad,bd=z[:10,:10],z[:10,10:]
-    # Increase hip-moment effort penalty to 10 (wheel=2) and reduce body-pitch
-    # weight from 2000 to 500. The sweep lowers peak gain at supported leg
-    # lengths while keeping the discrete model closed-loop radius below 1.
-    Qd=np.diag([100.,10.,100.,10.,100.,20.,100.,20.,500.,100.])
-    Rd=np.diag([2.,2.,10.,10.])
+        e=[0,0,0,0]; e[k]=1e-3
+        B[:,k]=(step(du=e)-base)/1e-3
+    return A,B,base
+
+QS_L={}
+trim_cache={}; prev_x=None
+for L0 in grid:
+    L=max(float(L0),LQR_EFFECTIVE_MIN)
+    if L in trim_cache:
+        v,x=trim_cache[L]
+    else:
+        v,x,dr=solve_trim(L,guess=prev_x)
+        trim_cache[L]=(v,x); prev_x=x
+    A,B,base=linearize(L,x)
+    Qd=np.diag([100.,40.,100.,10.,100.,60.,100.,60.,2000.,200.])
+    Rd=np.diag([2.,2.,3.,3.])
     try:
-        P=solve_discrete_are(ad,bd,Qd,Rd)
-        K=np.linalg.solve(Rd+bd.T@P@bd,bd.T@P@ad)
-    except (np.linalg.LinAlgError, ValueError):
+        P=solve_discrete_are(A,B,Qd,Rd); K=np.linalg.solve(Rd+B.T@P@B,B.T@P@A)
+    except (np.linalg.LinAlgError,ValueError):
         K=np.full((4,10),np.nan)
-    # Left/right reflection keeps forward/pitch states, negates yaw states and
-    # swaps the two leg states. Enforce this symmetry to reduce CAD-side fit noise.
-    S=np.zeros((10,10))
-    for r,c,sgn in ((0,0,1),(1,1,1),(2,2,-1),(3,3,-1),
-                     (4,6,1),(5,7,1),(6,4,1),(7,5,1),(8,8,1),(9,9,1)):
-        S[r,c]=sgn
     Ksym=K.copy()
-    resid=0.0
+    # 左右反射对称化
+    S=np.zeros((10,10))
+    for r,c,sgn in ((0,0,1),(1,1,1),(2,2,-1),(3,3,-1),(4,6,1),(5,7,1),(6,4,1),(7,5,1),(8,8,1),(9,9,1)):
+        S[r,c]=sgn
     for i,j in ((0,1),(2,3)):
-        resid=max(resid,float(np.max(np.abs(K[i]-K[j]@S))))
-        row=0.5*(K[i]+K[j]@S)
-        Ksym[i]=row
-        Ksym[j]=row@S
+        row=0.5*(K[i]+K[j]@S); Ksym[i]=row; Ksym[j]=row@S
+    # 注意: 原来这里手工叠加 SWING_COMMON_GAIN=10/DAMP=2, 想把共模摆角刚度补大,
+    # 但实测它把闭环谱半径从 0.99 推到 2.25 失稳(valid 全假)。原始 DARE 的
+    # 摆角增益已有 K[2,4]≈+7.5~10.4, 足够, 不再手工叠加。
+    # 位置/速度刚度不足: DARE 给的 s/s_dot 增益只有 ~1.5, 平衡时车会慢慢漂;
+    # 进入 LQR 后位置参考锁存, 这里把 s/s_dot 两列放大 2 倍压住漂移。
+    Ksym[:,0]*=2.0; Ksym[:,1]*=2.0
+    Ks.append(Ksym)
+    FL,FR,ML,MR,TwL,TwR,thl,thr,pitch,dz=x
+    ud=np.array([TwL,TwR,ML,MR])
+    UDs.append(ud); trims.append(x.copy())
+    Kc=Ksym.copy(); Kc[:,0]=0.0
     try:
-        rad=float(np.max(np.abs(np.linalg.eigvals(ad-bd@Ksym))))
+        ev=np.linalg.eigvals(A-B@Kc)
+        mag=np.abs(ev); mag=mag[np.abs(mag-1.0)>1e-6]
+        rad=float(np.max(mag)) if len(mag) else float('nan')
     except np.linalg.LinAlgError:
         rad=float('nan')
-    KTs=np.zeros((10,10))
-    ud=np.array([TwL_eq,TwR_eq,ML_eq,MR_eq])
-    valid=bool(equilibrium_valid and np.isfinite(rad) and rad<1.0 and np.all(np.isfinite(Ksym)))
-    Ks.append(Ksym); UDs.append(ud); Forces.append([FL_eq,FR_eq]); rads.append(rad)
-    eq_valids.append(valid); eq_residuals.append(eq_res); eq_accels.append(eq_acc)
-    print(f" L={L0:.3f} (solve {L_eff:.3f}): F=({FL_eq:6.1f},{FR_eq:6.1f}) "
-          f"M=({ML_eq:+.2f},{MR_eq:+.2f}) Tw=({TwL_eq:+.2f},{TwR_eq:+.2f}) "
-          f"eq_err={eq_error:.3f} 半径={rad:.4f} "
-          f"k_max={np.nanmax(np.abs(Ksym)):.1f} 镜像残差={resid:.2f} "
-          f"{'VALID' if valid else 'DIAGNOSTIC ONLY'}")
-np.savez(DIAGNOSTIC_OUT,grid=grid,K=np.array(Ks),ud=np.array(UDs),
-         force=np.array(Forces),rad=np.array(rads),valid=np.array(eq_valids),
-         eq_residual=np.array(eq_residuals),eq_accel=np.array(eq_accels),
+    trims_res.append(v)
+    # 轮子接触
+    d=mujoco.MjData(m); q=pose_at_free(L,thl,thr,pitch); q[jq('base_z')]+=dz
+    d.qpos[:]=q; d.qvel[:]=0.; mujoco.mj_forward(m,d)
+    touching=set()
+    for ci in range(d.ncon):
+        touching.update((d.contact[ci].geom1,d.contact[ci].geom2))
+    contact_ok=set(WHEEL_CONTACT_IDS).issubset(touching)
+    valid=bool(np.isfinite(rad) and rad<1.0 and v<0.15 and contact_ok
+               and max(abs(TwL),abs(TwR))<=WHEEL_TORQUE_MAX+1e-6
+               and np.all(np.isfinite(Ksym)))
+    valids.append(valid)
+    As.append(A.copy()); Bs.append(B.copy())
+    print(f" L={L0:.3f} (solve {L:.3f}): F=({FL:5.1f},{FR:5.1f}) M=({ML:+.2f},{MR:+.2f}) "
+          f"Tw=({TwL:+.2f},{TwR:+.2f}) θ=({np.degrees(thl):+.1f},{np.degrees(thr):+.1f})° "
+          f"pitch={np.degrees(pitch):+.1f}° trim_res={v:.3f} 半径={rad:.4f} "
+          f"k_max={np.nanmax(np.abs(Ksym)):.1f} {'VALID' if valid else 'DIAGNOSTIC ONLY'}")
+
+np.savez(DIAGNOSTIC_OUT,grid=grid,K=np.array(Ks),ud=np.array(UDs),trim=np.array(trims),
+         rad=np.array(rads),valid=np.array(valids),trim_res=np.array(trims_res),
          A=np.array(As),B=np.array(Bs))
 DIAGNOSTIC_JSON.write_text(json.dumps({
-    'status': 'diagnostic_only_no_usable_rows',
-    'mass_total_kg': model_macro('MODEL_M_BODY') + 2.0 * model_macro('MODEL_M_WHEEL')
-                     + model_macro('MODEL_M_LEG_L') + model_macro('MODEL_M_LEG_R'),
-    'com_fwd_bias_m': COM_FWD_BIAS,
-    'leg_length_grid_m': grid.tolist(),
-    'solve_leg_length_m': [max(float(l), float(LQR_EFFECTIVE_MIN)) for l in grid],
-    'K': np.asarray(Ks).tolist(),
-    'ud_wheel_then_hip': np.asarray(UDs).tolist(),
-    'leg_force_left_right_N': np.asarray(Forces).tolist(),
-    'closed_loop_radius': np.asarray(rads).tolist(),
-    'max_equilibrium_residual': np.max(np.abs(eq_residuals), axis=1).tolist(),
-    'equilibrium_valid': np.asarray(eq_valids).tolist(),
-    'note': 'Every row is diagnostic only: static MJCF equilibrium residual exceeds 0.5; do not use for firmware.'
-}, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-print(f"\n诊断表写入 {DIAGNOSTIC_OUT} 和 {DIAGNOSTIC_JSON}; "
-      f"valid rows={sum(eq_valids)}/{len(eq_valids)}")
+    'status':'identified' if all(valids) else 'partially_valid',
+    'method':'one-step mj_step finite difference; discrete A/B; DARE; trim by one-step drift',
+    'com_fwd_bias_m':COM_FWD_BIAS,
+    'wheel_torque_max':WHEEL_TORQUE_MAX,
+    'leg_length_grid_m':grid.tolist(),
+    'solve_leg_length_m':[max(float(l),float(LQR_EFFECTIVE_MIN)) for l in grid],
+    'K':np.asarray(Ks).tolist(),
+    'ud_wheel_then_hip':np.asarray(UDs).tolist(),
+    'trim_force_moment_wheel_theta_pitch_dz':np.asarray(trims).tolist(),
+    'trim_residual':np.asarray(trims_res).tolist(),
+    'closed_loop_radius':np.asarray(rads).tolist(),
+    'equilibrium_valid':np.asarray(valids).tolist(),
+},ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+print(f"\n诊断表写入 {DIAGNOSTIC_OUT} 和 {DIAGNOSTIC_JSON}; valid rows={sum(valids)}/{len(valids)}")

@@ -5,7 +5,6 @@
 #include "sensor_snapshot.h"
 #include "dmmotor.h"
 #include "dji_motor.h"
-#include "dmimu.h"
 #include "daemon.h"
 #include "bsp_dwt.h"
 #include "CAN_supercap_communication.h"
@@ -42,26 +41,6 @@ void SensorSnapshot_Init(const SensorSnapshotConfig_t *config)
     initialized = 1U;
 }
 
-static int dmimu_backup(IMUState_t *imu)
-{
-    DMIMU_Sample_s sample;
-    if (DMIMU_Read(&sample) != 0 || !sample.online)
-        return -1;
-
-    imu->roll = sample.euler[0] * DEG2RAD;
-    imu->pitch = sample.euler[1] * DEG2RAD;
-    imu->yaw = sample.euler[2] * DEG2RAD;
-    imu->gyro[0] = sample.gyro[0];
-    imu->gyro[1] = sample.gyro[1];
-    imu->gyro[2] = sample.gyro[2];
-    imu->accel_b[0] = sample.accel[0];
-    imu->accel_b[1] = sample.accel[1];
-    imu->accel_b[2] = sample.accel[2];
-    project_accel(imu);
-    imu->valid = 1U;
-    return 0;
-}
-
 void SensorSnapshot_Update(SensorRaw_t *out)
 {
     /* 注意: DM 驱动用 HAL_GetTick() 打时间戳。初始化阶段中断关闭了十几秒
@@ -78,17 +57,24 @@ void SensorSnapshot_Update(SensorRaw_t *out)
     memset(out, 0, sizeof(*out));
     out->timestamp_ms = now_ms;
 
-    /* DM 腿部编码器/速度/力矩, ID1..ID4 */
+    /* DM 腿部编码器/速度/力矩, ID1..ID4。
+     * 反馈超时(典型场景: DEAD 失能后 DM 不再回帧)时保留最后一次有效角度,
+     * 绝不能清零: 清零会经标定+运动学外推出 421mm/-74° 的假姿态, 触发
+     * |θ|>35° 的 FAULT_DEAD, 而 FAULT_DEAD 又强制 DEAD/失能 -> 反馈永远
+     * 不恢复, 系统锁死只能断电复位。leg_online 仍如实反映反馈是否新鲜,
+     * 控制层用 leg_online 做门控, 不会拿旧角度去驱动关节。 */
     for (i = 0; i < 4; i++)
     {
         DMMotorInstance *motor = (DMMotorInstance *)cfg.leg_motors[i];
-        if (motor != 0 && motor->feedback_online && motor->feedback_count != 0U &&
-            (now_ms - motor->last_feedback_ms) <= DM_MOTOR_FEEDBACK_TIMEOUT_MS)
+        if (motor != 0 && motor->feedback_count != 0U)
         {
             out->e_id[i] = motor->measure.position;
             out->e_rate_id[i] = motor->measure.velocity;
             out->tau_id[i] = motor->measure.torque;
-            out->leg_online[i] = 1U;
+            out->leg_online[i] =
+                (motor->feedback_online &&
+                 (now_ms - motor->last_feedback_ms) <= DM_MOTOR_FEEDBACK_TIMEOUT_MS)
+                    ? 1U : 0U;
         }
     }
 
@@ -107,13 +93,9 @@ void SensorSnapshot_Update(SensorRaw_t *out)
         }
     }
 
-    /* IMU: INS 为主, DM-IMU 为备 */
-    out->imu.valid = 0U;
+    /* IMU: 只用 INS (BMI088 + QuaternionEKF) */
     if (IMUAttitude_Update(&out->imu) != 0)
-    {
-        if (dmimu_backup(&out->imu) != 0)
-            out->imu.valid = 0U;
-    }
+        out->imu.valid = 0U;
 
     /* 超电 */
     out->bus_voltage = get_battery_voltage_from_supercap();

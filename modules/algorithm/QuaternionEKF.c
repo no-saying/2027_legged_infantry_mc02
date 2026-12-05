@@ -34,6 +34,16 @@ float IMU_QuaternionEKF_K[18];
 float IMU_QuaternionEKF_H[18];
 
 static float invSqrt(float x);
+
+/* invSqrt 是快速近似(误差约 0.1%), 归一化后的四元数模长会略大于 1,
+ * 使其代数组合(重力方向余弦等)略微超出 [-1, 1]。acosf/asinf 收到越界实参会
+ * 直接返回 NaN, 并被乘进 K 与 xhat, 使整个 EKF 永久 NaN。
+ * 这里在反三角之前把实参饱和到定义域内。 */
+static float clamp_unit(float x)
+{
+    return x > 1.0f ? 1.0f : (x < -1.0f ? -1.0f : x);
+}
+
 static void IMU_QuaternionEKF_Observe(KalmanFilter_t *kf);
 static void IMU_QuaternionEKF_F_Linearization_P_Fading(KalmanFilter_t *kf);
 static void IMU_QuaternionEKF_SetH(KalmanFilter_t *kf);
@@ -99,6 +109,48 @@ void IMU_QuaternionEKF_Update(float gx, float gy, float gz, float ax, float ay, 
     // 0.5(Ohm-Ohm^bias)*deltaT,用于更新工作点处的状态转移F矩阵
     static float halfgxdt, halfgydt, halfgzdt;
     static float accelInvNorm;
+
+    /* ---- 输入保护 ----
+     * dt 会直接参与 0.5·Ω·dt、低通滤波的 dt/(dt+coef) 等除法。DWT 计数偶尔
+     * 会出现 dt==0(两次采样同一 CYCCNT)或 dt<0(计数回绕), 0/0 会立刻把低通
+     * 的 Accel 打成 NaN, 而 NaN 一旦进入 q/xhat 就永久传播(读回 q 全 -NaN,
+     * BMI088 源数据却是好的)。这里钳位 dt, 并对 NaN 输入做有限化。 */
+    if (!isfinite(dt) || dt <= 1.0e-6f || dt > 0.1f)
+        dt = 0.001f;
+    if (!isfinite(gx)) gx = 0.0f;
+    if (!isfinite(gy)) gy = 0.0f;
+    if (!isfinite(gz)) gz = 0.0f;
+    if (!isfinite(ax)) ax = 0.0f;
+    if (!isfinite(ay)) ay = 0.0f;
+    if (!isfinite(az)) az = 9.81f;
+
+    /* ---- NaN 恢复 ----
+     * 若四元数状态已经 NaN(前一次 dt 异常等), 从当前加速度重新初始化, 避免
+     * 滤波器永久死机(imu.valid 恒 0, FSM 卡 DEAD)。用加速度静置姿态重估
+     * Roll/Pitch, Yaw 置 0。 */
+    if (!isfinite(QEKF_INS.q[0]) || !isfinite(QEKF_INS.q[1]) ||
+        !isfinite(QEKF_INS.q[2]) || !isfinite(QEKF_INS.q[3]))
+    {
+        float n = sqrtf(ax * ax + ay * ay + az * az);
+        float axn, ayn, azn, ang, axis[3];
+        if (n < 1.0e-3f) n = 9.81f;
+        axn = ax / n; ayn = ay / n; azn = az / n;
+        ang = acosf(azn > 1.0f ? 1.0f : (azn < -1.0f ? -1.0f : azn));
+        axis[0] = -ayn; axis[1] = axn; axis[2] = 0.0f;
+        float an = sqrtf(axis[0] * axis[0] + axis[1] * axis[1]);
+        if (an < 1.0e-6f) { axis[0] = 1.0f; axis[1] = 0.0f; an = 1.0f; }
+        QEKF_INS.q[0] = cosf(ang / 2.0f);
+        QEKF_INS.q[1] = axis[0] / an * sinf(ang / 2.0f);
+        QEKF_INS.q[2] = axis[1] / an * sinf(ang / 2.0f);
+        QEKF_INS.q[3] = 0.0f;
+        QEKF_INS.GyroBias[0] = QEKF_INS.GyroBias[1] = QEKF_INS.GyroBias[2] = 0.0f;
+        for (int i = 0; i < 4; i++)
+            QEKF_INS.IMU_QuaternionEKF.xhat_data[i] = QEKF_INS.q[i];
+        for (int i = 4; i < 6; i++)
+            QEKF_INS.IMU_QuaternionEKF.xhat_data[i] = 0.0f;
+        QEKF_INS.Accel[0] = ax; QEKF_INS.Accel[1] = ay; QEKF_INS.Accel[2] = az;
+        QEKF_INS.ConvergeFlag = 0;
+    }
 
     /*   F, number with * represent vals to be set
      0      1*     2*     3*     4     5
@@ -200,7 +252,7 @@ void IMU_QuaternionEKF_Update(float gx, float gy, float gz, float ax, float ay, 
     // 利用四元数反解欧拉角
     QEKF_INS.Yaw = atan2f(2.0f * (QEKF_INS.q[0] * QEKF_INS.q[3] + QEKF_INS.q[1] * QEKF_INS.q[2]), 2.0f * (QEKF_INS.q[0] * QEKF_INS.q[0] + QEKF_INS.q[1] * QEKF_INS.q[1]) - 1.0f) * 57.295779513f;
     QEKF_INS.Pitch = atan2f(2.0f * (QEKF_INS.q[0] * QEKF_INS.q[1] + QEKF_INS.q[2] * QEKF_INS.q[3]), 2.0f * (QEKF_INS.q[0] * QEKF_INS.q[0] + QEKF_INS.q[3] * QEKF_INS.q[3]) - 1.0f) * 57.295779513f;
-    QEKF_INS.Roll = asinf(-2.0f * (QEKF_INS.q[1] * QEKF_INS.q[3] - QEKF_INS.q[0] * QEKF_INS.q[2])) * 57.295779513f;
+    QEKF_INS.Roll = asinf(clamp_unit(-2.0f * (QEKF_INS.q[1] * QEKF_INS.q[3] - QEKF_INS.q[0] * QEKF_INS.q[2]))) * 57.295779513f;
 
     // get Yaw total, yaw数据可能会超过360,处理一下方便其他功能使用(如小陀螺)
     if (QEKF_INS.Yaw - QEKF_INS.YawAngleLast > 180.0f)
@@ -350,7 +402,7 @@ static void IMU_QuaternionEKF_xhatUpdate(KalmanFilter_t *kf)
     // 计算预测值和各个轴的方向余弦
     for (uint8_t i = 0; i < 3; ++i)
     {
-        QEKF_INS.OrientationCosine[i] = acosf(fabsf(kf->temp_vector_data[i]));
+        QEKF_INS.OrientationCosine[i] = acosf(fabsf(clamp_unit(kf->temp_vector_data[i])));
     }
 
     // 利用加速度计数据修正

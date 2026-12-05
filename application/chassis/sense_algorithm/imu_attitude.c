@@ -9,6 +9,17 @@
 #define DEGTO_RAD 0.017453292519943295f
 #define GRAVITY   9.81f
 
+/* 车体绝对水平静止时的 IMU 姿态零位(实机标定, 20 次采样均值, std < 0.005°):
+ *   INS.Roll  = +1.624°   (旧板)
+ *   INS.Pitch = -3.230°   (旧板)
+ *   换板后重标定(2026-12-06): Roll +0.705°, Pitch -4.388°
+ * 扣除后车体水平时输出 pitch/roll 均为 0, 控制器的 level 参考才与物理水平面一致。
+ * 重新标定: 车体水平静止, 读 INS.Roll/INS.Pitch 的均值, 替换下面两个常数。 */
+#define IMU_ROLL_ZERO_DEG  (0.705f)
+#define IMU_PITCH_ZERO_DEG (-4.388f)
+#define IMU_ROLL_ZERO_RAD  (IMU_ROLL_ZERO_DEG * DEGTO_RAD)
+#define IMU_PITCH_ZERO_RAD (IMU_PITCH_ZERO_DEG * DEGTO_RAD)
+
 static attitude_t *ins;
 static float lever_arm[3] = {0.0f, 0.0f, 0.0f};
 
@@ -29,7 +40,7 @@ void IMUAttitude_SetLeverArm(const float arm[3])
 
 int IMUAttitude_Update(IMUState_t *out)
 {
-    float roll, pitch, cp, sp, sr, cr;
+    float roll, pitch, raw_roll, raw_pitch, cp, sp, sr, cr;
     float ax, ay, az;
     int i;
 
@@ -40,8 +51,12 @@ int IMUAttitude_Update(IMUState_t *out)
     if (ins == 0)
         return -1;
 
-    roll = ins->Roll * DEGTO_RAD;
-    pitch = ins->Pitch * DEGTO_RAD;
+    raw_roll = ins->Roll * DEGTO_RAD;
+    raw_pitch = ins->Pitch * DEGTO_RAD;
+
+    /* 对外输出扣除安装零位: 车体水平时 pitch/roll 为 0 */
+    roll = raw_roll - IMU_ROLL_ZERO_RAD;
+    pitch = raw_pitch - IMU_PITCH_ZERO_RAD;
     out->roll = roll;
     out->pitch = pitch;
     out->yaw = ins->Yaw * DEGTO_RAD;
@@ -53,10 +68,12 @@ int IMUAttitude_Update(IMUState_t *out)
         out->accel_b[i] = ins->Accel[i];
     }
 
-    cp = cosf(pitch);
-    sp = sinf(pitch);
-    sr = sinf(roll);
-    cr = cosf(roll);
+    /* 加速度投影必须用 IMU 原始姿态: 零位是安装角, 若用扣除后的角度去重力,
+     * 会残留 g·sin(安装角) ≈ 0.55 m/s^2 的静态前向加速度偏置 */
+    cp = cosf(raw_pitch);
+    sp = sinf(raw_pitch);
+    sr = sinf(raw_roll);
+    cr = cosf(raw_roll);
     ax = out->accel_b[0];
     ay = out->accel_b[1];
     az = out->accel_b[2];

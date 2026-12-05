@@ -32,7 +32,7 @@ const float zb[3] = {0, 0, 1};
 // 用于获取两次采样之间的时间间隔
 static uint32_t INS_DWT_Count = 0;
 static float dt = 0, t = 0;
-static float RefTemp = 40; // 恒温设定温度
+static float RefTemp = 32; // 恒温设定温度 (曾设 40, 加热器冒烟, 降到 32)
 
 static void IMU_Param_Correction(IMU_Param_t *param, float gyro[3], float accel[3]);
 
@@ -102,11 +102,11 @@ attitude_t *INS_Init(void)
     float init_quaternion[4] = {0};
     InitQuaternion(init_quaternion);
     IMU_QuaternionEKF_Init(init_quaternion, 10, 0.001, 1000000, 1, 0);
-    // imu heat init
-    PID_Init_Config_s config = {.MaxOut = 800,
+    // imu heat init (曾 MaxOut=800/Kp=400 冒烟, 降到 MaxOut=300/Kp=150)
+    PID_Init_Config_s config = {.MaxOut = 300,
                                 .IntegralLimit = 80,
                                 .DeadBand = 0,
-                                .Kp = 400,
+                                .Kp = 150,
                                 .Ki = 5,
                                 .Kd = 0,
                                 .Improve = 0x01}; // enable integratiaon limit

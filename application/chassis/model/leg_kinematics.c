@@ -232,3 +232,25 @@ void LegKinematics_VirtualToJoint(LegSide_e side, float front, float rear,
     if (tau_rear)
         *tau_rear = kin.jacobian[0][1] * force_l + kin.jacobian[1][1] * moment_theta;
 }
+
+void LegKinematics_VirtualToJointDecoupled(LegSide_e side, float front, float rear,
+                                           float force_l, float moment_theta,
+                                           float *tau_front, float *tau_rear)
+{
+    LegVirtual_t kin;
+
+    LegKinematics_Forward(side, front, rear, &kin);
+    if (kin.length < LEG_KIN_LEN_MIN * 0.5f)
+    {
+        if (tau_front) *tau_front = 0.0f;
+        if (tau_rear) *tau_rear = 0.0f;
+        return;
+    }
+
+    /* 三角解耦: 摆角只走前关节(∂l/∂q_front≈0), 腿长只走后关节。
+     * 不再把 0.84·M 的摆矩耦合进后关节, 摆角控制彻底不碰腿长。 */
+    if (tau_front)
+        *tau_front = kin.jacobian[1][0] * moment_theta;
+    if (tau_rear)
+        *tau_rear = kin.jacobian[0][1] * force_l;
+}

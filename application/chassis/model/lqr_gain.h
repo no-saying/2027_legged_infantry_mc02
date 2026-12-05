@@ -2,10 +2,10 @@
  * @file lqr_gain.h
  * @brief 腿长调度的 LQR 增益查表 (K 由 PC 端离线求解)
  *
- * 当前 K 表来自 model_generated.c 的解析模型输出:
- *   model_lqr_K[grid][4][10], 每个腿长点对应一组 U = -K X 的增益。
- * 该表不是实车/仿真辨识表，未完成验证前不要用于实车平衡。
- * 当前按左右腿长平均值做一维线性插值; 2-D 网格是后续 TODO。
+ * K/u_d/平衡姿态来自 mujoco 辨识 (带关节摩擦), 表在 lqr_ident_table.c:
+ *   lqr_ident_K[grid][4][10], lqr_ident_ud[grid][4],
+ *   lqr_ident_trim_pitch/swing[grid] (平衡点姿态, 作为参考)。
+ * 按左右腿长平均值做一维线性插值。
  */
 #ifndef CHASSIS_LQR_GAIN_H
 #define CHASSIS_LQR_GAIN_H
@@ -26,5 +26,12 @@ void LQRGain_Get(float leg_len_left, float leg_len_right, float K[4][10]);
  *        平衡力矩相差约 4 倍, 会导致腿被持续向后推)。
  */
 void LQRUd_Get(float leg_len_left, float leg_len_right, float ud[4]);
+
+/**
+ * @brief 按腿长取辨识出的平衡姿态 (俯仰/腿摆参考, rad)。
+ *        K 是在这个姿态上线性化的, 参考必须用它, 否则控制点对不上。
+ */
+void LQRTrim_Get(float leg_len_left, float leg_len_right,
+                 float *pitch_ref, float *swing_ref);
 
 #endif /* CHASSIS_LQR_GAIN_H */

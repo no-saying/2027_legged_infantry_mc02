@@ -118,7 +118,7 @@ void FaultDetect_Update(FaultDetect_t *fd, const ChassisState_t *state,
     if (!flight && u != NULL)
     {
         for (i = 0; i < CHASSIS_WHEEL_NUM; i++)
-            if (fabsf(u->wheel_torque[i]) >= 5.9f) a1 = 1;
+            if (fabsf(u->wheel_torque[i]) >= 3.5f) a1 = 1;  /* 轮矩限幅 ±3, 饱和判据放到 3.5 */
         for (i = 0; i < CHASSIS_LEG_NUM; i++)
             if (fabsf(u->leg_torque[i]) >= 49.0f) a1 = 1;
     }

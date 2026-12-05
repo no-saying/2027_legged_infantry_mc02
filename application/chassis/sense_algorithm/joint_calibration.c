@@ -183,3 +183,13 @@ void JointCalibration_GetLegJoints(const float e_id[4], LegSide_e side,
         if (rear) *rear = q[3];
     }
 }
+
+void JointCalibration_GetActiveRef(float q_ref[4])
+{
+    int i;
+
+    if (q_ref == 0)
+        return;
+    for (i = 0; i < 4; i++)
+        q_ref[i] = q_ref_active[i];
+}

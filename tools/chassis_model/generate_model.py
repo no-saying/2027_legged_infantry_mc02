@@ -33,15 +33,15 @@ from scipy.optimize import least_squares
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MJCF = Path('/home/yeht/ZZU_LEG_CODE/model/mjcf/urdf总装_mujoco.xml')
 
-ACTIVE = ('thigh_L', 'rocker_L1_joint', 'thigh_R', 'rocker_R1_joint ')
-PASSIVE = ('knee_L', 'coupler_L1_join', 'rocker_L2_joint', 'coupler_L2_joint',
-           'knee_R', 'coupler_R1_joint', 'rocker_R2_joint', 'coupler_R2_joint')
-WHEELS = ('wheel_L', 'wheel_R')
+ACTIVE = ('thigh_R', 'rocker_R1_joint', 'thigh_L', 'rocker_L1_joint ')
+PASSIVE = ('knee_R', 'coupler_R1_join', 'rocker_R2_joint', 'coupler_R2_joint',
+           'knee_L', 'coupler_L1_joint', 'rocker_L2_joint', 'coupler_L2_joint')
+WHEELS = ('wheel_R', 'wheel_L')
 # IMPORTANT: the MJCF/Link names are mirrored relative to the real robot.
 #   MJCF *_L  == physical RIGHT leg   (motors 2/4, RF/RR)
 #   MJCF *_R  == physical LEFT  leg   (motors 1/3, LF/LR)
 # See ZZU_LEG_CODE/code/LINUXCODE/source/src/algorithms/slip_odometry.cpp.
-MJCF_SIDE = {'RIGHT': 'L', 'LEFT': 'R'}
+MJCF_SIDE = {'RIGHT': 'R', 'LEFT': 'L'}  # 已修正命名: MJCF L/R 与物理一致
 LEG_BODIES = {'RIGHT': [2, 3, 5, 6, 7, 8], 'LEFT': [9, 10, 12, 13, 14, 15]}
 
 # LQR weights (TODO: tune on hardware). State order:
@@ -98,8 +98,8 @@ def build_kinematics(model, data):
 
 def leg_stats(model, data, q, physical_side):
     mjcf_side = MJCF_SIDE[physical_side]
-    hip_joint = 'thigh_L' if mjcf_side == 'L' else 'thigh_R'
-    wheel_joint = 'wheel_L' if mjcf_side == 'L' else 'wheel_R'
+    hip_joint = 'thigh_R' if mjcf_side == 'L' else 'thigh_L'
+    wheel_joint = 'wheel_R' if mjcf_side == 'L' else 'wheel_L'
     jid = lambda name: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
     data.qpos[:] = q
     mujoco.mj_kinematics(model, data)
@@ -129,7 +129,7 @@ def leg_stats(model, data, q, physical_side):
     lb = np.hypot(com_from_hip[1], com_from_hip[2])
     lw = np.hypot(com_from_wheel[1], com_from_wheel[2])
     q_front = float(data.qpos[model.jnt_qposadr[jid(hip_joint)]])
-    q_rear = float(data.qpos[model.jnt_qposadr[jid('rocker_L1_joint' if mjcf_side == 'L' else 'rocker_R1_joint ')]])
+    q_rear = float(data.qpos[model.jnt_qposadr[jid('rocker_R1_joint' if mjcf_side == 'L' else 'rocker_L1_joint ')]])
     return dict(l=float(length), theta=float(swing), lb=float(lb),
                 lw=float(lw), ileg=float(inertia_x), front=q_front, rear=q_rear,
                 side=physical_side, com=com, hip=hip, wheel=wheel)
@@ -310,7 +310,7 @@ def main():
 
     q0 = close(np.zeros(4), np.zeros(8))
     jid = lambda name: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
-    wheel_axis = model.jnt_axis[jid('wheel_L')]
+    wheel_axis = model.jnt_axis[jid('wheel_R')]
     wheel_rot = qmat(model.body_iquat[4])
     wheel_inertia_axis = float(wheel_axis @ wheel_rot @ np.diag(model.body_inertia[4])
                                @ wheel_rot.T @ wheel_axis) * mass_scale
@@ -411,7 +411,7 @@ def main():
     com_z = base_com[2]
     l_c = float(np.hypot(com_x, com_z))
     phi_c = float(np.arctan2(com_x, com_z))
-    r_wheel = stl_radius(Path(args.mjcf).parent.parent / 'meshes' / 'wheel_L.STL')
+    r_wheel = stl_radius(Path(args.mjcf).parent.parent / 'meshes' / 'wheel_R.STL')
     forward(close(np.zeros(4), np.zeros(8)))
     wheel_centers = data.xanchor[wheels]
     r_half_track = float(abs(wheel_centers[1][0] - wheel_centers[0][0]) / 2.0)
