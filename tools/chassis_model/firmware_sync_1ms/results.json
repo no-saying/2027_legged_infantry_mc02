@@ -1,0 +1,681 @@
+{
+  "backend": "Actual balance_control.c + lqr_gain.c + chassis_model.c + C handover; other loops ported to Python",
+  "control_period_s": 0.001,
+  "physics_timestep_s": 0.0001,
+  "physics_substeps_per_control": 10,
+  "duration_s": 20.0,
+  "bench_height_mm": 100,
+  "source_sha256": {
+    "application/chassis/balance_task/balance_control.c": "657b768f9736d86b255838c83ecf94cd2cd6e9abfbcd31e3223e6bf428eb0549",
+    "application/chassis/balance_task/standup_handover.c": "32749a11f5d5a1edb3809428889c13dc6b598999cbea783e9de9511fb2e5f0ef",
+    "application/chassis/balance_task/standup_handover.h": "a1501a32ce6c7184d4e30c3717cb953ceb05d9bc1aa24e6d0f163df013df657b",
+    "application/chassis/chassis.c": "3594e34cdb2b572c2a32baed6c2cf4cc532264583563b8c7d6c342d1df33e28e",
+    "application/chassis/model/lqr_ident_table.c": "7db6286deab82628151f9a4dca081f57db63923281f56c375d11eae2df93ba18",
+    "application/chassis/model/lqr_ident_table.h": "3d6fcda9cacfa26b015c1d5724a0674df220c7f26ad55ee42822ad64632b4f32",
+    "tools/chassis_model/handover_host.py": "09a9e5c302ca81b13209bd4145c38adb47b231e9366eb1a964618b6e3266a957",
+    "tools/chassis_model/sim_balance.py": "3ec561f07efe03db0c0a253e58dc378d7c2a24e9ae1937e6a22e242b6dfb1d4f",
+    "tools/chassis_model/identify_lqr_table.py": "298145351623bca5122b443031a403d1fac671ef270c50d69204da6ee872488f"
+  },
+  "gain_source_sha256": "08c42b06a9a345b7dbba711c602fe03cbbba9dda1e6ccf83712c880d3a11e1df",
+  "limitations": "Planar model, ideal state, no motor/CAN delays. Static trim remains invalid. Bench recontact is evaluated separately from settled tail.",
+  "cases": {
+    "bench_kept": {
+      "passed": false,
+      "simulated_until_s": 19.999,
+      "settled_tail_passed": true,
+      "handover_no_recontact_passed": false,
+      "takeover_s": 1.305,
+      "takeover_lengths_m": [
+        0.18083483935603728,
+        0.18094161342588722
+      ],
+      "takeover_wheel_loads_N": [
+        80.74644248280745,
+        80.95234070770347
+      ],
+      "recontacts_after_20ms_release": 304,
+      "recontact_peak_N": 17.14464516397177,
+      "tail_pitch_max_deg": 0.0006767916843483951,
+      "tail_swing_max_deg": 0.3280375069517441,
+      "tail_speed_max_mps": 0.00038266237694023107,
+      "tail_height_range_mm": [
+        192.98349163714929,
+        193.08420442647457
+      ],
+      "tail_both_wheel_fraction": 1.0,
+      "collision_recovery_passed": true,
+      "collision_episodes": [
+        {
+          "start_s": 1.5170000000000001,
+          "end_s": 1.5230000000000001,
+          "peak_N": 14.997456236983258
+        },
+        {
+          "start_s": 1.534,
+          "end_s": 2.411,
+          "peak_N": 17.14464516397177
+        },
+        {
+          "start_s": 2.903,
+          "end_s": 3.234,
+          "peak_N": 10.109451027493547
+        }
+      ],
+      "last_collision_end_s": 3.234,
+      "stable_recovery_onset_s": 3.283,
+      "recovery_delay_after_last_collision_s": 0.04899999999999993,
+      "config": {
+        "name": "bench_kept",
+        "withdraw": false,
+        "left": [
+          147,
+          3
+        ],
+        "right": [
+          148,
+          -3
+        ]
+      },
+      "initial_state": {
+        "legs_mm": [
+          147.00000000000247,
+          148.00000000000324
+        ],
+        "vertical_heights_mm": [
+          146.7985416089248,
+          147.7971711436802
+        ],
+        "axial_leg_force_N": [
+          0.0,
+          0.0
+        ],
+        "wheel_ground_count": 0,
+        "bench_force_N": 159.6204186705774,
+        "base_on_bench": true
+      },
+      "tail_mean_pitch_deg": -0.000586459130856617,
+      "tail_mean_speed_mps": -0.0003103388539434951,
+      "tail_integral_wheel_correction_Nm": 0.043681482600048185,
+      "tail_integral_hip_correction_Nm": -3.764924903213978,
+      "first_integral_on_s": 1.705,
+      "integral_gates_and_limits_passed": true
+    },
+    "bench_kept_legs_touch_floor": {
+      "passed": false,
+      "simulated_until_s": 19.999,
+      "settled_tail_passed": true,
+      "handover_no_recontact_passed": false,
+      "takeover_s": 0.263,
+      "takeover_lengths_m": [
+        0.18190698002612993,
+        0.18199384754921377
+      ],
+      "takeover_wheel_loads_N": [
+        82.65954530235982,
+        81.06164666807828
+      ],
+      "recontacts_after_20ms_release": 180,
+      "recontact_peak_N": 18.73279085182757,
+      "tail_pitch_max_deg": 0.0007458634210251974,
+      "tail_swing_max_deg": 0.30247298816066676,
+      "tail_speed_max_mps": 0.0002699262347690315,
+      "tail_height_range_mm": [
+        193.01832674390133,
+        193.11793423262213
+      ],
+      "tail_both_wheel_fraction": 1.0,
+      "collision_recovery_passed": true,
+      "collision_episodes": [
+        {
+          "start_s": 0.8160000000000001,
+          "end_s": 1.363,
+          "peak_N": 18.73279085182757
+        },
+        {
+          "start_s": 1.86,
+          "end_s": 2.141,
+          "peak_N": 10.28060290327603
+        }
+      ],
+      "last_collision_end_s": 2.141,
+      "stable_recovery_onset_s": 2.192,
+      "recovery_delay_after_last_collision_s": 0.051000000000000156,
+      "config": {
+        "name": "bench_kept_legs_touch_floor",
+        "withdraw": false,
+        "left": [
+          179.7,
+          3
+        ],
+        "right": [
+          179.8,
+          -3
+        ]
+      },
+      "initial_state": {
+        "legs_mm": [
+          179.70000000000041,
+          179.79999999999842
+        ],
+        "vertical_heights_mm": [
+          179.45372739539732,
+          179.55359034887076
+        ],
+        "axial_leg_force_N": [
+          0.0,
+          0.0
+        ],
+        "wheel_ground_count": 2,
+        "bench_force_N": 145.29251194442776,
+        "base_on_bench": true
+      },
+      "tail_mean_pitch_deg": -0.0006694720535293309,
+      "tail_mean_speed_mps": -0.00021880494622686635,
+      "tail_integral_wheel_correction_Nm": 0.03893334771506488,
+      "tail_integral_hip_correction_Nm": -3.764149099588394,
+      "first_integral_on_s": 0.663,
+      "integral_gates_and_limits_passed": true
+    },
+    "bench_kept_unequal": {
+      "passed": false,
+      "simulated_until_s": 19.999,
+      "settled_tail_passed": true,
+      "handover_no_recontact_passed": false,
+      "takeover_s": 1.379,
+      "takeover_lengths_m": [
+        0.180828505005733,
+        0.18098719489534343
+      ],
+      "takeover_wheel_loads_N": [
+        79.33874095424612,
+        83.64130693823465
+      ],
+      "recontacts_after_20ms_release": 289,
+      "recontact_peak_N": 17.646331084549903,
+      "tail_pitch_max_deg": 0.0006819399402100315,
+      "tail_swing_max_deg": 0.3202661740582354,
+      "tail_speed_max_mps": 0.00038223800123604373,
+      "tail_height_range_mm": [
+        192.98202289704363,
+        193.08249860512262
+      ],
+      "tail_both_wheel_fraction": 1.0,
+      "collision_recovery_passed": true,
+      "collision_episodes": [
+        {
+          "start_s": 1.601,
+          "end_s": 1.606,
+          "peak_N": 15.372606096172783
+        },
+        {
+          "start_s": 1.617,
+          "end_s": 1.7510000000000001,
+          "peak_N": 14.749956615796414
+        },
+        {
+          "start_s": 1.762,
+          "end_s": 2.487,
+          "peak_N": 17.646331084549903
+        },
+        {
+          "start_s": 2.979,
+          "end_s": 3.301,
+          "peak_N": 10.062308676653142
+        }
+      ],
+      "last_collision_end_s": 3.301,
+      "stable_recovery_onset_s": 3.348,
+      "recovery_delay_after_last_collision_s": 0.04699999999999971,
+      "config": {
+        "name": "bench_kept_unequal",
+        "withdraw": false,
+        "left": [
+          145,
+          5
+        ],
+        "right": [
+          150,
+          -5
+        ]
+      },
+      "initial_state": {
+        "legs_mm": [
+          145.00000000000225,
+          150.00000000003655
+        ],
+        "vertical_heights_mm": [
+          144.44823122330533,
+          149.4292047137977
+        ],
+        "axial_leg_force_N": [
+          0.0,
+          0.0
+        ],
+        "wheel_ground_count": 0,
+        "bench_force_N": 159.85044339093315,
+        "base_on_bench": true
+      },
+      "tail_mean_pitch_deg": -0.0005543478245593187,
+      "tail_mean_speed_mps": -0.00031009262703146856,
+      "tail_integral_wheel_correction_Nm": 0.04265443913638592,
+      "tail_integral_hip_correction_Nm": -3.7649003970623016,
+      "first_integral_on_s": 1.7790000000000001,
+      "integral_gates_and_limits_passed": true
+    },
+    "withdrawn_control": {
+      "passed": true,
+      "simulated_until_s": 19.999,
+      "settled_tail_passed": true,
+      "handover_no_recontact_passed": true,
+      "takeover_s": 1.305,
+      "takeover_lengths_m": [
+        0.18083483935603728,
+        0.18094161342588722
+      ],
+      "takeover_wheel_loads_N": [
+        80.74555762844179,
+        80.94929896811628
+      ],
+      "recontacts_after_20ms_release": 0,
+      "recontact_peak_N": 0.0,
+      "tail_pitch_max_deg": 0.0009238464165678773,
+      "tail_swing_max_deg": 0.33944851826790934,
+      "tail_speed_max_mps": 0.00016735880955020326,
+      "tail_height_range_mm": [
+        192.99280349300778,
+        193.09200687487774
+      ],
+      "tail_both_wheel_fraction": 1.0,
+      "collision_recovery_passed": true,
+      "collision_episodes": [],
+      "last_collision_end_s": null,
+      "stable_recovery_onset_s": null,
+      "recovery_delay_after_last_collision_s": null,
+      "config": {
+        "name": "withdrawn_control",
+        "withdraw": true,
+        "left": [
+          147,
+          3
+        ],
+        "right": [
+          148,
+          -3
+        ]
+      },
+      "initial_state": {
+        "legs_mm": [
+          147.00000000000247,
+          148.00000000000324
+        ],
+        "vertical_heights_mm": [
+          146.7985416089248,
+          147.7971711436802
+        ],
+        "axial_leg_force_N": [
+          0.0,
+          0.0
+        ],
+        "wheel_ground_count": 0,
+        "bench_force_N": 159.6204186705774,
+        "base_on_bench": true
+      },
+      "tail_mean_pitch_deg": -0.0007849165204135462,
+      "tail_mean_speed_mps": -0.0001355248514063121,
+      "tail_integral_wheel_correction_Nm": 0.041147167356684805,
+      "tail_integral_hip_correction_Nm": -3.764137215912342,
+      "first_integral_on_s": 1.705,
+      "integral_gates_and_limits_passed": true
+    },
+    "withdrawn_push_20N": {
+      "passed": true,
+      "simulated_until_s": 19.999,
+      "settled_tail_passed": true,
+      "handover_no_recontact_passed": true,
+      "takeover_s": 1.305,
+      "takeover_lengths_m": [
+        0.18083483935603728,
+        0.18094161342588722
+      ],
+      "takeover_wheel_loads_N": [
+        80.74555762844179,
+        80.94929896811628
+      ],
+      "recontacts_after_20ms_release": 0,
+      "recontact_peak_N": 0.0,
+      "tail_pitch_max_deg": 0.0010800760307121586,
+      "tail_swing_max_deg": 0.5489749103027697,
+      "tail_speed_max_mps": 0.00021186234126509734,
+      "tail_height_range_mm": [
+        192.9956029876555,
+        193.10873745500606
+      ],
+      "tail_both_wheel_fraction": 1.0,
+      "collision_recovery_passed": true,
+      "collision_episodes": [],
+      "last_collision_end_s": null,
+      "stable_recovery_onset_s": null,
+      "recovery_delay_after_last_collision_s": null,
+      "config": {
+        "name": "withdrawn_push_20N",
+        "withdraw": true,
+        "left": [
+          147,
+          3
+        ],
+        "right": [
+          148,
+          -3
+        ],
+        "pushes": [
+          [
+            5.0,
+            0.1,
+            -20.0
+          ]
+        ]
+      },
+      "initial_state": {
+        "legs_mm": [
+          147.00000000000247,
+          148.00000000000324
+        ],
+        "vertical_heights_mm": [
+          146.7985416089248,
+          147.7971711436802
+        ],
+        "axial_leg_force_N": [
+          0.0,
+          0.0
+        ],
+        "wheel_ground_count": 0,
+        "bench_force_N": 159.6204186705774,
+        "base_on_bench": true
+      },
+      "tail_mean_pitch_deg": -0.0008496929693073633,
+      "tail_mean_speed_mps": -0.0001734726019037231,
+      "tail_integral_wheel_correction_Nm": 0.022503553347662093,
+      "tail_integral_hip_correction_Nm": -3.761549640595913,
+      "first_integral_on_s": 1.705,
+      "integral_gates_and_limits_passed": true
+    },
+    "bench_kept_bias_integral_on": {
+      "passed": false,
+      "simulated_until_s": 19.999,
+      "settled_tail_passed": true,
+      "handover_no_recontact_passed": false,
+      "takeover_s": 1.305,
+      "takeover_lengths_m": [
+        0.18083483935603728,
+        0.18094161342588722
+      ],
+      "takeover_wheel_loads_N": [
+        80.74644248280745,
+        80.95234070770347
+      ],
+      "recontacts_after_20ms_release": 280,
+      "recontact_peak_N": 18.395276795899157,
+      "tail_pitch_max_deg": 0.0011178605104302103,
+      "tail_swing_max_deg": 0.32856048957559203,
+      "tail_speed_max_mps": 0.000456321094308781,
+      "tail_height_range_mm": [
+        192.98205719271184,
+        193.08228947628228
+      ],
+      "tail_both_wheel_fraction": 1.0,
+      "collision_recovery_passed": true,
+      "collision_episodes": [
+        {
+          "start_s": 1.5030000000000001,
+          "end_s": 2.366,
+          "peak_N": 18.395276795899157
+        },
+        {
+          "start_s": 2.831,
+          "end_s": 3.193,
+          "peak_N": 12.184400698721205
+        }
+      ],
+      "last_collision_end_s": 3.193,
+      "stable_recovery_onset_s": 3.23,
+      "recovery_delay_after_last_collision_s": 0.03699999999999992,
+      "config": {
+        "name": "bench_kept_bias_integral_on",
+        "withdraw": false,
+        "left": [
+          147,
+          3
+        ],
+        "right": [
+          148,
+          -3
+        ],
+        "bias": [
+          0.03,
+          0.03,
+          0.15,
+          0.15
+        ]
+      },
+      "initial_state": {
+        "legs_mm": [
+          147.00000000000247,
+          148.00000000000324
+        ],
+        "vertical_heights_mm": [
+          146.7985416089248,
+          147.7971711436802
+        ],
+        "axial_leg_force_N": [
+          0.0,
+          0.0
+        ],
+        "wheel_ground_count": 0,
+        "bench_force_N": 159.6204186705774,
+        "base_on_bench": true
+      },
+      "tail_mean_pitch_deg": -0.000757163934327721,
+      "tail_mean_speed_mps": -0.0003698158234185468,
+      "tail_integral_wheel_correction_Nm": 0.05775184967368841,
+      "tail_integral_hip_correction_Nm": -3.917283002138138,
+      "first_integral_on_s": 1.705,
+      "integral_gates_and_limits_passed": true
+    },
+    "bench_kept_bias_integral_off": {
+      "passed": false,
+      "simulated_until_s": 19.999,
+      "settled_tail_passed": false,
+      "handover_no_recontact_passed": false,
+      "takeover_s": 1.305,
+      "takeover_lengths_m": [
+        0.18083483935603728,
+        0.18094161342588722
+      ],
+      "takeover_wheel_loads_N": [
+        80.74644248280745,
+        80.95234070770347
+      ],
+      "recontacts_after_20ms_release": 657,
+      "recontact_peak_N": 1881.8047333064023,
+      "tail_pitch_max_deg": 18.232164888222446,
+      "tail_swing_max_deg": 37.44497768836569,
+      "tail_speed_max_mps": 4.327254029365372,
+      "tail_height_range_mm": [
+        196.90449822598353,
+        206.2178521417455
+      ],
+      "tail_both_wheel_fraction": 0.42828585707146427,
+      "collision_recovery_passed": false,
+      "collision_episodes": [
+        {
+          "start_s": 1.5030000000000001,
+          "end_s": 2.496,
+          "peak_N": 22.366688966850532
+        },
+        {
+          "start_s": 2.674,
+          "end_s": 3.311,
+          "peak_N": 23.869708565812246
+        },
+        {
+          "start_s": 3.549,
+          "end_s": 3.993,
+          "peak_N": 29.24585062916182
+        },
+        {
+          "start_s": 4.296,
+          "end_s": 4.6610000000000005,
+          "peak_N": 34.70153115885226
+        },
+        {
+          "start_s": 4.952,
+          "end_s": 5.486,
+          "peak_N": 1194.7745239955289
+        },
+        {
+          "start_s": 5.648,
+          "end_s": 5.891,
+          "peak_N": 973.6725462921813
+        },
+        {
+          "start_s": 5.9030000000000005,
+          "end_s": 5.932,
+          "peak_N": 67.67397563620115
+        },
+        {
+          "start_s": 5.9510000000000005,
+          "end_s": 5.9510000000000005,
+          "peak_N": 38.42256798077728
+        },
+        {
+          "start_s": 5.981,
+          "end_s": 6.097,
+          "peak_N": 1881.8047333064023
+        },
+        {
+          "start_s": 6.142,
+          "end_s": 6.364,
+          "peak_N": 335.51664673121104
+        },
+        {
+          "start_s": 6.638,
+          "end_s": 6.646,
+          "peak_N": 80.3718993493268
+        },
+        {
+          "start_s": 6.657,
+          "end_s": 6.6610000000000005,
+          "peak_N": 65.44445360810376
+        },
+        {
+          "start_s": 6.695,
+          "end_s": 6.7010000000000005,
+          "peak_N": 51.76575948040433
+        },
+        {
+          "start_s": 6.715,
+          "end_s": 6.751,
+          "peak_N": 62.43839962018022
+        },
+        {
+          "start_s": 6.765000000000001,
+          "end_s": 6.772,
+          "peak_N": 24.838231145437778
+        },
+        {
+          "start_s": 6.7860000000000005,
+          "end_s": 6.987,
+          "peak_N": 139.88448506467776
+        },
+        {
+          "start_s": 7.0,
+          "end_s": 7.002,
+          "peak_N": 81.6780646702114
+        },
+        {
+          "start_s": 7.023000000000001,
+          "end_s": 7.025,
+          "peak_N": 93.46741131926562
+        },
+        {
+          "start_s": 7.0360000000000005,
+          "end_s": 7.062,
+          "peak_N": 113.54821062682272
+        },
+        {
+          "start_s": 7.33,
+          "end_s": 7.368,
+          "peak_N": 706.0328644700594
+        },
+        {
+          "start_s": 7.381,
+          "end_s": 7.495,
+          "peak_N": 1698.4546646746148
+        },
+        {
+          "start_s": 7.577,
+          "end_s": 7.577,
+          "peak_N": 50.90569629038141
+        },
+        {
+          "start_s": 7.59,
+          "end_s": 7.597,
+          "peak_N": 60.65122246402075
+        },
+        {
+          "start_s": 7.632000000000001,
+          "end_s": 7.656000000000001,
+          "peak_N": 1194.9227952000497
+        }
+      ],
+      "last_collision_end_s": 7.656000000000001,
+      "stable_recovery_onset_s": null,
+      "recovery_delay_after_last_collision_s": null,
+      "config": {
+        "name": "bench_kept_bias_integral_off",
+        "withdraw": false,
+        "left": [
+          147,
+          3
+        ],
+        "right": [
+          148,
+          -3
+        ],
+        "bias": [
+          0.03,
+          0.03,
+          0.15,
+          0.15
+        ],
+        "integral": false
+      },
+      "initial_state": {
+        "legs_mm": [
+          147.00000000000247,
+          148.00000000000324
+        ],
+        "vertical_heights_mm": [
+          146.7985416089248,
+          147.7971711436802
+        ],
+        "axial_leg_force_N": [
+          0.0,
+          0.0
+        ],
+        "wheel_ground_count": 0,
+        "bench_force_N": 159.6204186705774,
+        "base_on_bench": true
+      },
+      "tail_mean_pitch_deg": -17.807801067280135,
+      "tail_mean_speed_mps": 4.0844431248963735,
+      "tail_integral_wheel_correction_Nm": 0.0,
+      "tail_integral_hip_correction_Nm": 0.0,
+      "first_integral_on_s": null,
+      "integral_gates_and_limits_passed": true
+    }
+  },
+  "acceptance_goal": "Allow bench collisions; pass when both wheels remain grounded and pitch/swing/speed/height stay within balance limits for the final 2 s.",
+  "collision_recovery_passed_count": 6,
+  "case_count": 7
+}

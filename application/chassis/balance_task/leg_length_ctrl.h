@@ -36,6 +36,11 @@ typedef struct
      * 误差 >3mm 时平滑叠加最多 22N 助力, 误差收敛到 3mm 内自动消失,
      * 不会像常值推力那样顶过头。 */
     float extend_assist;
+    /* 腿长速度阻尼 N·s/m. 承重平衡时需要 ~120 (车体质量大, ζ≈1);
+     * 起身悬空时腿只有自身+轮子质量, 120 会在正常伸展速度 (0.3~1.3m/s)
+     * 下产生 36~156N 的反向力, 把推进力抵消掉 → 33Hz 粘滑抖动。
+     * 由调用方按阶段设置: 起身 40, 平衡 120。 */
+    float damp;
 } LegLengthCtrl_t;
 
 void LegLengthCtrl_Init(LegLengthCtrl_t *ll);

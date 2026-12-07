@@ -1,0 +1,88 @@
+"""Exercise the actual C handover at 1 kHz, including load loss and invalid telemetry."""
+import ctypes as ct
+import math
+import unittest
+
+from handover_host import Handover, Observation, Pair, Quad, load_handover
+
+
+class StandupHandoverTest(unittest.TestCase):
+    def setUp(self):
+        self.lib = load_handover()
+        self.h = Handover()
+        self.o = Observation(length=Pair(.178, .178), swing=Pair(0., 0.),
+                             swing_rate=Pair(0., 0.), support=Pair(79., 79.),
+                             support_valid=1, on_ground=(1, 1))
+
+    def observe(self, ticks=100):
+        for _ in range(ticks):
+            self.lib.StandupHandover_Observe(ct.byref(self.h), ct.byref(self.o), 79., .001)
+
+    def ready(self):
+        return bool(self.lib.StandupHandover_Ready(ct.byref(self.h), ct.byref(self.o)))
+
+    def start(self):
+        self.observe()
+        self.assertTrue(self.ready())
+        self.lib.StandupHandover_Start(ct.byref(self.h), ct.byref(self.o), Quad(1., -1., 4., -4.))
+
+    def update(self):
+        self.lib.StandupHandover_Update(ct.byref(self.h), ct.byref(self.o), .001)
+
+    def test_load_gate_rejects_single_leg_and_invalid_measurements(self):
+        self.o.support = Pair(158., 0.)
+        self.observe()
+        self.assertFalse(self.ready())
+        self.o.support = Pair(79., 79.)
+        self.observe()
+        self.assertTrue(self.ready())
+        self.o.length = Pair(.160, .196)
+        self.assertFalse(self.ready())
+        self.o.length = Pair(.178, .178)
+        self.o.pitch = math.nan
+        self.assertFalse(self.ready())
+        self.o.pitch = 0.
+        self.o.support_valid = 0
+        self.observe(1)
+        self.assertFalse(self.ready())
+
+    def test_first_output_matches_startup_then_correction_disappears(self):
+        self.start()
+        self.update()
+        u = Quad(-2., 2., -3., 3.)
+        self.lib.StandupHandover_Blend(ct.byref(self.h), u)
+        self.assertEqual(list(u), [1., -1., 4., -4.])
+        for _ in range(305):
+            self.update()
+        u = Quad(-2., 2., -3., 3.)
+        self.lib.StandupHandover_Blend(ct.byref(self.h), u)
+        self.assertEqual(list(u), [-2., 2., -3., 3.])
+
+    def test_height_starts_without_a_step_reaches_190_and_pauses_on_load_loss(self):
+        self.start()
+        initial = list(self.h.height_ref)
+        previous = list(self.h.height_ref)
+        for _ in range(300):
+            self.update()
+        self.assertLess(self.h.height_ref[0], .190)
+        self.o.support_valid = 0
+        self.observe(1)
+        frozen = list(self.h.height_ref)
+        for _ in range(100):
+            self.update()
+        self.assertEqual(list(self.h.height_ref), frozen)
+        self.o.support_valid = 1
+        self.observe()
+        previous = list(self.h.height_ref)
+        for _ in range(2000):
+            self.update()
+            for i in range(2):
+                self.assertLessEqual(abs(self.h.height_ref[i] - previous[i]), .0000301)
+            previous = list(self.h.height_ref)
+        for value in self.h.height_ref:
+            self.assertAlmostEqual(value, .190, places=6)
+        self.assertLess(initial[0], self.h.height_ref[0])
+
+
+if __name__ == '__main__':
+    unittest.main()

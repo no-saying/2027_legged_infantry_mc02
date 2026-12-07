@@ -4,52 +4,50 @@
  */
 #include "balance_control.h"
 #include "leg_kinematics.h"
+#include "lqr_ident_table.h"
 #include <math.h>
 #include <string.h>
 
-/* LQR 反馈增益缩放: 1.0=模型原始 K
- * 轮子行 0/1 与腿矩行 2/3 分开缩放, 避免腿太猛 */
+/* 同步 1ms 闭环仿真候选表，保持各行/列缩放为 1。
+ * 表内已包含离线后处理，不在运行时重新调列。
+ * 静态配平检查尚未通过，来源/候选状态记录在 lqr_ident_table.h。 */
 #ifndef LQR_GAIN_SCALE_WHEEL
 #define LQR_GAIN_SCALE_WHEEL 1.0f   /* 与 sim_balance.py 的 sc=[1,1,1,1] 一致 */
 #endif
 #ifndef LQR_GAIN_SCALE_LEG
-#define LQR_GAIN_SCALE_LEG 1.0f     /* 辨识已 valid 9/9 且仿真平衡, 不再缩腿 */
-#endif
-/* 轮子行的腿摆角通道权重缩放。
- * 依据上一版控制律的量级: 起身阶段腿对轮子的前馈 -R·F·sinθ, F≈75N,
- * R=0.0735 -> 等效摆角增益 ≈ 5.5 N·m/rad; K 表该通道为 9.9 N·m/rad。
- * 取 0.55 -> 9.9*0.55≈5.4, 与验证过的控制律同量级。 */
-#ifndef LQR_WHEEL_SWING_SCALE
-#define LQR_WHEEL_SWING_SCALE 0.55f
-#endif
-/* 轮子行的位置/速度通道缩放: 实车 LQR 一直往前跑, 主因是速度列
- * (K[0][1]≈-5.9 -> u=+5.9*s_dot, s_dot 顶钳位时给满 3N·m 持续加速)
- * 和位置列 (K[0][0]≈-2.5, 车越往前推得越狠)。姿态本身靠俯仰列,
- * 缩这两列只影响"追位置"的激进程度。 */
-#ifndef LQR_WHEEL_POS_SCALE
-#define LQR_WHEEL_POS_SCALE 0.5f
-#endif
-#ifndef LQR_WHEEL_VEL_SCALE
-#define LQR_WHEEL_VEL_SCALE 0.3f
+#define LQR_GAIN_SCALE_LEG 1.0f
 #endif
 
 /* K/u_d 调度的腿长下限: 低腿长区辨识平衡解退化, 用该腿长的增益 */
 #ifndef LQR_SCHED_MIN
 #define LQR_SCHED_MIN 0.176f
 #endif
+/* 调度腿长上限: 高位腿长 (≥0.30m) 配平需要 >6 N·m 轮矩 (顶到电机上限),
+ * 不可行; 其辨识 K 谱半径略 >1 (0.31~0.32m)。统一用 0.289m 那格 K/u_d,
+ * 与低位钳位同理。 */
+#ifndef LQR_SCHED_MAX
+#define LQR_SCHED_MAX 0.289f
+#endif
 
 /* ---- 稳态积分 (只在接近稳态时接入) ----
  * LQR 没有积分作用, 平衡点/前馈的微小残差会变成固定的俯仰偏置和速度漂移。
  * 接入条件按"姿态是否收敛"判断 (角速度小、腿摆接近参考), 不要求速度小——
- * 速度漂移正是要靠积分消掉的东西。条件持续 0.3 s 才接入; 姿态发散就退出清零。 */
+ * 速度漂移正是要靠积分消掉的东西。条件持续 0.1 s 才接入;
+ * 交接/失去承重由调用方禁止；姿态发散退出清零，输出饱和时停止同向累积。 */
+#ifndef LQR_INT_ENGAGE_THB
+#define LQR_INT_ENGAGE_THB 0.262f /* 15°：允许推扰动后在角速度收敛时重新配平 */
+#endif
+#ifndef LQR_INT_RELEASE_THB
+#define LQR_INT_RELEASE_THB 0.45f
+#endif
 #ifndef LQR_INT_ENGAGE_THBD
-#define LQR_INT_ENGAGE_THBD 0.30f   /* rad/s 俯仰角速度 */
+#define LQR_INT_ENGAGE_THBD 0.50f   /* rad/s 俯仰角速度 (与位置保持判据一致) */
 #endif
 #ifndef LQR_INT_ENGAGE_SWD
-#define LQR_INT_ENGAGE_SWD 0.50f    /* rad/s 腿摆角速度 */
+#define LQR_INT_ENGAGE_SWD 0.80f    /* rad/s 腿摆角速度 (与位置保持判据一致) */
 #endif
 #ifndef LQR_INT_ENGAGE_SW
-#define LQR_INT_ENGAGE_SW 0.40f     /* rad 腿摆误差 (允许稳态偏置, 否则积分永远接不上) */
+#define LQR_INT_ENGAGE_SW 0.262f
 #endif
 #ifndef LQR_INT_RELEASE_THBD
 #define LQR_INT_RELEASE_THBD 0.60f
@@ -58,21 +56,39 @@
 #define LQR_INT_RELEASE_SWD 1.00f
 #endif
 #ifndef LQR_INT_RELEASE_SW
-#define LQR_INT_RELEASE_SW 0.70f
+#define LQR_INT_RELEASE_SW 0.40f
 #endif
 #ifndef LQR_INT_HOLD_TICKS
 #define LQR_INT_HOLD_TICKS 100U
 #endif
-#ifndef LQR_INT_LIMIT
-#define LQR_INT_LIMIT 2.0f
+#ifndef LQR_INT_LIMIT_SD
+#define LQR_INT_LIMIT_SD 0.80f  /* 速度积分轮矩补偿上限 3*0.80 = 2.4 N·m;
+                                 * 实测交接残速 ~0.6 m/s 靠 0.6 N·m 刹不住 */
+#endif
+#ifndef LQR_INT_LIMIT_THB
+#define LQR_INT_LIMIT_THB 0.30f /* 20*0.30 = 6.0 N·m；仿真稳态约需 3.8 N·m */
 #endif
 #ifndef LQR_INT_GAIN_SD
-#define LQR_INT_GAIN_SD 2.0f
+#define LQR_INT_GAIN_SD 3.0f
 #endif
 #ifndef LQR_INT_GAIN_THB
 #define LQR_INT_GAIN_THB 20.0f
 #endif
-#define LQR_INT_DT 0.001f
+
+/* 与已验证仿真相同：腿矩行缩放为 1，常值 u_d 不叠加。 */
+#ifndef LQR_LEG_ROW_SCALE
+#define LQR_LEG_ROW_SCALE 1.0f
+#endif
+
+/* 虚拟腿矩输出符号: 与论文式 (26) 一致, Tbl>0 -> θ 增大 (腿后摆)。
+ * 链: M>0 -> Jᵀ(∂θ/∂q=+1) -> τ_active>0 -> Aᵀ -> τ_motor>0 -> DM(逆时针为正)
+ *     -> 主动角增大 -> θ 增大。整条链无反号, 不用再乘 -1。
+ * 之前 -1 是把 couple_k·F 耦合当成了符号反, 已撤回。 */
+#ifndef LQR_LEG_MOMENT_SIGN
+#define LQR_LEG_MOMENT_SIGN (1.0f)
+#endif
+
+#define LQR_INT_DT LQR_IDENT_CONTROL_PERIOD_S
 
 /* 误差钳位: [s, s_dot, phi, phi_dot, th_l, th_l_dot, th_r, th_r_dot, th_b, th_b_dot] */
 static const float error_clamp[10] = {
@@ -99,6 +115,35 @@ void BalanceControl_Init(BalanceControl_t *bc)
 {
     if (bc != 0)
         memset(bc, 0, sizeof(*bc));
+    if (bc != 0)
+        bc->speed_err_limit = 1.0f; /* 默认不额外钳位; 交接期由调用方收紧 */
+}
+
+void BalanceControl_SetIntegralEnabled(BalanceControl_t *bc, uint8_t enabled)
+{
+    if (bc == 0)
+        return;
+    bc->int_inhibit = enabled ? 0U : 1U;
+    if (!enabled)
+    {
+        bc->i_sd = bc->i_thb = 0.0f;
+        bc->int_hold = 0U;
+        bc->int_on = 0U;
+    }
+}
+
+/* 若增量会继续把任一通道推向限幅外，暂停该共模积分；反向卸载仍允许。 */
+static float integral_candidate(float previous, float candidate, float gain,
+                                float sign, float feedback0, float feedback1,
+                                float output_limit)
+{
+    float delta = -sign * gain * (candidate - previous);
+    float u0 = feedback0 - sign * gain * candidate;
+    float u1 = feedback1 - sign * gain * candidate;
+    if ((delta > 0.0f && (u0 > output_limit || u1 > output_limit)) ||
+        (delta < 0.0f && (u0 < -output_limit || u1 < -output_limit)))
+        return previous;
+    return candidate;
 }
 
 /* 简单显式负反馈平衡控制 (符号明确, 不依赖辨识 K 表)。
@@ -134,7 +179,7 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
     const ChassisModel_t *model;
     /* 1kHz 热路径: 三个 10 维临时数组放静态区, 避免每拍在任务栈上
      * 分配/初始化 120 字节。本函数只在 ChassisTask 单线程调用, 无重入。 */
-    static float x[10], xr[10], err[10];
+    static float x[10], xr[10], err[10], feedback[4];
     int i, j;
 
     if (bc == 0 || state == 0 || ref == 0 || leg_len == 0 || out == 0)
@@ -176,6 +221,7 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
         if (l1 > LEG_KIN_LEN_MAX) l1 = LEG_KIN_LEN_MAX;
         if (ChassisModel_Update(l0, l1) != 0)
         {
+            BalanceControl_SetIntegralEnabled(bc, 0U);
             bc->valid = 0U;
             memset(out, 0, sizeof(*out));
             return -1;
@@ -184,6 +230,7 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
     model = ChassisModel_Get();
     if (model == 0 || !model->valid)
     {
+        BalanceControl_SetIntegralEnabled(bc, 0U);
         bc->valid = 0U;
         memset(out, 0, sizeof(*out));
         return -1;
@@ -204,31 +251,23 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
             float s0 = l0, s1 = l1;
             if (s0 < LQR_SCHED_MIN) s0 = LQR_SCHED_MIN;
             if (s1 < LQR_SCHED_MIN) s1 = LQR_SCHED_MIN;
+            if (s0 > LQR_SCHED_MAX) s0 = LQR_SCHED_MAX;
+            if (s1 > LQR_SCHED_MAX) s1 = LQR_SCHED_MAX;
             LQRGain_Get(s0, s1, bc->K);
-            /* 当前 LQRUd_Get() 读取 model_generated.c 的解析模型表。
-             * 实车辨识表尚未接入；该前馈未经实车验证，不应据此进行平衡测试。 */
+            /* 读取候选配平输入用于观测；与仿真一致，不叠加到输出。 */
             LQRUd_Get(s0, s1, bc->u_d);
         }
         /* 反馈增益缩放: 轮子行 0/1 与腿矩行 2/3 分开, 腿矩更保守。
          * 仿真轮子执行器符号已修正(MJCF gear=-1, +轮矩=前进+抬头, 与实车一致),
-         * 所以这里直接使用 K 表, 不再对俯仰列取反。 */
+         * 所以这里直接使用 K 表, 不再对俯仰列取反。
+         * 2026-12-07: 轮子行摆角/位置/速度列的运行时缩放已全部去掉。
+         * 极点检验证明摆角列 ×0.55 会把腿摆模态推到 +40 rad/s, 实车就是
+         * "腿快速来回摆动后摔倒"; 控制律必须严格等于辨识的 Q/R 解。 */
         for (r = 0; r < 4; r++)
         {
             float s = (r < 2) ? LQR_GAIN_SCALE_WHEEL : LQR_GAIN_SCALE_LEG;
             for (c = 0; c < 10; c++)
                 bc->K[r][c] *= s;
-        }
-        /* 轮子行的腿摆角通道 (col 4-7) 权重缩小: K 表该通道增益很大
-         * (K[0][4]≈-9.9), 腿摆 ±0.18rad 就给轮子 ~1.8N·m 前进轮矩, 实测
-         * 车被推着一路跑到 3.3m/s 翻车。保留耦合但降低权重。 */
-        for (r = 0; r < 2; r++)
-            for (c = 4; c < 8; c++)
-                bc->K[r][c] *= LQR_WHEEL_SWING_SCALE;
-        /* 轮子行位置/速度通道缩放 (见上面宏定义) */
-        for (r = 0; r < 2; r++)
-        {
-            bc->K[r][0] *= LQR_WHEEL_POS_SCALE;
-            bc->K[r][1] *= LQR_WHEEL_VEL_SCALE;
         }
     }
 
@@ -257,25 +296,58 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
     for (i = 0; i < 10; i++)
     {
         float e = x[i] - xr[i];
+        float lim = error_clamp[i];
         if (i == 2)
             e = wrap_pi(e);
-        e = clampf(e, -error_clamp[i], error_clamp[i]);
+        if (i == 1)
+        {
+            /* 速度误差单独钳位: 1ms 表速度增益 ~19, 轮矩 3 N·m 只够
+             * 0.155 m/s 误差; 交接期间调用方把速度误差收紧到 0.12,
+             * 防止残速把轮子顶满。 */
+            if (isfinite(bc->speed_err_limit) && bc->speed_err_limit > 0.0f &&
+                bc->speed_err_limit < lim)
+                lim = bc->speed_err_limit;
+        }
+        e = clampf(e, -lim, lim);
         if ((ref->gain_mask & (1U << i)) == 0U)
             e = 0.0f;
         err[i] = e;
         bc->x_err[i] = e;
     }
 
-    /* 稳态积分: 迟滞 + 保持计数, 差不多稳定了才接入 */
+    for (i = 0; i < 4; i++)
     {
-        float esd = err[1];
+        float sum = 0.0f;
+        for (j = 0; j < 10; j++)
+            sum += bc->K[i][j] * err[j];
+        feedback[i] = i < 2 ? -sum :
+            -LQR_LEG_MOMENT_SIGN * sum * LQR_LEG_ROW_SCALE;
+    }
+
+    /* 稳态积分: 迟滞 + 保持计数 + 虚拟输出抗饱和 */
+    {
+        /* 速度积分用未经过速度误差钳位的真实速度误差: 交接/漂移时
+         * speed_err_limit=±0.12 会把 err[1] 压到 0.12, 积分涨得极慢
+         * (0.12/s), 刹不住 0.6 m/s 的漂移。这里单独取 x[1]-xr[1],
+         * 限 ±0.6; 仍遵守 gain_mask。 */
+        float esd = x[1] - xr[1];
+        if (!isfinite(esd)) esd = 0.0f;
+        esd = clampf(esd, -0.60f, 0.60f);
+        if ((ref->gain_mask & (1U << 1)) == 0U) esd = 0.0f;
         float eth = err[8];
         float thbd = fabsf(err[9]);
         float swd = fmaxf(fabsf(err[5]), fabsf(err[7]));
         float sw = fmaxf(fabsf(err[4]), fabsf(err[6]));
-        if (bc->int_on)
+        if (bc->int_inhibit)
         {
-            if (thbd > LQR_INT_RELEASE_THBD ||
+            bc->int_on = 0U;
+            bc->int_hold = 0U;
+            bc->i_sd = bc->i_thb = 0.0f;
+        }
+        else if (bc->int_on)
+        {
+            if (fabsf(eth) > LQR_INT_RELEASE_THB ||
+                thbd > LQR_INT_RELEASE_THBD ||
                 swd > LQR_INT_RELEASE_SWD ||
                 sw > LQR_INT_RELEASE_SW)
             {
@@ -287,7 +359,8 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
         }
         else
         {
-            if (thbd < LQR_INT_ENGAGE_THBD &&
+            if (fabsf(eth) < LQR_INT_ENGAGE_THB &&
+                thbd < LQR_INT_ENGAGE_THBD &&
                 swd < LQR_INT_ENGAGE_SWD &&
                 sw < LQR_INT_ENGAGE_SW)
             {
@@ -303,26 +376,31 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
         }
         if (bc->int_on)
         {
-            bc->i_sd = clampf(bc->i_sd + esd * LQR_INT_DT,
-                              -LQR_INT_LIMIT, LQR_INT_LIMIT);
-            bc->i_thb = clampf(bc->i_thb + eth * LQR_INT_DT,
-                               -LQR_INT_LIMIT, LQR_INT_LIMIT);
+            float next_sd = clampf(bc->i_sd + esd * LQR_INT_DT,
+                                  -LQR_INT_LIMIT_SD, LQR_INT_LIMIT_SD);
+            float next_thb = clampf(bc->i_thb + eth * LQR_INT_DT,
+                                   -LQR_INT_LIMIT_THB, LQR_INT_LIMIT_THB);
+            bc->i_sd = integral_candidate(bc->i_sd, next_sd, LQR_INT_GAIN_SD,
+                1.0f, feedback[0], feedback[1], 3.0f);
+            bc->i_thb = integral_candidate(bc->i_thb, next_thb, LQR_INT_GAIN_THB,
+                LQR_LEG_MOMENT_SIGN, feedback[2], feedback[3], 12.0f);
         }
     }
 
     for (i = 0; i < 4; i++)
     {
-        float sum = 0.0f;
-        for (j = 0; j < 10; j++)
-            sum += bc->K[i][j] * err[j];
-        bc->u[i] = -sum + bc->u_d[i];
-        /* 稳态积分: 与 sim_balance.py 保持一致 (u -= INT_GAIN * integral)。
-         * 仿真闭环验证平衡, 说明这个方向是对的; 之前误改 += 是受轮矩取反误导,
-         * 取反已回退, 积分也回退到 -=。 */
         if (i < 2)
+        {
+            /* 与闭环验证一致：K 反馈 + 速度积分，无常值轮矩前馈。 */
+            bc->u[i] = feedback[i];
             bc->u[i] -= LQR_INT_GAIN_SD * bc->i_sd;
+        }
         else
-            bc->u[i] -= LQR_INT_GAIN_THB * bc->i_thb;
+        {
+            /* 腿矩两行: K 表 (腿摆刚度/阻尼已在表里按实测参数设好) */
+            bc->u[i] = feedback[i] -
+                LQR_LEG_MOMENT_SIGN * LQR_INT_GAIN_THB * bc->i_thb;
+        }
     }
 
     /* 输出限幅: 轮 ±3 N·m, 虚拟腿摆矩 ±12 N·m。

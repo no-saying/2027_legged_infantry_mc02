@@ -146,6 +146,7 @@ modules/buffer/buffer.c \
 modules/alarm/buzzer.c \
 application/gimbal/gimbal.c \
 application/chassis/chassis.c \
+application/chassis/balance_task/standup_handover.c \
 application/shoot/shoot.c \
 application/cmd/robot_cmd.c \
 application/robot.c \

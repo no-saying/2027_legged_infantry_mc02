@@ -86,16 +86,21 @@ int OutputMap_Apply(const JointState_t *joints, const LegLengthCtrl_t *leg_ctrl,
     /* 腿长/摆角动态解耦 (已拟合的 k(l)):
      * 机构质量矩阵非对角, 给腿长力 F 会同时产生 θ̈。按 k(l) 同时施加
      * M_comp = k(l)·F 抵消 F 对摆角的激励, 这样腿长环和摆角 PD 在
-     * (l, θ) 坐标里互不打架。注意 k2 (M->l 方向) 实测非单调, 未启用。 */
+     * (l, θ) 坐标里互不打架。注意 k2 (M->l 方向) 实测非单调, 未启用。
+     *
+     * 符号修正 (2026-12-06): 实测伸腿力 F 把摆角往**负(前摆)**方向推,
+     * 而拟合的 couple_k<0, 原来 m += couple_k·F 等于往同一个方向再加,
+     * 净力矩 -9 N·m 量级把腿摆压到 -16° (后漂根源)。改成 -= 后补偿
+     * 方向反过来, 抵消 F 的摆角激励。 */
     {
         float m_r = u->leg_torque[LEG_SIDE_RIGHT];
         float m_l = u->leg_torque[LEG_SIDE_LEFT];
         float l_r = joints->leg[LEG_SIDE_RIGHT].length;
         float l_l = joints->leg[LEG_SIDE_LEFT].length;
         if (isfinite(l_r))
-            m_r += couple_k(l_r) * leg_ctrl->force[LEG_SIDE_RIGHT];
+            m_r -= couple_k(l_r) * leg_ctrl->force[LEG_SIDE_RIGHT];
         if (isfinite(l_l))
-            m_l += couple_k(l_l) * leg_ctrl->force[LEG_SIDE_LEFT];
+            m_l -= couple_k(l_l) * leg_ctrl->force[LEG_SIDE_LEFT];
 
         /* 物理右: active[0]=thigh_L, active[1]=rocker_L1 */
         LegKinematics_VirtualToJoint(LEG_SIDE_RIGHT,

@@ -1,0 +1,83 @@
+{
+  "diagnostic_status": "diagnostic_only",
+  "control_period_s": 0.001,
+  "diagnostic_valid_rows": 0,
+  "limitations": "Planar MuJoCo; ideal base state; handover is C, other control loops are Python ports; no motor/CAN delays.",
+  "cases": {
+    "legacy_C": {
+      "passed": false,
+      "simulated_until_s": 9.999,
+      "settled_tail_passed": false,
+      "handover_no_recontact_passed": true,
+      "takeover_s": 0.553,
+      "takeover_lengths_m": [
+        0.17770005316966841,
+        0.17849781282191524
+      ],
+      "takeover_wheel_loads_N": [
+        0.0,
+        0.0
+      ],
+      "recontacts_after_20ms_release": 0,
+      "recontact_peak_N": 0.0,
+      "tail_pitch_max_deg": 9.474113489911735,
+      "tail_swing_max_deg": 53.68094776345092,
+      "tail_speed_max_mps": 0.5086184639218125,
+      "tail_height_range_mm": [
+        112.47170386554505,
+        121.51939991266597
+      ],
+      "tail_both_wheel_fraction": 0.02498750624687656
+    },
+    "new_C": {
+      "passed": false,
+      "simulated_until_s": 9.999,
+      "settled_tail_passed": false,
+      "handover_no_recontact_passed": false,
+      "takeover_s": 1.305,
+      "takeover_lengths_m": [
+        0.18083317600135262,
+        0.18093384192977968
+      ],
+      "takeover_wheel_loads_N": [
+        80.75482889708158,
+        81.06093650612308
+      ],
+      "recontacts_after_20ms_release": 268,
+      "recontact_peak_N": 41.511467956472615,
+      "tail_pitch_max_deg": 4.88019869614336,
+      "tail_swing_max_deg": 5.89170739452063,
+      "tail_speed_max_mps": 0.33254114623603254,
+      "tail_height_range_mm": [
+        192.17686943767055,
+        194.33425421036677
+      ],
+      "tail_both_wheel_fraction": 1.0
+    },
+    "new_1ms": {
+      "passed": false,
+      "simulated_until_s": 9.999,
+      "settled_tail_passed": true,
+      "handover_no_recontact_passed": false,
+      "takeover_s": 1.305,
+      "takeover_lengths_m": [
+        0.18083317600135262,
+        0.18093384192977968
+      ],
+      "takeover_wheel_loads_N": [
+        80.75482889708158,
+        81.06093650612308
+      ],
+      "recontacts_after_20ms_release": 180,
+      "recontact_peak_N": 19.49948529433435,
+      "tail_pitch_max_deg": 0.2825402021497437,
+      "tail_swing_max_deg": 0.6615503288458753,
+      "tail_speed_max_mps": 0.0034290312220593817,
+      "tail_height_range_mm": [
+        193.1951889458297,
+        193.34931489857183
+      ],
+      "tail_both_wheel_fraction": 1.0
+    }
+  }
+}

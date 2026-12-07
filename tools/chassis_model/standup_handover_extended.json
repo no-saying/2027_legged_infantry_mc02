@@ -1,0 +1,52 @@
+{
+  "nominal_20s": {
+    "passed": false,
+    "simulated_until_s": 19.999,
+    "takeover_s": 1.305,
+    "takeover_lengths_m": [
+      0.18083317600135262,
+      0.18093384192977968
+    ],
+    "takeover_wheel_loads_N": [
+      80.75482889708158,
+      81.06093650612308
+    ],
+    "recontacts_after_20ms_release": 180,
+    "recontact_peak_N": 19.49948529433435,
+    "tail_pitch_max_deg": 0.0007082870505095317,
+    "tail_swing_max_deg": 0.3296333035140017,
+    "tail_speed_max_mps": 0.0003486575657633241,
+    "tail_height_range_mm": [
+      192.98382570791813,
+      193.08451122206273
+    ],
+    "tail_both_wheel_fraction": 1.0,
+    "settled_tail_passed": true,
+    "handover_no_recontact_passed": false
+  },
+  "perturbed_20s": {
+    "passed": false,
+    "simulated_until_s": 19.999,
+    "takeover_s": 1.379,
+    "takeover_lengths_m": [
+      0.18082661160798685,
+      0.18097740437905863
+    ],
+    "takeover_wheel_loads_N": [
+      79.33552347728464,
+      83.77000029677957
+    ],
+    "recontacts_after_20ms_release": 183,
+    "recontact_peak_N": 19.408476365814423,
+    "tail_pitch_max_deg": 0.0006214650249165111,
+    "tail_swing_max_deg": 0.32152299916005084,
+    "tail_speed_max_mps": 0.00035315002519850706,
+    "tail_height_range_mm": [
+      192.98245402661166,
+      193.08311605131638
+    ],
+    "tail_both_wheel_fraction": 1.0,
+    "settled_tail_passed": true,
+    "handover_no_recontact_passed": false
+  }
+}

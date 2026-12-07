@@ -3,6 +3,10 @@
 #define LQR_IDENT_TABLE_H
 
 #define LQR_IDENT_GRID_N 21
+#define LQR_IDENT_CONTROL_PERIOD_S 0.001f
+#define LQR_IDENT_EQUILIBRIUM_VALID 0
+#define LQR_IDENT_SIMULATION_CANDIDATE 1
+#define LQR_IDENT_SOURCE_SHA256 "08c42b06a9a345b7dbba711c602fe03cbbba9dda1e6ccf83712c880d3a11e1df"
 
 extern const float lqr_ident_grid[LQR_IDENT_GRID_N];
 extern const float lqr_ident_K[LQR_IDENT_GRID_N][4][10];

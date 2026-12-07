@@ -7,9 +7,11 @@
   - 平衡点：在站立姿态附近，用"一次 mj_step 之后 10 维状态的漂移"作为残差，
     解 [FL,FR,ML,MR,TwL,TwR,θL,θR,pitch,dz]。漂移里包含垂直速度和轮子接触，
     不会再出现"腿悬空/单轮着地"的假解。
-  - 线性化：对每个状态/执行器做一次 mj_step 的有限差分。A/B 本身就是
-    **1 ms 离散矩阵**（与固件 1 kHz 一致），不再做 expm。
-  - LQR：直接用离散 DARE。位置 s 不参与控制，稳定性指标忽略 s 的积分极点。
+- 线性化：对每个状态/执行器做一次 1 ms 控制周期有限差分；每个周期内
+  MuJoCo 用 10 个 0.1 ms 物理步长积分，输入在子步间保持不变。A/B 是
+  **1 ms 离散矩阵**（与固件 1 kHz 一致）。
+  - LQR：直接用离散 DARE；记录含位置反馈的完整闭环半径，另保留禁用位置列的诊断半径。
+  - 静态检查：用恒定配平输入检查 50 ms 内的轮速、腿速和机体漂移，拒绝瞬时假平衡。
   - 输出仍是诊断数据，接入固件前必须在 sim_balance.py 里做闭环验证。
 """
 import numpy as np, mujoco, json
@@ -19,10 +21,13 @@ from scipy.linalg import solve_discrete_are
 exec(open('tools/chassis_model/sim_balance.py').read().split("def run(")[0])
 
 COM_FWD_BIAS=0.0
-WHEEL_TORQUE_MAX=6.0      # 与固件 BalanceControl_Update 的轮矩限幅一致
+WHEEL_TORQUE_MAX=3.0      # 与当前固件 BalanceControl_Update 的轮矩限幅一致
 JOINT_TORQUE_MAX=40.0     # OutputMap_Apply 的关节限幅
-DT=0.001
-LIN_STEPS=10      # 差分窗口 10 ms: 1 ms 一步时轮矩->底盘速度的接触耦合来不及显现
+DT=CONTROL_DT
+if not np.isclose(m.opt.timestep, PHYSICS_DT, rtol=0.0, atol=1e-12):
+    raise ValueError(f'MuJoCo physics timestep {m.opt.timestep} does not match {PHYSICS_DT}')
+if not np.isclose(PHYSICS_SUBSTEPS*m.opt.timestep,DT,rtol=0.0,atol=1e-12):
+    raise ValueError('Physics substeps must sum to exactly one 1 ms control period')
 
 def couple_k(l):
     # 与固件 output_map.c 一致: 腿长力 F 会被同时施加 M_comp=k(l)*F 抵消其对摆角的动态耦合
@@ -30,9 +35,9 @@ def couple_k(l):
 
 def apply_ctrl(dd, FL, FR, ML, MR, TwL, TwR):
     st=state(dd)
-    # 固件实际输出: M_total = u_leg + couple_k(l)*F (与 OutputMap_Apply 相同)
-    MR=MR+couple_k(st['lR'])*FR
-    ML=ML+couple_k(st['lL'])*FL
+    # 固件实际输出: M_total = u_leg - couple_k(l)*F (与 OutputMap_Apply 相同, 2026-12-06 翻号)
+    MR=MR-couple_k(st['lR'])*FR
+    ML=ML-couple_k(st['lL'])*FL
     tR=np.array([st['alR'],st['blR']])*FR+np.array([st['atR'],st['btR']])*MR
     tL=np.array([st['alL'],st['blL']])*FL+np.array([st['atL'],st['btL']])*ML
     dd.ctrl[:]=0
@@ -86,7 +91,8 @@ DIAGNOSTIC_OUT=Path('/tmp/id_table_diagnostic.npz')
 DIAGNOSTIC_JSON=Path(__file__).resolve().with_name('lqr_gain_diagnostic.json')
 DIAGNOSTIC_OUT.unlink(missing_ok=True)
 
-Ks=[]; UDs=[]; trims=[]; rads=[]; valids=[]; trims_res=[]; As=[]; Bs=[]
+Ks=[]; UDs=[]; trims=[]; rads=[]; full_rads=[]; valids=[]; trims_res=[]; As=[]; Bs=[]
+stationary_checks=[]
 
 def solve_trim(L,guess=None):
     """最小化一步后的状态漂移；对称约束 θL=θR、FL=FR。
@@ -100,7 +106,7 @@ def solve_trim(L,guess=None):
         q=pose_at_free(L,th,th,pitch); q[jq('base_z')]+=dz
         d=mujoco.MjData(m); d.qpos[:]=q; d.qvel[:]=0.
         apply_ctrl(d,F,F,ML,MR,TwL,TwR)
-        mujoco.mj_step(m,d)
+        step_control_period(m,d)
         st=state(d)
         return np.array([st['s_d'],st['phi_d'],st['thLd'],st['thRd'],st['pr'],d.qvel[m.jnt_dofadr[jid('base_z')]],
                          (st['lL']-L)/DT,(st['lR']-L)/DT])
@@ -141,8 +147,7 @@ def linearize(L,x):
         if qp: qp(d)
         if vp: vp(d)
         apply_ctrl(d,FL,FR,ML+du[2],MR+du[3],TwL+du[0],TwR+du[1])
-        for _ in range(LIN_STEPS):
-            mujoco.mj_step(m,d)
+        step_control_period(m,d)
         return x10(d)
     def swing_rate(side,rate,th0):
         def f_(d):
@@ -176,6 +181,33 @@ def linearize(L,x):
         e=[0,0,0,0]; e[k]=1e-3
         B[:,k]=(step(du=e)-base)/1e-3
     return A,B,base
+
+def check_stationary_trim(L, x):
+    """Reject instantaneous trims that accelerate hidden wheel/leg states.
+
+    This 50 ms validity rollout uses 50 control holds, each with ten 0.1 ms
+    physical integrations. A/B still span exactly one 1 ms control period.
+    """
+    FL,FR,ML,MR,TwL,TwR,thl,thr,pitch,dz=x
+    q=pose_at_free(L,thl,thr,pitch); q[jq('base_z')]+=dz
+    d=mujoco.MjData(m); d.qpos[:]=q; d.qvel[:]=0.
+    metrics=dict(wheel_rim_speed_max=0., body_speed_max=0.,
+                 angular_rate_max=0., leg_rate_max=0.)
+    for _ in range(50):
+        apply_ctrl(d,FL,FR,ML,MR,TwL,TwR)
+        step_control_period(m,d)
+        st=state(d)
+        metrics['wheel_rim_speed_max']=max(metrics['wheel_rim_speed_max'],
+            *(abs(d.qvel[m.jnt_dofadr[jid(n)]]*Rw) for n in ('wheel_L','wheel_R')))
+        metrics['body_speed_max']=max(metrics['body_speed_max'],abs(st['s_d']))
+        metrics['angular_rate_max']=max(metrics['angular_rate_max'],
+            abs(st['thLd']),abs(st['thRd']),abs(st['pr']),abs(st['phi_d']))
+        metrics['leg_rate_max']=max(metrics['leg_rate_max'],abs(st['lLd']),abs(st['lRd']))
+    metrics['valid']=bool(metrics['wheel_rim_speed_max']<.01 and
+                          metrics['body_speed_max']<.01 and
+                          metrics['angular_rate_max']<.05 and
+                          metrics['leg_rate_max']<.01)
+    return metrics
 
 QS_L={}
 trim_cache={}; prev_x=None
@@ -217,6 +249,11 @@ for L0 in grid:
         rad=float(np.max(mag)) if len(mag) else float('nan')
     except np.linalg.LinAlgError:
         rad=float('nan')
+    rads.append(rad)
+    full_rad=float(np.max(np.abs(np.linalg.eigvals(A-B@Ksym)))) if np.all(np.isfinite(Ksym)) else float('nan')
+    full_rads.append(full_rad)
+    stationary=check_stationary_trim(L,x)
+    stationary_checks.append(stationary)
     trims_res.append(v)
     # 轮子接触
     d=mujoco.MjData(m); q=pose_at_free(L,thl,thr,pitch); q[jq('base_z')]+=dz
@@ -225,7 +262,8 @@ for L0 in grid:
     for ci in range(d.ncon):
         touching.update((d.contact[ci].geom1,d.contact[ci].geom2))
     contact_ok=set(WHEEL_CONTACT_IDS).issubset(touching)
-    valid=bool(np.isfinite(rad) and rad<1.0 and v<0.15 and contact_ok
+    valid=bool(np.isfinite(full_rad) and full_rad<1.0 and v<0.15 and contact_ok
+               and stationary['valid']
                and max(abs(TwL),abs(TwR))<=WHEEL_TORQUE_MAX+1e-6
                and np.all(np.isfinite(Ksym)))
     valids.append(valid)
@@ -233,14 +271,20 @@ for L0 in grid:
     print(f" L={L0:.3f} (solve {L:.3f}): F=({FL:5.1f},{FR:5.1f}) M=({ML:+.2f},{MR:+.2f}) "
           f"Tw=({TwL:+.2f},{TwR:+.2f}) θ=({np.degrees(thl):+.1f},{np.degrees(thr):+.1f})° "
           f"pitch={np.degrees(pitch):+.1f}° trim_res={v:.3f} 半径={rad:.4f} "
+          f"wheel_rim_50ms={stationary['wheel_rim_speed_max']:.3f}m/s "
           f"k_max={np.nanmax(np.abs(Ksym)):.1f} {'VALID' if valid else 'DIAGNOSTIC ONLY'}")
 
 np.savez(DIAGNOSTIC_OUT,grid=grid,K=np.array(Ks),ud=np.array(UDs),trim=np.array(trims),
-         rad=np.array(rads),valid=np.array(valids),trim_res=np.array(trims_res),
+         rad=np.array(rads),full_rad=np.array(full_rads),valid=np.array(valids),trim_res=np.array(trims_res),
          A=np.array(As),B=np.array(Bs))
 DIAGNOSTIC_JSON.write_text(json.dumps({
-    'status':'identified' if all(valids) else 'partially_valid',
-    'method':'one-step mj_step finite difference; discrete A/B; DARE; trim by one-step drift',
+    'status':'identified' if all(valids) else 'partially_valid' if any(valids) else 'diagnostic_only',
+    'method':'one 1ms control-period finite difference using ten 0.1ms held-input physics substeps; discrete A/B; DARE; trim by one-control-step drift',
+    'control_period_s':DT,
+    'physics_timestep_s':PHYSICS_DT,
+    'physics_substeps_per_control':PHYSICS_SUBSTEPS,
+    'physics_substeps_per_linearization':PHYSICS_SUBSTEPS,
+    'linearization_steps':1,
     'com_fwd_bias_m':COM_FWD_BIAS,
     'wheel_torque_max':WHEEL_TORQUE_MAX,
     'leg_length_grid_m':grid.tolist(),
@@ -250,6 +294,8 @@ DIAGNOSTIC_JSON.write_text(json.dumps({
     'trim_force_moment_wheel_theta_pitch_dz':np.asarray(trims).tolist(),
     'trim_residual':np.asarray(trims_res).tolist(),
     'closed_loop_radius':np.asarray(rads).tolist(),
+    'closed_loop_radius_full':np.asarray(full_rads).tolist(),
+    'stationary_trim_check_50ms':stationary_checks,
     'equilibrium_valid':np.asarray(valids).tolist(),
 },ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
 print(f"\n诊断表写入 {DIAGNOSTIC_OUT} 和 {DIAGNOSTIC_JSON}; valid rows={sum(valids)}/{len(valids)}")

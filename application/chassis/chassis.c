@@ -36,6 +36,7 @@
 #include "fsm_core.h"
 #include "balance_control.h"
 #include "leg_length_ctrl.h"
+#include "standup_handover.h"
 #include "leg_kinematics.h"
 #include "leg_geometry.h"
 #include "output_map.h"
@@ -70,7 +71,7 @@
 #endif
 /* 稳定后伸腿速率 (m/s) */
 #ifndef LEG_RAISE_RATE
-#define LEG_RAISE_RATE 0.03f   /* 平衡阶段抬腿速率: 稳定后可快一点 */
+#define LEG_RAISE_RATE STANDUP_HANDOVER_RISE_MPS
 #endif
 /* 起身阶段重力前馈主开关。抬升/保持阶段必须托住车重 (每腿 ~79N):
  * 前馈关掉时, 位置环 + 助力在 ~60N/腿 就顶不动车 (整车 158N/2 腿),
@@ -90,19 +91,14 @@
  * 抬到 h≈185mm (腿长 ≈186mm) 才能真正离架; 离架后由 LQR 接管平衡
  * (见下面轮子俯仰环的注释)。 */
 #ifndef STANDUP_H_TARGET
-#define STANDUP_H_TARGET 0.190f   /* 起身抬升目标竖直高度 (腿长 ≈190mm 交接) */
+#define STANDUP_H_TARGET STANDUP_HANDOVER_HEIGHT_M
 #endif
 /* 台架分步测试: 1=只做"摆腿到 0°"(保持入口高度、轮子不出力、不伸腿),
  * 0=完整起身。调通摆角后再切回 0 测伸腿。 */
 #ifndef STANDUP_SWING_ONLY
 #define STANDUP_SWING_ONLY 0   /* 0=完整起身(摆腿->伸腿->LQR), 调通交接用 */
 #endif
-/* LQR K 表可靠腿长下限 (与 balance_control.c 的 LQR_SCHED_MIN 一致)。
- * 低于它 K 用 0.176m 那格外推, 实测会把车低频大幅摇翻; 因此保持阶段的
- * 自动交接必须等腿长进入这个区间。 */
-#ifndef CHASSIS_LQR_MIN_LEG
-#define CHASSIS_LQR_MIN_LEG 0.185f   /* 目标 190mm, 允许 5mm 死区后交接 */
-#endif
+/* 交接门限/承重判据统一在 standup_handover.h/.c；178mm 只是最短接管腿长。 */
 /* 轮子平衡通道的放行高度: 竖直投影 h=l·cosθ 超过台架卡点(~0.18m)后,
  * 轮子才真正承重。低于它时轮子悬空/压在台架上, 给力矩只会空转或把车从
  * 台架上滚出去。所有起身阶段(0/1/2)统一用这一个门限。 */
@@ -124,16 +120,34 @@
  * +轮矩→抬头, 所以抬头要负轮矩。Kp/Kd 直接可整定, 不乘辨识 K
  * (K 是自由倒立摆辨识的, 台架上不适用)。 */
 #ifndef STANDUP_ATT_KP
-#define STANDUP_ATT_KP 8.0f   /* N·m/rad */
+#define STANDUP_ATT_KP 14.0f  /* N·m/rad: 与 LQR 轮行俯仰增益 (~13.8) 同量级 */
 #endif
 #ifndef STANDUP_ATT_KD
-#define STANDUP_ATT_KD 1.0f   /* N·m/(rad/s) */
+#define STANDUP_ATT_KD 1.5f   /* N·m/(rad/s) */
 #endif
-/* 起身阶段轮矩限幅: 1 N·m 试过 (0.07m 轮径 -> 13.6N 地面力), 接不住
- * 前倾; 放到 2 N·m (27N) 再试。 */
+/* 起身阶段轮矩限幅: 1/2 N·m 实测接不住离架后的前倾。轮子承重后
+ * (h > STANDUP_WHEEL_RELEASE_H) 放到 3 N·m, 与 LQR 轮矩钳位一致;
+ * 未承重时仍只给 STANDUP_WHEEL_FOLLOW_MAX, 避免把车从台架上滚出去。 */
 #ifndef STANDUP_WHEEL_TQ_LIMIT
-#define STANDUP_WHEEL_TQ_LIMIT 2.0f
+#define STANDUP_WHEEL_TQ_LIMIT 3.0f
 #endif
+/* 未承重 (h < 离架高度) 时的轮矩上限: 上一版±2 N·m 实测能顺利伸腿到
+ * 185mm; 收到 ±1 后腿长卡在 150~170mm 的粘滑极限环 (力 0↔190N),
+ * 轮子阻力把伸腿运动挡住了。恢复 ±2, 承重后才放到 ±3。 */
+#ifndef STANDUP_WHEEL_TQ_LIMIT_UNLOADED
+#define STANDUP_WHEEL_TQ_LIMIT_UNLOADED 2.0f
+#endif
+/* 起身阶段偏航角速度阻尼. LQR 之前没有偏航反馈, 左右腿粘滑/力不对称
+ * 会通过差动轮矩把车转走 (实测 φ 漂到 17°). 符号与 LQR K[0][3] 一致:
+ * φ̇>0 (左转) -> 左轮 +、右轮 -. */
+#ifndef STANDUP_YAW_KD
+#define STANDUP_YAW_KD 0.8f    /* N·m/(rad/s) */
+#endif
+#ifndef STANDUP_YAW_MAX
+#define STANDUP_YAW_MAX 0.5f   /* N·m */
+#endif
+/* 起身阶段不做速度刹车: 实测刹车轮矩会明显干扰起身的俯仰/腿摆平衡，
+ * 残速交给交接后的 LQR 处理 (速度误差钳位 + 位置保持)。 */
 /* 起身过程水平速度硬门限 (m/s): 超过即全车失能 (锁存)。
  * 起身时车体几乎不动, 正常残速 <0.1m/s; 实测后滑 0.25m/s 已属异常。
  * 留一点余量取 0.35, 真正的打滑/失控会很快穿过它。 */
@@ -150,10 +164,6 @@
 #endif
 /* 起身总超时: 腿实际伸展远慢于 30mm/s 参考 (实测 ~4mm/s),
  * 145->190mm 就要 ~12s, 原 15s 不够 -> 超时失能。放到 30s。 */
-/* 交接死区: 目标 190mm, 到 185mm 即认为达标 (允许 5mm 误差) */
-#ifndef STANDUP_HANDOVER_DEADBAND
-#define STANDUP_HANDOVER_DEADBAND 0.005f
-#endif
 #ifndef STANDUP_TIMEOUT_MS
 #define STANDUP_TIMEOUT_MS 30000U
 #endif
@@ -168,6 +178,24 @@
 #ifndef STANDUP_ROLL_MAX
 #define STANDUP_ROLL_MAX 0.035f
 #endif
+
+/* MATURE/LQR 滚转环 (论文 13.14): 独立 PID 作用于 tan(γ), 输出左右腿长差
+ * ∆hroll = clamp(PID(0 - tanγ), ±0.12m)。kp=0.5, ki=2e-4, kd=2.0(论文,
+ * 未乘周期); 本工程 PID 乘 dt, kd 按周期重取 0.03(与起身一致)。积分项
+ * 去掉稳态 roll 偏置, 但 ki 取小避免与 LQR/腿长环打架。 */
+#ifndef MATURE_ROLL_KP
+#define MATURE_ROLL_KP 0.5f
+#endif
+#ifndef MATURE_ROLL_KI
+#define MATURE_ROLL_KI 0.1f
+#endif
+#ifndef MATURE_ROLL_KD
+#define MATURE_ROLL_KD 0.03f
+#endif
+#ifndef MATURE_ROLL_MAX
+#define MATURE_ROLL_MAX 0.12f   /* 论文限幅 ±0.12 m */
+#endif
+static float mature_roll_integral;
 
 /* 起身伸腿开关: 1=走仿真验证过的起身流程 (能量整形摆正 -> 稳定保持 -> 以
  *   LEG_RAISE_RATE 伸到 LEG_NOMINAL 并交给 LQR);
@@ -262,8 +290,11 @@ volatile float chassis_dbg_len_max;
 static uint8_t park_hold_init;
 static float park_hold_len[CHASSIS_LEG_NUM];
 static float park_hold_swing[CHASSIS_LEG_NUM];
+/* 操作手手动摆腿让位计数: 误差持续超过阈值 0.2s 就把目标重新锁存到当前
+ * 位姿, 避免驻车保持把腿"焊死" (人手能推, 自重慢漂不会误触发)。 */
+static uint16_t park_push_cnt;
 /* 是否收到过底盘命令: 没有云台板/下位机时消息中心一直是 0, 不能当成 ZERO_FORCE */
-static uint8_t chassis_cmd_received;
+static uint32_t chassis_cmd_last_ms;
 
 /* 平衡位置参考: 进入 LQR 时锁存, 防止车慢慢漂走 (s 增益只在锁存后才有意义) */
 static float bal_s_ref;
@@ -282,8 +313,7 @@ ChassisLqrTestCmd_t chassis_lqrtest;
 ChassisHipTestCmd_t chassis_hiptest;
 /* 主控制平衡使能开关 (USB B,1/B,0) */
 volatile uint8_t chassis_balance_arm = 0U; /* 默认关闭(台架安全): 上电不自动起身, 发 B,1 使能 */
-/* 起身: B,1 后腿长参考从当前值在 1.5s 内斜坡升到 330mm。
- * 车体搁在 20cm 架上时, 这个动作会把车体顶离架子, 由 LQR 接管平衡。 */
+/* 起身: 摆正、限速抬升；约 178mm 且双腿承重后缓交 LQR，继续升到 h=190mm。 */
 static float standup_start_len[CHASSIS_LEG_NUM];
 /* 竖直投影高度 h = l*cosθ: 摆正过程中保持 h0 不变, 抬升阶段 h0 -> 200mm */
 static float standup_h0[CHASSIS_LEG_NUM];
@@ -294,7 +324,18 @@ static float standup_len_ref[CHASSIS_LEG_NUM];
 static float standup_ff_scale;
 static uint32_t standup_t0;
 static uint8_t standup_active;
-static uint8_t standup_phase; /* 0=摆正到竖直, 1=竖直后伸长 */
+static uint8_t standup_phase; /* 0=摆正, 1=抬升/等待承重, 2=LQR 缓交 */
+static StandupHandover standup_handover;
+static StandupHandoverObservation handover_observation;
+/* 交接软接管: 接管后 0.8s 内限制输出变化率 (只限斜率, 不动幅值上限),
+ * 避免 LQR 一拍从 +0.7 N·m 砸到 -3 N·m 把腿摆甩出有效域。 */
+static float handover_soft_prev[4];
+static uint16_t handover_soft_cnt;
+static uint8_t handover_soft_init;
+/* 交接后姿态稳定计时 (100 拍 = 0.1 s 粒度; 300 拍 = 0.3 s):
+ * |θb|<0.05, |θḃ|<0.3, |swing|<0.1, |swing_dot|<0.5 连续满足后才锁存
+ * "停止位置" —— 不再等速度先归零 (实测车一直走, 位置环永远不工作)。 */
+static uint16_t att_stable_cnt;
 static uint16_t standup_stable_cnt; /* 稳定保持拍数 */
 static uint8_t standup_swing_ok; /* 抬升阶段摆角是否在限内(超限暂停伸腿) */
 /* 突破推力斜坡 (0..1): 折叠段需要 >90N, 越过 148mm 后平滑撤, 交接时直接清零 */
@@ -306,8 +347,35 @@ static float standup_len_rate_f[CHASSIS_LEG_NUM];
 /* 大摆角/过死点: 摆角回中模式 (腿长力置 0, 只用摆角 PD 拉回 0°) */
 static uint8_t swing_recover;
 /* LQR 摆角参考缓交: 从交接瞬间的实测摆角限速挪到辨识配平值, 避免参考跳变 */
+/* ---- 交接/平衡录波 (诊断): armed 起 1 kHz 记录 2.4 s, 放 AXI SRAM2 192KB
+ * (J-Link 实测 0x24020000~0x2404FFFF 可读写; 固件未开 D-Cache, 读取一致)。
+ * DTCM 128KB 空出来不再占用。环形缓冲, 故障时冻结。 ----
+ * 通道 (共 20):
+ *   0 θb          1 θḃ
+ *   2 θL          3 θR
+ *   4 lenL        5 lenR
+ *   6 FL          7 FR
+ *   8 τid1        9 τid2        10 τid3       11 τid4
+ *   12 s_dot
+ *   13 轮矩L(前进) 14 轮矩R(前进)   ← 电机实际指令 torque_ref×方向, 含摩擦前馈
+ *   15 φ̇(偏航率)
+ *   16 轮速L(m/s) 17 轮速R(m/s)    ← raw omega×方向×R, 前进为正
+ *   18 支撑力L    19 支撑力R       ← estimator.support.force
+ * 故障/失能时冻结, 保留故障前最后 2.4 s; 用 JLink savebin 从 dbg_log 导出。 */
+#define DBG_LOG_CH 20
+#define DBG_LOG_N  2400
+static float dbg_log[DBG_LOG_CH][DBG_LOG_N] __attribute__((section(".diag_log")));
+static volatile uint32_t dbg_log_n;
+static uint8_t dbg_log_started;
+/* 故障冻结: 一旦失能/故障/摔倒趋势出现就停止写入, 把故障前最后 2s
+ * 留在环形缓冲里, 不会因为读数晚了几秒被后续数据覆盖。重新 arm 时清除。 */
+static uint8_t dbg_log_frozen;
 static float lqr_swing_slew[CHASSIS_LEG_NUM];
 static uint8_t lqr_swing_slew_init;
+/* 论文 13.7 Ctrl(5): 俯仰参考从交接瞬间的实测姿态按 3 rad/s 限速回零,
+ * 避免 LQR 一接管就吃到一个大俯仰误差、腿矩/轮矩阶跃。 */
+static float lqr_pitch_slew;
+static uint8_t lqr_pitch_slew_init;
 /* 过死点关节空间自动恢复: 过死点后腿长/摆角是外推假值, 只能按关节角
  * 把腿拉回最后一次有效姿态。recover_q 在腿状态有效时持续刷新。 */
 static float recover_q[4];
@@ -561,7 +629,7 @@ static void MergeChassisCommands(void)
     }
     if (CANCommGet(chassis.can_comm[2], CAN_DATA_MIXED, &chassis.cmd_3))
     {
-        chassis_cmd_received = 1U;
+        chassis_cmd_last_ms = HAL_GetTick();
         chassis.cmd.chassis_mode = chassis.cmd_3.chassis_mode;
         chassis.supercap_enable = chassis.cmd_3.supercap_enable;
         chassis.peek_mode = chassis.cmd_3.peek_mode;
@@ -578,10 +646,10 @@ static void MergeChassisCommands(void)
 static void MotorSafeHold(void)
 {
     int i;
-    /* 紧急模式 (DEAD / estop): 不只是零力矩, 还要失能电机, 防止驱动器内部
-     * 伺服/抱轴。正常但未控制(未 arm 等)时只零力矩保持使能。 */
-    uint8_t emergency = (chassis.ctx.mode == CHASSIS_MODE_DEAD ||
-                         chassis.fsm.estop != 0U) ? 1U : 0U;
+    /* 不论 DEAD / estop / 未 arm, DM 一律保持"使能 + 零力矩"(自由态):
+     * 失能(0xFD)会让 DM 停止回帧, 每次关节重新上电都得再清错/握手才能恢复,
+     * 表现就是"关节没反馈、腿摆不动"。零力矩使能既保证用手能摆腿, 又保持反馈,
+     * 重新上电也会自动进入这个自由态。轮子照常零电流。 */
     for (i = 0; i < HUBS_NUMBER; i++)
         if (chassis.wheel_motors[i])
             DJIMotorStop(chassis.wheel_motors[i]);
@@ -589,13 +657,9 @@ static void MotorSafeHold(void)
         if (chassis.leg_motors[i])
         {
             DMMotorSetRef(chassis.leg_motors[i], 0.0f);
-            if (emergency)
-                DMMotorDisable(chassis.leg_motors[i]);
-            else
-                DMMotorEnable(chassis.leg_motors[i]);
+            DMMotorEnable(chassis.leg_motors[i]);
         }
 }
-
 static void FillContextSensor(void)
 {
     int i;
@@ -715,13 +779,13 @@ void ChassisTask(void)
 
 #ifdef ONE_BOARD
     if (SubGetMessage(chassis.sub_cmd, &chassis.cmd))
-        chassis_cmd_received = 1U;
+        chassis_cmd_last_ms = HAL_GetTick();
     SubGetMessage(chassis.sub_power, &chassis.power_cmd);
     SubGetMessage(chassis.sub_gimbal, &chassis.gimbal_feedback);
 #endif
 #ifdef CHASSIS_BOARD
     if (SubGetMessage(chassis.sub_cmd, &chassis.cmd))
-        chassis_cmd_received = 1U;
+        chassis_cmd_last_ms = HAL_GetTick();
     SubGetMessage(chassis.sub_power, &chassis.power_cmd);
     MergeChassisCommands();
     if (chassis.cmd_3.ui_init_enable == 1)
@@ -737,10 +801,21 @@ void ChassisTask(void)
         uint8_t estop = (chassis.host_cmd != 0 && chassis.host_cmd->estop) ? 1U : 0U;
         /* 操作手重新发 B,1 (arm 0->1) = 对安全硬停的确认, 解除锁存 */
         if (chassis_balance_arm && !last_arm_hs)
+        {
             chassis_hard_stop = 0U;
+            dbg_log_started = 0U;
+            dbg_log_n = 0U;
+            dbg_log_frozen = 0U;
+            mature_roll_integral = 0.0f;
+        }
         last_arm_hs = chassis_balance_arm;
 
-        if (chassis_cmd_received && chassis.cmd.chassis_mode == CHASSIS_ZERO_FORCE)
+        /* 指令急停只在指令新鲜时生效 (200ms)。原来 chassis_cmd_received 是
+         * 永不清除的锁存位, 收到过一次 ZERO_FORCE (枚举值 0, 也是默认值)
+         * 之后 estop 会永久为 1 -> 状态机永远 DEAD, 实车表现为"跑到一半
+         * 突然失能/反复恢复"。 */
+        if (chassis.cmd.chassis_mode == CHASSIS_ZERO_FORCE &&
+            (uint32_t)(HAL_GetTick() - chassis_cmd_last_ms) <= 200U)
             estop = 1U;
         /* 安全硬停锁存 -> 强制急停 (FSM 进 DEAD, MotorSafeHold 失能电机) */
         if (chassis_hard_stop)
@@ -751,6 +826,49 @@ void ChassisTask(void)
 
     /* 1 kHz: 快照 + 估计 */
     SensorSnapshot_Update(&chassis.raw);
+    /* 关节重新上电上线: 立刻进入零力矩 + 使能 (自由态)。
+     * DM 重新上电会恢复 flash 里保存的控制模式, 在模式握手完成前可能"上力";
+     * 同时把控制模式确认标志清掉, 让驱动重新握手确认是 MIT 之后再发零力矩帧
+     * —— 避免旧标志还在, 把 MIT 零帧当成位置指令发出去。 */
+    {
+        static uint8_t last_leg_on[4];
+        static uint8_t last_all_on;
+        uint8_t all_on = 1U;
+        int k;
+        for (k = 0; k < 4; k++)
+        {
+            uint8_t on = chassis.raw.leg_online[k];
+            if (!on)
+                all_on = 0U;
+            if (on && !last_leg_on[k] && chassis.leg_motors[k] != NULL)
+            {
+                DMMotorInstance *m = chassis.leg_motors[k];
+                uint8_t md[4] = {(uint8_t)DM_CTRL_MIT, 0U, 0U, 0U};
+                /* 上线立即强制切 MIT: 直接写寄存器 10 = MIT, 不等驱动慢慢握手。
+                 * 之前右腿保持位置模式抱死就是握手没完成造成的。 */
+                DMMotorSetControlMode(m, DM_CTRL_MIT);
+                DMMotorWriteRegister(m, 10U, md);
+                m->control_mode_confirmed = 0U;
+                m->reported_control_mode = 0U;
+                m->mode_request_sent = 0U;
+                DMMotorSetRef(m, 0.0f);
+                DMMotorEnable(m);
+            }
+            last_leg_on[k] = on;
+        }
+        /* 四关节从离线恢复 (全部上线上升沿): 离线期间编码器全 0, 五连杆
+         * 算出 421mm/-74° 假姿态, 每 5ms 让 a1/a2 各加 1, c1/c2 会累计到
+         * 几万; 这个计数只能按 200Hz 递减, 上电后要等几分钟才恢复 MATURE
+         * (实测 49426 -> 4 分钟). 这里清掉离线期间的假计数; 真实故障会在
+         * 恢复后继续累计 (≥0.3s 才判 DANGEROUS), 不会被掩盖。 */
+        if (all_on && !last_all_on)
+        {
+            chassis.fault.c1 = 0.0f;
+            chassis.fault.c2 = 0.0f;
+            chassis.fault.c_ot = 0.0f;
+        }
+        last_all_on = all_on;
+    }
     {
         /* airborne 只看状态机是否真的在飞行/跳跃。
          * 不能用接触检测的 need_flight: 台架上车体被托住、腿没有支撑力,
@@ -786,8 +904,11 @@ void ChassisTask(void)
              * 摆角 PD, 车直接掉下来砸台架, 摆角回落后又释放、腿再顶起来,
              * 形成 149~190mm 的来回砸。正常平衡时摆角 5~10° 由 LQR 自己纠,
              * 不需要回中; 真正的过死点由关节域/腿长越界判据兜底。 */
+            /* 30° (0.5236 rad): 原来 0.50 rad(28.65°) 离 35° 故障窗口
+             * 太近, 实车摆角一过 28.6° 就切腿长力; 放到 30° 留 5° 余量,
+             * 仍低于 35° 的立即 DEAD。 */
             if (!isfinite(lg->swing) ||
-                (!standup_active && fabsf(lg->swing) > 0.50f))
+                (!standup_active && fabsf(lg->swing) > 0.523599f))
                 bad = 1;
             if (!isfinite(lg->swing) || fabsf(lg->swing) > 0.017f)
                 settled = 0;
@@ -915,6 +1036,7 @@ void ChassisTask(void)
                 PIDReset(&chassis.leg_ctrl.pid[k]);
             }
             standup_t0 = HAL_GetTick();
+            StandupHandover_Reset(&standup_handover);
             chassis.leg_ctrl.len_rate_f[0] = 0.0f; /* 清掉上一轮的速率, 避免误判"已动" */
             chassis.leg_ctrl.len_rate_f[1] = 0.0f;
 #if CHASSIS_STANDUP_EXTEND
@@ -930,6 +1052,7 @@ void ChassisTask(void)
             swing_recover = 0U; /* 起身自己管摆角, 不允许回中模式抢输出 */
             chassis.leg_ctrl.breakaway = 0.0f;
             lqr_swing_slew_init = 0U;
+            lqr_pitch_slew_init = 0U;
             chassis_dbg_len_max = 0.0f; /* 本次起身的最大腿长重新记录 */
 #else
             /* 台架调试: 不伸腿, 腿长参考锁在当前实测长度, 直接交给 LQR */
@@ -983,12 +1106,23 @@ void ChassisTask(void)
             static float leg_len[CHASSIS_LEG_NUM];
             int i;
             for (i = 0; i < CHASSIS_LEG_NUM; i++)
+            {
                 leg_len[i] = chassis.estimator.joints.leg[i].length;
-            /* 起身 (仿真验证方案):
-             * 1) 摆正: 腿长 = 入口 + 5mm (轻抬车体, 轮子获得附着), 能量整形把
-             *    摆角摆到竖直, 轮子用 LQR 轮通道压俯仰 (限 ±2 N·m);
-             * 2) 稳定 (摆角/速率/俯仰都小) 保持 0.5 s 后进入抬升;
-             * 3) 抬升: 以 LEG_RAISE_RATE 伸到 LEG_NOMINAL, 完成后交给 LQR。 */
+                handover_observation.length[i] = leg_len[i];
+                handover_observation.swing[i] = chassis.estimator.joints.leg[i].swing;
+                handover_observation.swing_rate[i] = chassis.estimator.joints.leg[i].swing_dot;
+                handover_observation.support[i] = chassis.estimator.support.force[i];
+                handover_observation.on_ground[i] = chassis.detect.on_ground[i];
+            }
+            handover_observation.pitch = chassis.ctx.state.theta_b;
+            handover_observation.pitch_rate = chassis.ctx.state.theta_b_dot;
+            handover_observation.roll = chassis.raw.imu.roll;
+            handover_observation.speed = chassis.ctx.state.s_dot;
+            handover_observation.support_valid = chassis.estimator.support.valid;
+            StandupHandover_Observe(&standup_handover, &handover_observation,
+                (0.5f * MODEL_M_BODY + MODEL_M_LEG_L + MODEL_M_WHEEL) * 9.81f, dt);
+            /* 摆正阶段只保持入口高度；抬升到有效腿长且双轮承重后，
+             * 直接缓交 LQR。phase 2 是输出缓交，不再独立保持弱摆角控制。 */
             if (standup_active)
             {
                 uint32_t su_now = HAL_GetTick();
@@ -1068,48 +1202,12 @@ void ChassisTask(void)
                         standup_phase = 1U;
 #endif
                 }
-                /* 抬升完成 → 交给 LQR。按竖直高度判定 (与投影控制一致):
-                 * h = l·cosθ 达到目标, 且两腿摆角都回正 (|θ|<5.7°) 才交接。
-                 * 摆角没回正就交 LQR, LQR 既要摆正又要平衡, 会乱; 先摆正再交。 */
-                if (standup_phase == 1U)
-                {
-                    float h_l = chassis.estimator.joints.leg[0].length *
-                                cosf(chassis.estimator.joints.leg[0].swing);
-                    float h_r = chassis.estimator.joints.leg[1].length *
-                                cosf(chassis.estimator.joints.leg[1].swing);
-                    float sw_l = chassis.estimator.joints.leg[0].swing;
-                    float sw_r = chassis.estimator.joints.leg[1].swing;
-                    /* 必须到满目标 (留 2mm) 才交接: 提前 5mm 会在 177mm
-                     * 就交给 LQR, 此时轮子刚/还没承重 (离架点约 178mm),
-                     * 车体前倾的俯仰轮子压不住, 摆角一交就发散。 */
-                    if (h_l >= STANDUP_H_TARGET - STANDUP_HANDOVER_DEADBAND &&
-                        h_r >= STANDUP_H_TARGET - STANDUP_HANDOVER_DEADBAND &&
-                        fabsf(sw_l) < 0.262f && fabsf(sw_r) < 0.262f)
-                    {
-                        /* 台架: 达标后进入"保持"阶段, 不交给 LQR。
-                         * 架子上轮子不承重, LQR 的位置/俯仰环只会空转并把
-                         * 车顶飞 (实测半离不离地晃到最后弹出去)。保持阶段
-                         * 继续用起身分支锁住腿长/摆角, 轮子保持 0。 */
-                        standup_phase = 2U;
-                        standup_stable_cnt = 0U;
-                        bal_s_ref_valid = 0U;
-                        standup_break_scale = 0.0f;
-                        chassis.leg_ctrl.breakaway = 0.0f;
-                        chassis.ctx.ref.pitch = 0.0f;
-                        chassis.ctx.ref.pitch_dot = 0.0f;
-                        if (chassis.buzzer != NULL)
-                            AlarmSetStatus(chassis.buzzer, ALARM_OFF);
-                    }
-                }
-                /* 超时兜底 (保持阶段不超时)。
-                 * 15s 内没走完起身流程 = 异常 (卡台架/腿没伸/摆角没回正)。
-                 * 不强行进入保持阶段、更不强行交接: 直接全车失能 (锁存),
-                 * 由操作手重新 B,1 解除。强行接管在台架上会把车从架子上
-                 * 滚出去 (实测保持阶段开轮子后车体后弹), 调试阶段更不应有。
-                 * swing-only 模式永远停在 phase 0, 不受此超时影响。 */
+                /* 保持抬升控制直到双轮承重确认，不先切到弱摆角/低支撑力的
+                 * 独立 phase 2。交接在本拍起身输出算完后启动。 */
+                /* 未完成起身/承重交接超过 STANDUP_TIMEOUT_MS 则锁存失能。
+                 * 不因达到腿长门限绕过超时；swing-only 调试不受此限制。 */
 #if !STANDUP_SWING_ONLY
-                if (standup_phase != 2U &&
-                    (uint32_t)(su_now - standup_t0) > STANDUP_TIMEOUT_MS)
+                if ((uint32_t)(su_now - standup_t0) > STANDUP_TIMEOUT_MS)
                 {
                     chassis_hard_stop = 1U;
                 }
@@ -1134,7 +1232,7 @@ void ChassisTask(void)
             }
             if (standup_active || !CHASSIS_LQR_ENABLE)
             {
-                const float slew = LEG_RAISE_RATE * 0.002f;
+                const float slew = LEG_RAISE_RATE * dt;
                 for (i = 0; i < CHASSIS_LEG_NUM; i++)
                 {
                     float ref = standup_len_ref[i];
@@ -1153,16 +1251,6 @@ void ChassisTask(void)
                         if (standup_phase == 0U)
                         {
                             h_tgt = standup_h0[i];
-                        }
-                        else if (standup_phase == 2U)
-                        {
-                            /* 保持阶段继续把高度补到目标 (不冻结在入口值):
-                             * 入口判据是 H_TARGET-2mm, 冻结的话腿长停在
-                             * ~188mm, 永远达不到 190mm 的交接条件。 */
-                            standup_h_ref[i] += slew;
-                            if (standup_h_ref[i] > STANDUP_H_TARGET)
-                                standup_h_ref[i] = STANDUP_H_TARGET;
-                            h_tgt = standup_h_ref[i];
                         }
                         else if (!standup_swing_ok)
                         {
@@ -1272,7 +1360,7 @@ void ChassisTask(void)
 #endif
             /* 腿长 PID 与 DM 反馈同为 500Hz; 1kHz 调用会让 D 项在两次相同
              * 测量之间跳变, 引起高频振荡 */
-            if ((tick % 2U) == 0U)
+            if ((tick % 2U) == 0U && (standup_active || !CHASSIS_LQR_ENABLE))
             {
                 float roll_off[CHASSIS_LEG_NUM] = {0.0f, 0.0f};
                 float roll = chassis.raw.imu.roll;
@@ -1338,6 +1426,11 @@ void ChassisTask(void)
                     if (standup_break_scale < 0.0f) standup_break_scale = 0.0f;
                     chassis.leg_ctrl.breakaway = 95.0f * standup_break_scale;
                 }
+                /* 起身悬空: 腿的等效质量只有腿+轮子, 120 N·s/m 阻尼会在
+                 * 正常伸展速度 (0.3~1.3 m/s) 下产生 36~156 N 反向力,
+                 * 把推进力抵消 → 33 Hz 粘滑抖动。悬空阶段降到 40,
+                 * 承重进 LQR 后再恢复到 120。 */
+                chassis.leg_ctrl.damp = 40.0f;
                 for (i = 0; i < CHASSIS_LEG_NUM; i++)
                     LegLengthCtrl_Update(&chassis.leg_ctrl, i,
                                          &chassis.estimator.joints.leg[i],
@@ -1346,7 +1439,10 @@ void ChassisTask(void)
                 /* 左右腿长差保护: 伸腿时一条腿被架空会先冲出去 (实测右腿
                  * 30ms 内比左腿多走 19mm, 最后冲到 167mm 摆角 -40°)。
                  * 超前超过 25mm 就撤掉超前腿的外推力, 等另一条腿跟上,
-                 * 而不依赖两个独立 PID 各自的积分把腿拉回来。 */
+                 * 而不依赖两个独立 PID 各自的积分把腿拉回来。
+                 * 注意不能收得太紧: 一条腿助力不足/被架住时, 强制等它会让
+                 * 车体一直离不了架; 交接判据已按论文允许两腿差 40mm、用平均
+                 * 腿长接管, 这里只做防"单腿冲出去"的粗保护。 */
                 {
                     float dl = chassis.estimator.joints.leg[0].length -
                                chassis.estimator.joints.leg[1].length;
@@ -1379,16 +1475,14 @@ void ChassisTask(void)
                  * 来回振荡, 这个力经雅可比耦合进摆角, 把能量整形的 +6.8N·m 摆矩
                  * 抵消掉, 腿卡在 -6° 摆不过竖直。摆正阶段腿长只许"轻持", 限幅
                  * ±25N, 抬升阶段(phase 1)才放开到 130N 去顶车。 */
-                if (standup_active &&
-                    (standup_phase == 0U ||
-                     (standup_phase == 2U && !standup_swing_ok)))
+                if (standup_active && standup_phase == 0U)
                 {
                     /* phase 0 摆正: 限力 ±50N。
                      * 原为 ±8N, 压不住摆矩经雅可比耦合到腿长方向的扰动
                      * (实测 147->212mm/-30° 过死点)。摆矩限幅提到 6N·m 后
                      * 折算 ~40N, 腿长环要留足余量; 50N/腿=100N < 车重 158N,
-                     * 不会把车顶离台架。phase 2 摆角超 12° 时仍用 ±8N。 */
-                    float lim = (standup_phase == 0U) ? 50.0f : 8.0f;
+                     * 不会把车顶离台架。承重后的缓交不再撤掉支撑力。 */
+                    const float lim = 50.0f;
                     for (i = 0; i < CHASSIS_LEG_NUM; i++)
                     {
                         float f = chassis.leg_ctrl.force[i];
@@ -1444,12 +1538,6 @@ void ChassisTask(void)
                              * 基本不受力, 400 增益配 ±35N·m 限幅会把 5° 的
                              * 初始摆角打成高频振荡。降到 120 / ±10N·m。 */
                             m_theta = 120.0f * (0.0f - th_w) - 6.0f * thd_w;
-                        }
-                        else if (standup_active && standup_phase == 2U)
-                        {
-                            /* 保持/交接阶段: 直接用与平衡分支相同的简单律
-                             * (60·θ_w + 2·θ̇_w), 交接瞬间腿矩连续, 不会跳变。 */
-                            m_theta = -(60.0f * th_w + 2.0f * thd_w);
                         }
                         else
                         {
@@ -1530,16 +1618,39 @@ void ChassisTask(void)
                             const LegState_t *lg = &chassis.estimator.joints.leg[w];
                             float F = chassis.leg_ctrl.force[w];
                             float th = isfinite(lg->swing) ? lg->swing : 0.0f;
+                            float l = isfinite(lg->length) ? lg->length : 0.15f;
+                            float h = l * cosf(th);
+                            /* 轮子承重前 (h < 离架高度) 只给跟随级轮矩, 承重后
+                             * 才放开姿态环, 否则会把车从台架上滚出去。 */
+                            float lim = (h > STANDUP_WHEEL_RELEASE_H)
+                                            ? STANDUP_WHEEL_TQ_LIMIT
+                                            : STANDUP_WHEEL_TQ_LIMIT_UNLOADED;
                             float tq;
                             if (!isfinite(F)) F = 0.0f;
                             tq = att - MODEL_R_WHEEL * F * sinf(th);
                             if (!isfinite(tq)) tq = att;
-                            if (tq > STANDUP_WHEEL_TQ_LIMIT)
-                                tq = STANDUP_WHEEL_TQ_LIMIT;
-                            if (tq < -STANDUP_WHEEL_TQ_LIMIT)
-                                tq = -STANDUP_WHEEL_TQ_LIMIT;
+                            if (tq > lim) tq = lim;
+                            if (tq < -lim) tq = -lim;
                             u0.wheel_torque[w] = tq;
                         }
+                    }
+                    /* 偏航角速度阻尼: 左右腿粘滑/力不对称会通过差动轮矩
+                     * 把车转走 (实测 φ 漂到 17°)。符号与 LQR 的 K[0][3]
+                     * 一致: φ̇>0 -> 左轮 +、右轮 -, 抑制继续偏转。 */
+                    {
+                        float yaw_t = STANDUP_YAW_KD * chassis.ctx.state.phi_dot;
+                        if (yaw_t > STANDUP_YAW_MAX) yaw_t = STANDUP_YAW_MAX;
+                        if (yaw_t < -STANDUP_YAW_MAX) yaw_t = -STANDUP_YAW_MAX;
+                        u0.wheel_torque[0] += yaw_t;
+                        u0.wheel_torque[1] -= yaw_t;
+                        if (u0.wheel_torque[0] > STANDUP_WHEEL_TQ_LIMIT)
+                            u0.wheel_torque[0] = STANDUP_WHEEL_TQ_LIMIT;
+                        if (u0.wheel_torque[0] < -STANDUP_WHEEL_TQ_LIMIT)
+                            u0.wheel_torque[0] = -STANDUP_WHEEL_TQ_LIMIT;
+                        if (u0.wheel_torque[1] > STANDUP_WHEEL_TQ_LIMIT)
+                            u0.wheel_torque[1] = STANDUP_WHEEL_TQ_LIMIT;
+                        if (u0.wheel_torque[1] < -STANDUP_WHEEL_TQ_LIMIT)
+                            u0.wheel_torque[1] = -STANDUP_WHEEL_TQ_LIMIT;
                     }
                     /* 起身阶段不走 LQR 轮通道: 清积分, 交接后从干净状态开始 */
                     chassis.balance.i_sd = 0.0f;
@@ -1549,26 +1660,25 @@ void ChassisTask(void)
                     bal_s_ref = chassis.ctx.state.s;
                     bal_s_ref_valid = 1U;
                 }
-                if (standup_phase == 2U)
+                if (CHASSIS_LQR_ENABLE && standup_active && standup_phase == 1U &&
+                    StandupHandover_Ready(&standup_handover, &handover_observation))
                 {
-                    /* 交接点: 腿已经抬到离架高度 (>=0.19m, K 表可靠区),
-                     * 必须交给 LQR 平衡。腿长没到 0.19 时绝不交接: 短腿区
-                     * K 表退化, 实测会把车低频大幅摇翻。
-                     * 注: 原来这里叠加的 ±2N·m pitch 偏置 (5·θ_b) 已删除——
-                     * 符号是正的, 而 +轮矩→抬头, 等于给俯仰正反馈, 与 LQR
-                     * 的 -13.76·θ_b 相抵; 交接姿态由 LQR 的 pitch 参考 0 负责。 */
-                    {
-                        float l_avg_h = 0.5f * (leg_len[0] + leg_len[1]);
-                        if (isfinite(l_avg_h) && l_avg_h >= CHASSIS_LQR_MIN_LEG)
-                        {
-                            standup_active = 0U;
-                            standup_phase = 0U;
-                            standup_stable_cnt = 0U;
-                            bal_s_ref_valid = 0U;
-                            standup_break_scale = 0.0f;
-                            chassis.leg_ctrl.breakaway = 0.0f;
-                        }
-                    }
+                    float startup_input[4] = {u0.wheel_torque[0], u0.wheel_torque[1],
+                                               u0.leg_torque[0], u0.leg_torque[1]};
+                    StandupHandover_Start(&standup_handover, &handover_observation,
+                                           startup_input);
+                    standup_active = 0U;
+                    standup_phase = 2U;
+                    standup_stable_cnt = 0U;
+                    bal_s_ref_valid = 0U;
+                    standup_break_scale = 0.0f;
+                    chassis.leg_ctrl.breakaway = 0.0f;
+                    handover_soft_cnt = 0U;
+                    handover_soft_init = 0U;
+                    att_stable_cnt = 0U;
+                    /* 保留每条腿的实测参考，不把左右腿强制跳到平均值。 */
+                    for (i = 0; i < CHASSIS_LEG_NUM; ++i)
+                        chassis.ctx.ref.leg_len[i] = leg_len[i];
                 }
                 (void)standup_wheel_tq;
                 if (OutputMap_Apply(&chassis.estimator.joints, &chassis.leg_ctrl,
@@ -1578,52 +1688,171 @@ void ChassisTask(void)
             }
             else
             {
-                /* 平衡位置: 位置参考跟随实际位置(实际重心比模型偏前), 不锁死起点。
-                 * 完整 LQR: 轮子 + 腿矩都走 K 表 (模型 A 矩阵 a32/a42 已修正,
-                 * 腿矩两行现在对称、方向正确)。 */
-                if (!bal_s_ref_valid)
+                /* 平衡位置: 完整 LQR, 轮子 + 腿矩都走 K 表。
+                 * 位置参考分两段:
+                 *   1) 交接过渡期 (缓交未完成或姿态还没稳定): 参考跟随实测 s,
+                 *      位置通道不起作用;
+                 *   2) 缓交完成且姿态稳定持续 0.3 s 后: 锁存当前位置为
+                 *      "停止位置", 之后原地保持。不再要求速度先过零——车在
+                 *      0.5~0.6 m/s 时永远等不到, 位置环就一直没工作。 */
+                if (standup_handover.started)
+                {
+                    float sw = fmaxf(fabsf(chassis.ctx.state.theta_l[0]),
+                                     fabsf(chassis.ctx.state.theta_l[1]));
+                    float swd = fmaxf(fabsf(chassis.ctx.state.theta_l_dot[0]),
+                                      fabsf(chassis.ctx.state.theta_l_dot[1]));
+                    /* 阈值放宽: 实车自然配平 pitch 约 3° (0.05rad 太紧, 车
+                     * 停了也锁不上); 摆角/角速度同步放宽, 让位置保持能在
+                     * 车还慢慢走的时候介入。 */
+                    int att_ok = isfinite(chassis.ctx.state.theta_b) &&
+                                 isfinite(chassis.ctx.state.theta_b_dot) &&
+                                 fabsf(chassis.ctx.state.theta_b) < 0.10f &&
+                                 fabsf(chassis.ctx.state.theta_b_dot) < 0.50f &&
+                                 sw < 0.15f && swd < 0.80f;
+                    if (att_ok)
+                    {
+                        if (att_stable_cnt < 300U)
+                            att_stable_cnt++;
+                    }
+                    else
+                    {
+                        att_stable_cnt = 0U;
+                    }
+                }
+                else
+                {
+                    att_stable_cnt = 0U;
+                }
+                if (standup_handover.started &&
+                    (standup_handover.alpha < 1.0f ||
+                     att_stable_cnt < 300U))
+                {
+                    bal_s_ref = chassis.ctx.state.s;
+                    bal_s_ref_valid = 0U;
+                }
+                else if (!bal_s_ref_valid)
                 {
                     bal_s_ref = chassis.ctx.state.s;
                     bal_s_ref_valid = 1U;
                 }
                 chassis.ctx.ref.position_ref = bal_s_ref;
-                /* 参考姿态: pitch=0, 摆角参考 0°。
-                 * 模型实测重心偏移仅 -1.1mm (几乎在轮轴正上方), 物理配平角
-                 * ≈ -0.3°, 不同腿长的差异 <0.1°。辨识表里的 8.6° 是求解器
-                 * 搜索边界 (±0.15rad; 放宽到 ±0.35rad 后顶到 20°), 不可用。
-                 * K 表轮子行和显式摆角律现在用同一个 0° 参考。 */
+                /* 参考姿态: pitch=0; 摆角参考按论文 8.1 + 15.3 合成:
+                 *   θ_ref = θ_static(h) + θ_trim
+                 * θ_static: MJCF 子树质心解准静力平衡 (x_cog=0) 得到,
+                 *   h=0.15~0.32 时 −0.58°~−0.68° (θ=0 时整机质心只在
+                 *   轮轴前 1.47mm), 拟合 θ_static ≈ −0.0085 − 0.0106·h rad。
+                 * θ_trim: 论文 15.3 的静态配平慢积分, k=0.07, 限幅 ±5°,
+                 *   只在零速度指令、原地缓慢滑动时积累, 与平衡环解耦。
+                 * 加速度前馈 k_ex·a_cmd 暂无 a_cmd 通路, 先留 0。 */
                 {
                     float trim_pitch = 0.0f, trim_swing = 0.0f;
+                    static float theta_trim; /* rad, 每次进入 LQR 清零 */
                     LQRTrim_Get(leg_len[0], leg_len[1], &trim_pitch, &trim_swing);
                     (void)trim_swing;
                     if (!isfinite(trim_pitch)) trim_pitch = 0.0f;
-                    chassis.ctx.ref.pitch = trim_pitch;
+                    /* 论文 13.7: 接管瞬间 θbref = 当前实测俯仰, 然后按
+                     * θ̇bmax = 3.0 rad/s 限速回零, 不在交接瞬间给阶跃。 */
+                    if (!lqr_pitch_slew_init)
+                    {
+                        float pb = chassis.ctx.state.theta_b;
+                        if (!isfinite(pb)) pb = 0.0f;
+                        if (pb > 0.5f) pb = 0.5f;
+                        if (pb < -0.5f) pb = -0.5f;
+                        lqr_pitch_slew = pb;
+                        lqr_pitch_slew_init = 1U;
+                    }
+                    {
+                        /* 3.0 rad/s 会把 9° 交接俯仰在 50ms 内拉平, 俯仰误差
+                         * 涨太快; 放慢到 0.7 rad/s (~0.22s), 配合软接管。 */
+                        float pstep = 0.7f * dt;
+                        float pd = trim_pitch - lqr_pitch_slew;
+                        if (pd > pstep) lqr_pitch_slew += pstep;
+                        else if (pd < -pstep) lqr_pitch_slew -= pstep;
+                        else lqr_pitch_slew = trim_pitch;
+                    }
+                    chassis.ctx.ref.pitch = lqr_pitch_slew;
                     chassis.ctx.ref.pitch_dot = 0.0f;
                     if (!lqr_swing_slew_init)
                     {
-                        /* 参考直接取 0°: 模型重心几乎正好在轮轴正上方
-                         * (实测偏移 -1.1mm, 物理配平角 -0.3°), 不同腿长
-                         * 的配平角差异 <0.1°。辨识表里的 8.6° 是求解边界,
-                         * 不可用。 */
+                        theta_trim = 0.0f;
+                        /* 交接瞬间参考 = 实测摆角: 腿摆误差从 0 开始, 避免
+                         * 60 N·m/rad 的腿矩在交接瞬间给一个力矩阶跃
+                         * (实测现象: 交接后车头立刻猛抬)。之后限速爬向
+                         * theta_static。 */
                         for (i = 0; i < CHASSIS_LEG_NUM; i++)
-                            lqr_swing_slew[i] = 0.0f;
+                        {
+                            float th = chassis.estimator.joints.leg[i].swing;
+                            if (!isfinite(th)) th = 0.0f;
+                            if (th > 0.50f) th = 0.50f;
+                            if (th < -0.50f) th = -0.50f;
+                            lqr_swing_slew[i] = th;
+                        }
                         lqr_swing_slew_init = 1U;
                     }
-                    for (i = 0; i < CHASSIS_LEG_NUM; i++)
                     {
-                        chassis.ctx.ref.leg_swing[i] = lqr_swing_slew[i];
-                        chassis.ctx.ref.leg_swing_dot[i] = 0.0f;
+                        float h0 = chassis.estimator.joints.leg[0].length *
+                                   cosf(chassis.estimator.joints.leg[0].swing);
+                        float h1 = chassis.estimator.joints.leg[1].length *
+                                   cosf(chassis.estimator.joints.leg[1].swing);
+                        float h_avg = 0.5f * (h0 + h1);
+                        float theta_static;
+                        float serr;
+                        uint8_t standing;
+                        if (!isfinite(h_avg) || h_avg < 0.10f || h_avg > 0.34f)
+                            h_avg = 0.19f;
+                        theta_static = -0.0085f - 0.0106f * h_avg;
+                        serr = chassis.ctx.ref.position_ref - chassis.ctx.state.s;
+                        standing = (fabsf(chassis.ctx.ref.speed_ref) < 1.0e-3f &&
+                                    fabsf(chassis.ctx.state.s_dot) < 0.30f &&
+                                    fabsf(chassis.ctx.state.theta_b_dot) < 0.50f) ? 1U : 0U;
+                        if (standing && isfinite(serr))
+                        {
+                            /* theta_trim 先关掉: 实车现象是"静止约 10s 后突然往后加速",
+                             * 和这个 ~10s 时间常数的积分器完全吻合; 先禁用确认它是不是
+                             * 后加速的来源 (参考只剩 theta_static≈-0.5°)。 */
+                            theta_trim += 0.0f * serr * dt;
+                            if (theta_trim > 0.0873f) theta_trim = 0.0873f;
+                            if (theta_trim < -0.0873f) theta_trim = -0.0873f;
+                        }
+                        if (!isfinite(theta_trim))
+                            theta_trim = 0.0f;
+                        /* 参考限速 0.15 rad/s (~8.6°/s) 爬向目标, 避免阶跃 */
+                        {
+                            float step = 0.15f * dt;
+                            for (i = 0; i < CHASSIS_LEG_NUM; i++)
+                            {
+                                float target = theta_static + theta_trim;
+                                float d = target - lqr_swing_slew[i];
+                                if (d > step)
+                                    lqr_swing_slew[i] += step;
+                                else if (d < -step)
+                                    lqr_swing_slew[i] -= step;
+                                else
+                                    lqr_swing_slew[i] = target;
+                                chassis.ctx.ref.leg_swing[i] = lqr_swing_slew[i];
+                                chassis.ctx.ref.leg_swing_dot[i] = 0.0f;
+                            }
+                        }
                     }
                 }
-                (void)leg_len;
-                /* 台架验证 (A): 交接后腿长参考固定在交接值, 不再往 LEG_NOMINAL
-                 * 爬。腿长继续变化会通过耦合再次激励摆角, 先隔离它, 单独看
-                 * LQR 能不能把摆角和俯仰稳住。 */
-                (void)LEG_RAISE_RATE;
+                StandupHandover_Update(&standup_handover, &handover_observation, dt);
+                if (standup_handover.started)
+                {
+                    const float max_step = LEG_RAISE_RATE * dt;
+                    for (i = 0; i < CHASSIS_LEG_NUM; ++i)
+                    {
+                        float target = standup_handover.height_ref[i] /
+                            fmaxf(cosf(handover_observation.swing[i]), 0.5f);
+                        float delta = target - chassis.ctx.ref.leg_len[i];
+                        delta = fmaxf(-max_step, fminf(max_step, delta));
+                        chassis.ctx.ref.leg_len[i] += delta;
+                    }
+                    standup_phase = standup_handover.alpha < 1.0f ? 2U : 3U;
+                }
                 /* LQR 阶段的腿长支撑: LQR 的 4 个输入只有轮矩和摆矩, 车重必须
                  * 由腿长环的轴向力托住。之前这里不调用 LegLengthCtrl, force 停留
                  * 在交接瞬间的旧值 —— 交接后腿失去支撑/力矩突变, 实测四个 DM
-                 * 直接掉线。参考沿用交接时冻结的 leg_len, 前馈托住车重。 */
+                 * 直接掉线。参考从各腿实测值限速升高, 前馈托住车重。 */
                 {
                     /* 前馈带过冲衰减 (与起身阶段一致): 腿长超过冻结参考
                      * 0~30mm 时前馈线性降到 0。没有这一步, 满前馈 79N 会
@@ -1644,19 +1873,64 @@ void ChassisTask(void)
                     chassis.leg_ctrl.gravity_scale = ff;
                 }
                 chassis.leg_ctrl.vel_ref = 0.0f;
-                chassis.leg_ctrl.extend_assist = 0.0f;
-                chassis.leg_ctrl.breakaway = 0.0f;
+                /* LQR 阶段腿长环恢复权限 (此前三项全 0, 腿一被腿矩压下去
+                 * 就出不来折叠段, 实测 K 表腿矩 +3.6 N·m 时腿长掉到 128mm):
+                 * - extend_assist: 误差 >3mm 时软加最多 22N, 到 3mm 内自动消失;
+                 * - breakaway: 仅当某腿 <148mm (折叠段) 时按陷入深度给最多 90N,
+                 *   正常站立时为 0, 不会把车体顶起来。 */
+                chassis.leg_ctrl.extend_assist = 1.0f;
+                {
+                    float l0 = chassis.estimator.joints.leg[0].length;
+                    float l1 = chassis.estimator.joints.leg[1].length;
+                    float lmin = fminf(l0, l1);
+                    float brk = 0.0f;
+                    if (isfinite(lmin) && lmin < 0.148f)
+                    {
+                        brk = 90.0f * (0.148f - lmin) / 0.020f;
+                        if (brk > 90.0f) brk = 90.0f;
+                        if (brk < 0.0f) brk = 0.0f;
+                    }
+                    chassis.leg_ctrl.breakaway = brk;
+                }
                 if ((tick % 2U) == 0U)
                 {
+                    /* MATURE 滚转环: 输出左右腿长差, 叠加到限速后的腿长参考。
+                     * tan γ = (hl-hr)/W, 正 γ(左高) -> ∆hroll<0 -> 左短右长。 */
+                    float roll_off[CHASSIS_LEG_NUM] = {0.0f, 0.0f};
+                    {
+                        float g = chassis.raw.imu.roll;
+                        float gd = chassis.raw.imu.gyro[0];
+                        float tg = tanf(g);
+                        if (isfinite(tg) && isfinite(gd))
+                        {
+                            mature_roll_integral += MATURE_ROLL_KI * (0.0f - tg) * 0.002f;
+                            if (mature_roll_integral > MATURE_ROLL_MAX)
+                                mature_roll_integral = MATURE_ROLL_MAX;
+                            if (mature_roll_integral < -MATURE_ROLL_MAX)
+                                mature_roll_integral = -MATURE_ROLL_MAX;
+                            {
+                                float dh = MATURE_ROLL_KP * (0.0f - tg) +
+                                           MATURE_ROLL_KD * (0.0f - gd) +
+                                           mature_roll_integral;
+                                if (dh > MATURE_ROLL_MAX) dh = MATURE_ROLL_MAX;
+                                if (dh < -MATURE_ROLL_MAX) dh = -MATURE_ROLL_MAX;
+                                roll_off[LEG_SIDE_LEFT] = dh;   /* 左腿 +∆hroll */
+                                roll_off[LEG_SIDE_RIGHT] = -dh; /* 右腿 -∆hroll */
+                            }
+                        }
+                    }
+                    /* 承重平衡: 恢复车体质量对应的阻尼 */
+                    chassis.leg_ctrl.damp = standup_handover.started ?
+                        40.0f + 80.0f * standup_handover.alpha : 120.0f;
                     for (i = 0; i < CHASSIS_LEG_NUM; i++)
                         LegLengthCtrl_Update(&chassis.leg_ctrl, i,
                                              &chassis.estimator.joints.leg[i],
-                                             chassis.ctx.ref.leg_len[i], 0.002f);
+                                             chassis.ctx.ref.leg_len[i] + roll_off[i],
+                                             0.002f);
                 }
-                /* 正式 LQR 平衡: 全通道。K 表轮子行的摆角增益在
-                 * BalanceControl_Update 内被缩小 (LQR_WHEEL_SWING_SCALE),
-                 * 不用屏蔽 —— 保留耦合但降低权重, 避免腿摆把轮子推着跑
-                 * (实测 K[0][4]≈-9.9 时车被推到 3.3m/s 翻车)。 */
+                /* 正式 LQR 平衡: 全通道, 控制律严格等于辨识的 Q/R 解。
+                 * 轮子行摆角列的运行时缩放已去掉 —— 它把腿摆模态推到了
+                 * 右半平面 (见 BalanceControl_Update 顶部说明)。 */
                 chassis.ctx.ref.gain_mask = 0x3FFU;
                 /* LQR 阶段速度保护 (与起身阶段同阈值): 车体速度 >0.7 或
                  * 轮速 >1.2 立即全车失能, 防止再出现跑到 3m/s 翻车。 */
@@ -1675,33 +1949,42 @@ void ChassisTask(void)
                         chassis_hard_stop = 1U;
 #endif
                 }
+                /* 交接过渡期速度误差钳位: 速度增益 ~19.4, 轮矩 3 N·m 只够
+                 * 0.155 m/s 误差; 缓交期间且车体未静止时钳到 ±0.12
+                 * (速度项 ≤2.3 N·m), 防止残速把轮子顶满。缓交完成且
+                 * |s_dot|<0.1 持续 100ms (位置参考锁存后) 恢复正常。 */
+                chassis.balance.speed_err_limit =
+                    (standup_handover.started &&
+                     (standup_handover.alpha < 1.0f ||
+                      standup_handover.still_time < 0.100f)) ? 0.12f : 1.0f;
+                /* 缓交完成且双轮承重后才允许稳态积分；失去承重立即清零。 */
+                BalanceControl_SetIntegralEnabled(&chassis.balance,
+                    (!standup_handover.started || standup_handover.alpha >= 1.0f) &&
+                    chassis.ctx.detect.on_ground[0] && chassis.ctx.detect.on_ground[1]);
                 if (BalanceControl_Update(&chassis.balance, &chassis.ctx.state,
                                           &chassis.ctx.ref, leg_len,
                                           &chassis.virtual_input) == 0)
                 {
-                    /* LQR 阶段的腿摆角: 用起身阶段验证过的显式律替代 K 表的
-                     * 腿摆矩通道 (K 表 ±12 N·m 拉不住 ~75N 腿力的耦合)。
-                     * 关键: 目标必须是 LQR 自己的配平摆角参考 (lqr_swing_slew,
-                     * 平滑到辨识的 8.6°), 不能是 0°。之前显式律把腿压到 0°,
-                     * 而 K 表轮子行按 "θ_ll = 8.6°" 算误差, 单摆角通道就给出
-                     * ~+2 N·m 的持续前进轮矩 —— 两个控制器在摆角参考上互相顶,
-                     * 车被一路推着走, 摆角也发散。 */
-                    for (i = 0; i < CHASSIS_LEG_NUM; i++)
+                    if (standup_handover.started)
                     {
-                        float thw = chassis.estimator.joints.leg[i].swing -
-                                    chassis.ctx.state.theta_b;
-                        float thwd = chassis.estimator.joints.leg[i].swing_dot -
-                                     chassis.ctx.state.theta_b_dot;
-                        float sw_ref = chassis.ctx.ref.leg_swing[i];
-                        float m;
-                        if (!isfinite(thw)) thw = 0.0f;
-                        if (!isfinite(thwd)) thwd = 0.0f;
-                        if (!isfinite(sw_ref)) sw_ref = 0.0f;
-                        m = -(60.0f * (thw - sw_ref) + 2.0f * thwd);
-                        if (m > 20.0f) m = 20.0f;
-                        if (m < -20.0f) m = -20.0f;
-                        chassis.virtual_input.leg_torque[i] = m;
+                        float input[4] = {chassis.virtual_input.wheel_torque[0],
+                                          chassis.virtual_input.wheel_torque[1],
+                                          chassis.virtual_input.leg_torque[0],
+                                          chassis.virtual_input.leg_torque[1]};
+                        StandupHandover_Blend(&standup_handover, input);
+                        for (i = 0; i < CHASSIS_LEG_NUM; ++i)
+                        {
+                            chassis.virtual_input.wheel_torque[i] =
+                                fmaxf(-STANDUP_WHEEL_TQ_LIMIT,
+                                      fminf(STANDUP_WHEEL_TQ_LIMIT, input[i]));
+                            chassis.virtual_input.leg_torque[i] =
+                                fmaxf(-20.0f, fminf(20.0f, input[i + 2]));
+                        }
                     }
+                    /* 腿摆角 PD 已经并入 BalanceControl 的 LQR 腿矩两行
+                     * (LQR_LEG_SW_KP/KD, 世界系 θ_w = θ_leg - θ_b), 这里不再
+                     * 覆盖 virtual_input.leg_torque —— 腿摆和轮子是同一个状态
+                     * 反馈。 */
                     /* 摆角硬约束: 35°~45° 软限, 超过 45° 不允许继续外推 */
                     {
                         const float sw_soft = 0.436332f; /* 25° */
@@ -1722,6 +2005,64 @@ void ChassisTask(void)
                                 chassis.virtual_input.leg_torque[i] = u2 * s;
                         }
                     }
+                    /* 交接软接管 (接管后 1.2 s 内):
+                     * 1) 前 1.2 s 腿矩权限从 ±2 N·m 线性放开到 ±12 N·m
+                     *    (0~0.8 s 限 ±2, 0.8~1.2 s 线性到 ±12). 腿矩行的
+                     *    pitch 增益 26.4, 交接 pitch 偏差 6~9° 会给出 3~6
+                     *    N·m 腿矩, 反作用把 pitch 越压越偏; 先让轮子稳住
+                     *    pitch, 腿矩后放。主上限 (±12) 本身不变。
+                     * 2) 前 0.8 s 还限制输出变化率 (轮 0.05 / 腿 0.10
+                     *    N·m/ms), 避免 LQR 一拍把轮矩从 +0.7 砸到 -3。 */
+                    if (standup_handover.started)
+                    {
+                        float leg_lim;
+                        if (handover_soft_cnt < 800U)
+                            leg_lim = 2.0f;
+                        else if (handover_soft_cnt < 1200U)
+                            leg_lim = 2.0f + 10.0f *
+                                (float)(handover_soft_cnt - 800U) / 400.0f;
+                        else
+                            leg_lim = 12.0f;
+                        for (i = 0; i < CHASSIS_LEG_NUM; i++)
+                        {
+                            if (chassis.virtual_input.leg_torque[i] > leg_lim)
+                                chassis.virtual_input.leg_torque[i] = leg_lim;
+                            if (chassis.virtual_input.leg_torque[i] < -leg_lim)
+                                chassis.virtual_input.leg_torque[i] = -leg_lim;
+                        }
+                    }
+                    if (standup_handover.started && handover_soft_cnt < 800U)
+                    {
+                        float in[4] = {chassis.virtual_input.wheel_torque[0],
+                                       chassis.virtual_input.wheel_torque[1],
+                                       chassis.virtual_input.leg_torque[0],
+                                       chassis.virtual_input.leg_torque[1]};
+                        const float rate[4] = {0.05f, 0.05f, 0.10f, 0.10f};
+                        float step_ms = dt * 1000.0f;
+                        for (i = 0; i < 4; i++)
+                        {
+                            float step = rate[i] * step_ms;
+                            float d;
+                            if (!handover_soft_init)
+                            {
+                                handover_soft_prev[i] = in[i];
+                                continue;
+                            }
+                            d = in[i] - handover_soft_prev[i];
+                            if (d > step)
+                                in[i] = handover_soft_prev[i] + step;
+                            else if (d < -step)
+                                in[i] = handover_soft_prev[i] - step;
+                            handover_soft_prev[i] = in[i];
+                        }
+                        handover_soft_init = 1U;
+                        chassis.virtual_input.wheel_torque[0] = in[0];
+                        chassis.virtual_input.wheel_torque[1] = in[1];
+                        chassis.virtual_input.leg_torque[0] = in[2];
+                        chassis.virtual_input.leg_torque[1] = in[3];
+                    }
+                    if (standup_handover.started && handover_soft_cnt < 1600U)
+                        handover_soft_cnt++;
                     if (OutputMap_Apply(&chassis.estimator.joints, &chassis.leg_ctrl,
                                         &chassis.virtual_input, chassis.wheel_motors,
                                         chassis.leg_motors, 1U) == 0)
@@ -1746,12 +2087,51 @@ void ChassisTask(void)
                     park_hold_len[i] = chassis.estimator.joints.leg[i].length;
                     park_hold_swing[i] = chassis.estimator.joints.leg[i].swing;
                 }
+                park_push_cnt = 0U;
                 park_hold_init = 1U;
+            }
+            else
+            {
+                /* 手动摆腿让位: 腿长偏差 >10mm 或摆角偏差 >2° 持续 0.2s
+                 * (200 拍 @1kHz) 就认为操作手在推腿, 把目标重新锁存到当前
+                 * 位姿。自重慢漂只有 ~5mm/s / ~1°/s, 0.2s 内远达不到阈值,
+                 * 不会误触发; 人手推很容易超过。 */
+                uint8_t pushed = 0U;
+                for (i = 0; i < CHASSIS_LEG_NUM; i++)
+                {
+                    float de = fabsf(chassis.estimator.joints.leg[i].length
+                                     - park_hold_len[i]);
+                    float da = fabsf(chassis.estimator.joints.leg[i].swing
+                                     - park_hold_swing[i]);
+                    if (de > 0.010f || da > 0.0349f)
+                        pushed = 1U;
+                }
+                if (pushed)
+                {
+                    if (park_push_cnt < 200U)
+                        park_push_cnt++;
+                }
+                else if (park_push_cnt > 0U)
+                {
+                    park_push_cnt--;
+                }
+                if (park_push_cnt >= 200U)
+                {
+                    for (i = 0; i < CHASSIS_LEG_NUM; i++)
+                    {
+                        park_hold_len[i] = chassis.estimator.joints.leg[i].length;
+                        park_hold_swing[i] = chassis.estimator.joints.leg[i].swing;
+                        /* 误差突然归零, 清掉位置环积分, 避免残余力顶一下 */
+                        chassis.leg_ctrl.pid[i].Iout = 0.0f;
+                    }
+                    park_push_cnt = 0U;
+                }
             }
             chassis.leg_ctrl.gravity_scale = 0.0f;
             chassis.leg_ctrl.vel_ref = 0.0f;
             chassis.leg_ctrl.extend_assist = 0.0f;
             chassis.leg_ctrl.breakaway = 0.0f;
+            chassis.leg_ctrl.damp = 120.0f;
             if ((tick % 2U) == 0U)
             {
                 for (i = 0; i < CHASSIS_LEG_NUM; i++)
@@ -2121,6 +2501,7 @@ void ChassisTask(void)
                 chassis.ctx.ref.speed_ref = 0.0f;
                 chassis.ctx.ref.position_ref = chassis.ctx.state.s;
                 chassis.ctx.ref.gain_mask = 0x3FFU;
+                BalanceControl_SetIntegralEnabled(&chassis.balance, 0U);
                 (void)BalanceControl_Update(&chassis.balance, &chassis.ctx.state,
                                             &chassis.ctx.ref, leg_len, &u);
             }
@@ -2200,6 +2581,63 @@ void ChassisTask(void)
 #if defined(CHASSIS_BOARD) || defined(ONE_BOARD)
         VisionSend();
 #endif
+    }
+
+    /* 连续录波 (环形, 1 kHz, 最近 2 s, DTCM): armed 且未冻结时记录。
+     * 失能/故障/摔倒趋势出现时立即冻结, 保留故障前最后 2 秒, 避免读数
+     * 晚到被后续数据覆盖 (上次摔倒瞬间就是这样丢的)。重新 arm 时解冻。
+     * 通道: θb,θbd,θL,θR,lenL,lenR,FL,FR,τid1..4,s_dot,u_wheel0 */
+    if (chassis_balance_arm)
+    {
+        if (!dbg_log_frozen)
+        {
+            uint8_t freeze = 0U;
+            if (!chassis.estimator.valid || chassis_hard_stop || chassis.fsm.estop)
+                freeze = 1U;
+            if (chassis.detect.fault >= FAULT_DANGEROUS)
+                freeze = 1U;
+            if (isfinite(chassis.ctx.state.theta_b) &&
+                fabsf(chassis.ctx.state.theta_b) > 0.50f)
+                freeze = 1U;
+            if (isfinite(chassis.ctx.state.s_dot) &&
+                fabsf(chassis.ctx.state.s_dot) > 1.00f)
+                freeze = 1U;
+            if (isfinite(chassis.ctx.state.theta_b_dot) &&
+                fabsf(chassis.ctx.state.theta_b_dot) > 3.0f)
+                freeze = 1U;
+            if (freeze)
+                dbg_log_frozen = 1U;
+        }
+        if (!dbg_log_frozen)
+        {
+            uint32_t k = dbg_log_n++ % DBG_LOG_N;
+            dbg_log[0][k] = chassis.ctx.state.theta_b;
+            dbg_log[1][k] = chassis.ctx.state.theta_b_dot;
+            dbg_log[2][k] = chassis.ctx.state.theta_l[0];
+            dbg_log[3][k] = chassis.ctx.state.theta_l[1];
+            dbg_log[4][k] = chassis.estimator.joints.leg[0].length;
+            dbg_log[5][k] = chassis.estimator.joints.leg[1].length;
+            dbg_log[6][k] = chassis.leg_ctrl.force[0];
+            dbg_log[7][k] = chassis.leg_ctrl.force[1];
+            dbg_log[8][k] = (float)chassis.raw.tau_id[0];
+            dbg_log[9][k] = (float)chassis.raw.tau_id[1];
+            dbg_log[10][k] = (float)chassis.raw.tau_id[2];
+            dbg_log[11][k] = (float)chassis.raw.tau_id[3];
+            dbg_log[12][k] = chassis.ctx.state.s_dot;
+            dbg_log[13][k] = chassis.wheel_motors[0]
+                ? chassis.wheel_motors[0]->torque_ref_nm * WHEEL_DIR_SIGN_LEFT
+                : 0.0f;
+            dbg_log[14][k] = chassis.wheel_motors[1]
+                ? chassis.wheel_motors[1]->torque_ref_nm * WHEEL_DIR_SIGN_RIGHT
+                : 0.0f;
+            dbg_log[15][k] = chassis.ctx.state.phi_dot;
+            dbg_log[16][k] = chassis.raw.wheel_omega[0] *
+                             WHEEL_DIR_SIGN_LEFT * MODEL_R_WHEEL;
+            dbg_log[17][k] = chassis.raw.wheel_omega[1] *
+                             WHEEL_DIR_SIGN_RIGHT * MODEL_R_WHEEL;
+            dbg_log[18][k] = chassis.estimator.support.force[0];
+            dbg_log[19][k] = chassis.estimator.support.force[1];
+        }
     }
 
     tick++;

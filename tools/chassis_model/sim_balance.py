@@ -1,5 +1,7 @@
 """平衡仿真场景 (从 CAD MJCF 构建, 与实物/PDF 方向约定对齐).
 
+控制周期保持 1 ms；MuJoCo 每个控制周期积分十个 0.1 ms 物理步，期间控制输入保持不变。
+
 用法: python3 tools/chassis_model/sim_balance.py
 
 构建过程:
@@ -19,6 +21,16 @@
 import numpy as np, mujoco, re, time
 from scipy.optimize import least_squares
 from scipy.linalg import expm, solve_discrete_are
+
+CONTROL_DT=0.001
+PHYSICS_DT=0.0001
+PHYSICS_SUBSTEPS=10
+
+
+def step_control_period(model,data):
+    """Advance 1 ms of physics while holding the current control for 10 substeps."""
+    for _ in range(PHYSICS_SUBSTEPS):
+        mujoco.mj_step(model,data)
 
 SRC='/home/yeht/ZZU_LEG_CODE/model/mjcf/urdf总装_mujoco.xml'
 def model_macro(name):
@@ -69,7 +81,7 @@ def build_xml(floor_z, bench_height=None, xml_path='/tmp/bal_scene.xml',
     t=re.sub(r'<inertial mass="([^"]+)" fullinertia="([^"]+)"',
              scale_inertial,t)
     t=t.replace('<option timestep="0.002" gravity="0 0 0" integrator="implicitfast" />',
-                '<option timestep="0.001" gravity="0 0 -9.81" integrator="implicitfast" />')
+                f'<option timestep="{PHYSICS_DT:.4f}" gravity="0 0 -9.81" integrator="implicitfast" />')
     t=t.replace('meshdir="../meshes"','meshdir="/home/yeht/ZZU_LEG_CODE/model/meshes"')
     # 基座式平面模型 (与实车 10 状态模型一致): 只保留 Y 平移、Z 平移、俯仰、偏航,
     # 显式去掉 roll 和横向平移 (不在建模范围内)。
@@ -142,6 +154,57 @@ def load_poly(name):
     if not match:
         raise RuntimeError(f'cannot find generated coefficients: {name}')
     return np.fromstring(match.group(1), sep=',')
+
+
+def load_firmware_lqr_table():
+    """Load the exact gain/trim tables compiled by lqr_gain.c."""
+    header=open('application/chassis/model/lqr_ident_table.h',encoding='utf-8').read()
+    source=open('application/chassis/model/lqr_ident_table.c',encoding='utf-8').read()
+    n=int(re.search(r'#define LQR_IDENT_GRID_N\s+(\d+)',header).group(1))
+    def array(name):
+        match=re.search(rf'const float {name}\[.*?=\s*(.*?);',source,re.S)
+        if not match:
+            raise RuntimeError(f'missing firmware LQR table: {name}')
+        body=re.sub(r'[{{}}f]','',match.group(1))
+        return np.fromstring(body,sep=',')
+    grid=array('lqr_ident_grid').reshape(n)
+    K=array('lqr_ident_K').reshape(n,4,10)
+    ud=array('lqr_ident_ud').reshape(n,4)
+    trim_pitch=array('lqr_ident_trim_pitch').reshape(n)
+    trim_swing=array('lqr_ident_trim_swing').reshape(n)
+    return grid,K,ud,trim_pitch,trim_swing
+
+
+class FirmwareLegPID:
+    """Leg-length PID matching LegLengthCtrl_Init and PIDCalculateWithDt."""
+    def __init__(self):
+        self.iout=0.0
+        self.last_err=0.0
+
+    def reset(self):
+        self.iout=0.0
+        self.last_err=0.0
+
+    def step(self,measure,ref,dt):
+        err=ref-measure
+        if abs(err)>0.0005:
+            pout=400.0*err
+            iterm=20.0*(err+self.last_err)*0.5*dt
+            if abs(pout+self.iout)>400.0 and err*self.iout>0.0:
+                iterm=0.0
+            if self.iout+iterm>50.0:
+                self.iout=50.0
+                iterm=0.0
+            elif self.iout+iterm< -50.0:
+                self.iout=-50.0
+                iterm=0.0
+            self.iout+=iterm
+            out=float(np.clip(pout+self.iout,-100.0,400.0))
+        else:
+            iterm=0.0
+            out=0.0
+        self.last_err=err
+        return out
 
 KLR=load_poly('model_kin_l_right'); KTR=load_poly('model_kin_theta_right')
 KLL=load_poly('model_kin_l_left'); KTL=load_poly('model_kin_theta_left')
@@ -220,6 +283,8 @@ def pose_at_length(length, com_fwd_bias=0.0):
 # 阶段2: 真地面, 重新加载
 build_xml(FLOOR)
 m=mujoco.MjModel.from_xml_path('/tmp/bal_scene.xml'); d=mujoco.MjData(m)
+if not np.isclose(m.opt.timestep,PHYSICS_DT,rtol=0.0,atol=1e-12):
+    raise RuntimeError(f'MuJoCo physics timestep {m.opt.timestep} != {PHYSICS_DT}')
 jid=lambda n: mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_JOINT,n)
 aid=lambda n: mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_ACTUATOR,n)
 jq=lambda n: m.jnt_qposadr[jid(n)]
@@ -244,7 +309,9 @@ def state(dd):
     vR=m.jnt_dofadr[jid('thigh_R')]; vR2=m.jnt_dofadr[jid('rocker_R1_joint')]
     vL=m.jnt_dofadr[jid('thigh_L')]; vL2=m.jnt_dofadr[jid('rocker_L1_joint ')]
     tRd=atR*dd.qvel[vR]+btR*dd.qvel[vR2]; tLd=atL*dd.qvel[vL]+btL*dd.qvel[vL2]
-    return dict(lL=lL,lR=lR,thL=tL,thR=tR,thLd=tLd,thRd=tRd,th_b=th_b,w=w,
+    lRd=dlR*dd.qvel[vR]+dtR*dd.qvel[vR2]
+    lLd=dlL*dd.qvel[vL]+dtL*dd.qvel[vL2]
+    return dict(lL=lL,lR=lR,lLd=lLd,lRd=lRd,thL=tL,thR=tR,thLd=tLd,thRd=tRd,th_b=th_b,w=w,
                 pr=pr,phi=phi,phi_d=phi_d,s=s,s_d=s_d,
                 atR=atR,btR=btR,atL=atL,btL=btL,alR=dlR,blR=dtR,alL=dlL,blL=dtL)
 
@@ -364,15 +431,15 @@ def run(K,ud,sc,name,dur=5.0,pitch0=0.02,verbose=True,
         u[0:2]-=INT_GAIN_SD*i_sd
         u[2:4]-=INT_GAIN_THB*i_thb
         u[0:2]=np.clip(u[0:2],-WHEEL_CLIP,WHEEL_CLIP); u[2:4]=np.clip(u[2:4],-12,12)
-        _MR=u[3]+couple_k(st['lR'])*(FR+gff_r)
-        _ML=u[2]+couple_k(st['lL'])*(FL+gff_l)
+        _MR=u[3]-couple_k(st['lR'])*(FR+gff_r)
+        _ML=u[2]-couple_k(st['lL'])*(FL+gff_l)
         tR=np.array([st['alR'],st['blR']])*(FR+gff_r)+np.array([st['atR'],st['btR']])*_MR
         tL=np.array([st['alL'],st['blL']])*(FL+gff_l)+np.array([st['atL'],st['btL']])*_ML
         dd.ctrl[:]=0
         dd.ctrl[aid('thigh_R_motor')]=np.clip(tR[0],-40,40); dd.ctrl[aid('rocker_R1_joint_motor')]=np.clip(tR[1],-40,40)
         dd.ctrl[aid('thigh_L_motor')]=np.clip(tL[0],-40,40); dd.ctrl[aid('rocker_L1_joint _motor')]=np.clip(tL[1],-40,40)
         dd.ctrl[aid('wheel_L_motor')]=u[0]; dd.ctrl[aid('wheel_R_motor')]=u[1]
-        mujoco.mj_step(m,dd)
+        step_control_period(m,dd)
         if k%250==0: log.append((dd.time,np.degrees(st['th_b']),np.degrees(st['thL']),np.degrees(st['thR']),st['s_d'],st['lL'],u[0],u[2]))
         if abs(st['th_b'])>0.8:
             fail_reason='pitch_out_of_range'
@@ -397,14 +464,108 @@ def interp_lqr(grid, K_tab, ud_tab, length):
     return K_tab[idx]+t*(K_tab[idx+1]-K_tab[idx]), ud_tab[idx]+t*(ud_tab[idx+1]-ud_tab[idx])
 
 
+def bench_lqr_command(K_tab, ud_tab, grid, st, s_ref0,
+                      pitch_ref, swing_ref, int_state, apply_soft_limit=True):
+    """Current firmware LQR output, including its delayed integral and limits."""
+    l0=float(np.clip(st['lL'],0.176,0.289))
+    l1=float(np.clip(st['lR'],0.176,0.289))
+    K_now,_=interp_lqr(grid,K_tab,ud_tab,0.5*(l0+l1))
+    if s_ref0 is None:
+        s_ref0 = st['s']
+    x = np.array([st['s'],st['s_d'],st['phi'],st['phi_d'],st['thL'],
+                  st['thLd'],st['thR'],st['thRd'],st['th_b'],st['pr']])
+    ref = np.zeros(10)
+    ref[0] = s_ref0
+    ref[4] = swing_ref[0]
+    ref[6] = swing_ref[1]
+    ref[8] = pitch_ref
+    err = x-ref
+    err[2] = (err[2]+np.pi)%(2*np.pi)-np.pi
+    err = np.clip(err,[-.5,-1,-.5,-1,-.5,-2,-.5,-2,-.5,-2],
+                  [.5,1,.5,1,.5,2,.5,2,.5,2])
+    thbd=abs(float(err[9]))
+    swd=max(abs(float(err[5])),abs(float(err[7])))
+    sw=max(abs(float(err[4])),abs(float(err[6])))
+    if int_state['on']:
+        if thbd>0.60 or swd>1.00 or sw>0.70:
+            int_state.update(on=False,hold=0,isd=0.0,ithb=0.0)
+    elif thbd<0.30 and swd<0.50 and sw<0.40:
+        int_state['hold']=min(100,int_state['hold']+1)
+        if int_state['hold']>=100:
+            int_state['on']=True
+    else:
+        int_state['hold']=0
+    if int_state['on']:
+        int_state['isd']=float(np.clip(int_state['isd']+float(err[1])*0.001,-2,2))
+        int_state['ithb']=float(np.clip(int_state['ithb']+float(err[8])*0.001,-2,2))
+    u = -K_now@err
+    u[0:2] -= 2.0*int_state['isd']
+    u[2:4] -= 20.0*int_state['ithb']
+    u[0:2] = np.clip(u[0:2], -3.0, 3.0)
+    u[2:4] = np.clip(u[2:4], -12.0, 12.0)
+    for i,th in enumerate((st['thL'],st['thR'])) if apply_soft_limit else ():
+        a=abs(th)
+        scale=1.0 if a<=0.436332 else max(0.0,(0.523599-a)/(0.523599-0.436332))
+        if ((th>0 and u[i+2]>0) or (th<0 and u[i+2]<0)):
+            u[i+2]*=scale
+    return u
+
+
+def _firmware_scalar_interp(grid, values, length):
+    i=int(np.clip(np.searchsorted(grid,length)-1,0,len(grid)-2))
+    f=float(np.clip((length-grid[i])/(grid[i+1]-grid[i]),0,1))
+    return float(values[i]+f*(values[i+1]-values[i]))
+
+
 def run_bench_standup(K_tab, ud_tab, grid, bench_height=0.160,
                       init_left=(0.140, np.radians(35.0)),
                       init_right=(0.150, np.radians(-25.0)),
                       swing_demo_targets=(np.radians(-20.0), np.radians(25.0), 0.135),
-                      stand_leg_len=0.185, dur=6.0, verbose=True, gui=False):
-    """台架(>130mm且不干扰腿)->任意摆腿/收腿->归中伸到160mm->起身->LQR平衡全流程."""
+                      stand_leg_len=0.185, dur=10.0, verbose=True, gui=False,
+                      handover_blend_s=0.0, trim_pitch_tab=None,
+                      trajectory_out=None, handover_mode='firmware', snapshot_callback=None,
+                      remove_bench_on_phase2=False, handover_pushes=(),
+                      balance_backend='python', lqr_actuator_bias=(0.,0.,0.,0.),
+                      balance_integral_enabled=True, handover_duration_override=None,
+                      handover_rise_override=None):
+    """Firmware handover, or explicit legacy mode for before/after comparisons.
+
+    The handover itself executes the C implementation. Other controllers remain a
+    Python port; base state is ideal and the model omits roll and motor delays.
+    Optional bench withdrawal occurs at phase2 entry (the first C handover tick),
+    without resetting robot position, velocity, references, or controller state.
+    handover_pushes contains (delay_s, duration_s, force_y_N) pulses relative to
+    phase2 entry, applied at the base COM along world Y (positive is forward).
+    """
+    if handover_mode not in ('firmware', 'legacy'):
+        raise ValueError(handover_mode)
+    if balance_backend not in ('python','firmware_c'):
+        raise ValueError(balance_backend)
+    if balance_backend=='firmware_c':
+        from balance_host import FirmwareBalance
+        native_balance=FirmwareBalance()
+        actual_grid,actual_k,_,_,_=load_firmware_lqr_table()
+        if not (np.array_equal(grid,actual_grid) and np.array_equal(K_tab,actual_k)):
+            raise ValueError('firmware_c backend requires the exported firmware gain table')
+    actuator_bias=np.asarray(lqr_actuator_bias,float)
+    if actuator_bias.shape!=(4,) or not np.all(np.isfinite(actuator_bias)):
+        raise ValueError('lqr_actuator_bias must be four finite torques')
+    push_pulses=[]
+    for delay,duration,force_y in handover_pushes:
+        if not np.all(np.isfinite([delay,duration,force_y])) or delay<0 or duration<=0:
+            raise ValueError('push delay/duration must be finite, delay >= 0, duration > 0')
+        ticks=max(1,int(round(duration/.001)))
+        push_pulses.append((int(round(delay/.001)),ticks,float(force_y)))
+    firmware_handover = handover_mode == 'firmware'
+    if firmware_handover:
+        from handover_host import load_handover, Handover, Observation, Pair, Quad
+        import ctypes as ct
+        handover_lib = load_handover(handover_duration_override,handover_rise_override)
+        handover = Handover()
+        observation = Observation()
     bench_xml='/tmp/bench_scene.xml'
-    build_xml(FLOOR, bench_height=bench_height, xml_path=bench_xml, with_joint_limits=True)
+    build_xml(FLOOR, bench_height=bench_height, xml_path=bench_xml,
+              with_joint_limits=True)
     bm=mujoco.MjModel.from_xml_path(bench_xml)
     bd=mujoco.MjData(bm)
     jid_b=lambda n: mujoco.mj_name2id(bm,mujoco.mjtObj.mjOBJ_JOINT,n)
@@ -412,298 +573,607 @@ def run_bench_standup(K_tab, ud_tab, grid, bench_height=0.160,
     jq_b=lambda n: bm.jnt_qposadr[jid_b(n)]
     gid_bench=mujoco.mj_name2id(bm,mujoco.mjtObj.mjOBJ_GEOM,'bench')
     gid_floor=mujoco.mj_name2id(bm,mujoco.mjtObj.mjOBJ_GEOM,'floor')
-    w_bids=[mujoco.mj_name2id(bm,mujoco.mjtObj.mjOBJ_BODY,n) for n in ('wheel_R','wheel_L')]
-    w_gids={i for i in range(bm.ngeom) if bm.geom_bodyid[i] in w_bids and bm.geom_contype[i]}
-    leg_gids={i for i in range(bm.ngeom) if bm.geom_bodyid[i]>1 and bm.geom_contype[i]}
+    base_body=mujoco.mj_name2id(bm,mujoco.mjtObj.mjOBJ_BODY,'base_link')
+    wheel_bodies=[mujoco.mj_name2id(bm,mujoco.mjtObj.mjOBJ_BODY,n)
+                  for n in ('wheel_R','wheel_L')]
+    wheel_geoms={i for i in range(bm.ngeom)
+                 if bm.geom_bodyid[i] in wheel_bodies and bm.geom_contype[i]}
+    leg_geoms={i for i in range(bm.ngeom)
+               if bm.geom_bodyid[i]>1 and bm.geom_contype[i]}
 
     q=Q_STAND.copy()
-    qr=ik('R',init_right[0],init_right[1],(q[jq_b('thigh_R')],q[jq_b('rocker_R1_joint')]))
-    ql=ik('L',init_left[0],init_left[1],(q[jq_b('thigh_L')],q[jq_b('rocker_L1_joint ')]))
+    qr=ik('R',init_right[0],init_right[1],
+          (q[jq_b('thigh_R')],q[jq_b('rocker_R1_joint')]))
+    ql=ik('L',init_left[0],init_left[1],
+          (q[jq_b('thigh_L')],q[jq_b('rocker_L1_joint ')]))
     q[jq_b('thigh_R')],q[jq_b('rocker_R1_joint')]=qr
     q[jq_b('thigh_L')],q[jq_b('rocker_L1_joint ')]=ql
     pas_b=bm.jnt_qposadr[[jid_b(n) for n in PAS]]
     bds_b=np.stack([bm.eq_obj1id,bm.eq_obj2id],axis=1).ravel()
     anc_b=bm.eq_data[:,:6].reshape(8,3)
-    def res_c(v):
-        q[pas_b]=v; bd.qpos[:]=q; mujoco.mj_kinematics(bm,bd)
-        pts=bd.xpos[bds_b]+np.einsum('nij,nj->ni',bd.xmat[bds_b].reshape(-1,3,3),anc_b)
+    def close_bench(v):
+        q[pas_b]=v
+        bd.qpos[:]=q
+        mujoco.mj_kinematics(bm,bd)
+        pts=bd.xpos[bds_b]+np.einsum(
+            'nij,nj->ni',bd.xmat[bds_b].reshape(-1,3,3),anc_b)
         return (pts[::2]-pts[1::2]).ravel()
-    q[pas_b]=least_squares(res_c,q[pas_b],xtol=1e-13,ftol=1e-13).x
-    # base_link bottom is -0.1530 m below hip axis
+    q[pas_b]=least_squares(close_bench,q[pas_b],xtol=1e-13,ftol=1e-13).x
     q[jq_b('base_z')]=FLOOR+bench_height+0.1530-0.0002
-    bd.qpos[:]=q; bd.qvel[:]=0.0
+    bd.qpos[:]=q
+    bd.qvel[:]=0.0
     mujoco.mj_forward(bm,bd)
     viewer=None
     if gui:
         from mujoco import viewer as _mjv
         viewer=_mjv.launch_passive(bm,bd)
-    st0=state(bd)
 
-    pl=PID(400,20,0,50,400,-100); pr=PID(400,20,0,50,400,-100)
-    l_ref_L=st0['lL']; l_ref_R=st0['lR']
-    grounded=False; FL=FR=0.0; gff_l=gff_r=0.0
-    i_sd=0.0; i_thb=0.0; int_hold=0; int_on=False
-    extend_ok=False; stable_cnt=0; t_stable=None; s_ref0=None
-    dt=0.001
-    h0_L=st0['lL']*np.cos(st0['thL']); h0_R=st0['lR']*np.cos(st0['thR'])
-    h_ref_L=h0_L; h_ref_R=h0_R
-    centered=False; handover=False; l_frozen_L=None; l_frozen_R=None
-    len_rate_L=0.0; len_rate_R=0.0; l_prev_L=st0['lL']; l_prev_R=st0['lR']
-    vel_int_L=0.0; vel_int_R=0.0
-    KV_P=600.0   # 速度环 P (N per m/s)
-    KV_I=2000.0  # 速度环 I (N per m)
-    leg_bench_hits=0; leg_leg_hits=0; min_dist=1.0
-    center_160_ok=False; fail_reason=''
-    log=[]
+    st0=state(bd)
+    dt=CONTROL_DT
+    if not np.isclose(bm.opt.timestep,PHYSICS_DT,rtol=0.0,atol=1e-12):
+        raise RuntimeError(f'MuJoCo physics timestep {bm.opt.timestep} != {PHYSICS_DT}')
+    if int(round(dt/bm.opt.timestep)) != PHYSICS_SUBSTEPS:
+        raise RuntimeError('Control/physics timestep ratio does not match configured substeps')
+    slew=0.03*(dt if firmware_handover else 0.002)
+    leg_pid=[FirmwareLegPID(),FirmwareLegPID()]
+    leg_ref=[st0['lL'],st0['lR']]
+    h0=[st0['lL']*np.cos(st0['thL']),st0['lR']*np.cos(st0['thR'])]
+    h_ref=list(h0)
+    phase=0
+    standup_active=True
+    stable_cnt=0
+    swing_ok=True
+    break_scale=0.0
+    break_moving=False
+    break_rate=[0.0,0.0]
+    leg_rate_f=[0.0,0.0]
+    len_prev=[st0['lL'],st0['lR']]
+    force=[0.0,0.0]
+    wheel_u=[0.0,0.0]
+    hip_u=[0.0,0.0]
+    center_160_ok=False
+    grounded=False
+    min_dist=1.0
+    leg_bench_hits=0
+    leg_leg_hits=0
+    fail_reason=''
+    logs=[]
+    s_ref0=None
+    lqr_leg_ref=None
+    lqr_pitch_ref=0.0
+    lqr_swing_ref=[0.0,0.0]
+    lqr_pitch_init=False
+    lqr_swing_init=False
+    trim_pitch_tab=np.zeros(len(grid)) if trim_pitch_tab is None else trim_pitch_tab
+    int_state={'on':False,'hold':0,'isd':0.0,'ithb':0.0}
+    handover_start=None
+    handover_h_ref=None
+    transfer_after_tick=False
+    contact_on=[True,True]
+    contact_off_time=[0.0,0.0]
+    contact_on_time=[0.0,0.0]
+    contact_peak=[0.0,0.0]
+    from collections import deque
+    settling=deque(maxlen=2000)
+    bench_clear_ticks=0
+    bench_released=False
+    bench_recontact_peak=0.0
+    bench_present=True
+    phase2_start_tick=None
 
     for k in range(int(dur*1000)):
-        t=k*0.001
+        t=k*dt
+        phase2_entered=(bool(handover.started) if firmware_handover
+                        else phase>=2)
+        if phase2_entered and phase2_start_tick is None:
+            phase2_start_tick=k
+        push_force_y=0.
+        if phase2_start_tick is not None:
+            since_entry=k-phase2_start_tick
+            push_force_y=sum(f for start,ticks,f in push_pulses
+                             if start<=since_entry<start+ticks)
+        if remove_bench_on_phase2 and bench_present and phase2_entered:
+            # Remove both physics and rendering. Moving the static geom below
+            # the floor also handles any precomputed collision broad phase.
+            bm.geom_contype[gid_bench]=0
+            bm.geom_conaffinity[gid_bench]=0
+            bm.geom_pos[gid_bench,2]=FLOOR-10.0
+            bm.geom_rgba[gid_bench,3]=0.0
+            qpos_before,qvel_before=bd.qpos.copy(),bd.qvel.copy()
+            mujoco.mj_forward(bm,bd)  # Rebuild contacts, without integrating time.
+            assert np.array_equal(bd.qpos,qpos_before)
+            assert np.array_equal(bd.qvel,qvel_before)
+            bench_present=False
+            if verbose:
+                print(f"  [t={t:.3f}s] phase2: 台子撤除 (机器人状态不重置)")
+        transfer_after_tick=False
         st=state(bd)
+        if snapshot_callback is not None:
+            # Read-only instrumentation; do not forward/step or mutate this live data.
+            snapshot_callback(bm, bd, t)
         wheel_floor=sum(1 for i in range(bd.ncon)
-                        if ({bd.contact[i].geom1,bd.contact[i].geom2}&w_gids)
-                        and (gid_floor in (bd.contact[i].geom1,bd.contact[i].geom2)))
-        base_bench=any((gid_bench in (bd.contact[i].geom1,bd.contact[i].geom2))
-                       and (bm.geom_bodyid[bd.contact[i].geom1 if bd.contact[i].geom2==gid_bench else bd.contact[i].geom2]==1)
+                        if ({bd.contact[i].geom1,bd.contact[i].geom2}&wheel_geoms)
+                        and gid_floor in (bd.contact[i].geom1,bd.contact[i].geom2))
+        wheel_ground_bodies=set()
+        normal_load=[0.0,0.0]  # Validation only; the controller uses torque-derived support below.
+        bench_normal=0.0
+        for ci in range(bd.ncon):
+            c=bd.contact[ci]
+            if gid_bench in (c.geom1,c.geom2):
+                other=c.geom1 if c.geom2==gid_bench else c.geom2
+                if bm.geom_bodyid[other]==1:
+                    wrench=np.zeros(6)
+                    mujoco.mj_contactForce(bm,bd,ci,wrench)
+                    bench_normal+=max(0.,wrench[0])
+            if gid_floor not in (c.geom1,c.geom2):
+                continue
+            wg=c.geom1 if c.geom2==gid_floor else c.geom2
+            if wg in wheel_geoms:
+                body=int(bm.geom_bodyid[wg])
+                wheel_ground_bodies.add(body)
+                wrench=np.zeros(6)
+                mujoco.mj_contactForce(bm,bd,ci,wrench)
+                normal_load[0 if body==wheel_bodies[1] else 1]+=wrench[0]
+        wheel_ground_count=len(wheel_ground_bodies)
+        if firmware_handover:
+            support=[]
+            for side,joints in enumerate((('thigh_L','rocker_L1_joint '),
+                                         ('thigh_R','rocker_R1_joint'))):
+                suffix='L' if side==0 else 'R'
+                jac=np.array([[st['al'+suffix],st['at'+suffix]],
+                              [st['bl'+suffix],st['bt'+suffix]]])
+                torques=bd.qfrc_actuator[[bm.jnt_dofadr[jid_b(j)] for j in joints]]
+                f,moment=np.linalg.solve(jac,torques)
+                support.append(f*np.cos(st['th'+suffix])+
+                               moment*np.sin(st['th'+suffix])/st['l'+suffix])
+                # Same 200 Hz contact detector and load thresholds as contact_detect.c.
+                if k%5==0:
+                    load=(.5*mb+mll+mw)*9.81
+                    ld=st['l'+suffix+'d']
+                    if contact_on[side]:
+                        contact_off_time[side]=(contact_off_time[side]+.005
+                                                if support[-1]<.2*load else 0.)
+                        if contact_off_time[side]>=.020:
+                            contact_on[side]=False
+                            contact_off_time[side]=contact_on_time[side]=0.
+                            contact_peak[side]=max(0.,ld)
+                    else:
+                        judge=(ld<-.05 or (st['l'+suffix]<.300 and contact_peak[side]>.1
+                                           and contact_peak[side]-ld>.15)
+                               or support[-1]>.5*load)
+                        contact_peak[side]=max(contact_peak[side],ld)
+                        contact_on_time[side]=contact_on_time[side]+.005 if judge else 0.
+                        if contact_on_time[side]>=.010:
+                            contact_on[side]=True
+                            contact_on_time[side]=0.
+            observation.length=Pair(st['lL'],st['lR'])
+            observation.swing=Pair(st['thL'],st['thR'])
+            observation.swing_rate=Pair(st['thLd'],st['thRd'])
+            observation.support=Pair(*support)
+            observation.pitch,observation.pitch_rate=st['th_b'],st['pr']
+            observation.roll,observation.speed=0.,st['s_d']
+            observation.support_valid=all(np.isfinite(support))
+            observation.on_ground[:]=contact_on
+            handover_lib.StandupHandover_Observe(ct.byref(handover),ct.byref(observation),
+                                                 (.5*mb+mll+mw)*9.81,dt)
+        base_bench=any(gid_bench in (bd.contact[i].geom1,bd.contact[i].geom2)
+                       and bm.geom_bodyid[bd.contact[i].geom1 if
+                           bd.contact[i].geom2==gid_bench else bd.contact[i].geom2]==1
                        for i in range(bd.ncon))
-        for i in range(bd.ncon):
-            c=bd.contact[i]
+        bench_clear_ticks=(bench_clear_ticks+1
+                           if bench_normal<1. and wheel_ground_count==2 else 0)
+        if bench_clear_ticks>=20:
+            bench_released=True
+        if bench_released:
+            bench_recontact_peak=max(bench_recontact_peak,bench_normal)
+        for ci in range(bd.ncon):
+            c=bd.contact[ci]
             min_dist=min(min_dist,float(c.dist))
-            gpair={c.geom1,c.geom2}
-            if gid_bench in gpair and (gpair&leg_gids):
+            pair={c.geom1,c.geom2}
+            if gid_bench in pair and pair&leg_geoms:
                 leg_bench_hits+=1
-            if len(gpair&leg_gids)==2:
+            if len(pair&leg_geoms)==2:
                 leg_leg_hits+=1
-        if not grounded and wheel_floor>=2:
+        if not grounded and wheel_ground_count==2:
             grounded=True
             if verbose:
-                print(f"  [t={t:.3f}s] 双轮触地: l={st['lL']:.4f}/{st['lR']:.4f} base_bench={base_bench}")
+                print(f"  [t={t:.3f}s] 双轮触地: l={st['lL']:.4f}/{st['lR']:.4f}, "
+                      f"base_bench={base_bench}")
 
-        # ---- 与固件一致的起身状态机 ----
-        if not centered:
-            # PHASE0: 温和摆角 PD 摆正, 轮子 0, 腿长保持入口竖直高度
-            stbl=(abs(st['thL'])<0.10 and abs(st['thR'])<0.10
-                  and abs(st['thLd'])<3.0 and abs(st['thRd'])<3.0
-                  and abs(st['th_b'])<0.20 and abs(st['pr'])<1.0)
-            stable_cnt=stable_cnt+1 if stbl else 0
-            if stable_cnt>=400:
-                centered=True; t_stable=t
-                center_160_ok=True
-            phase='PHASE0'; th_ref_L=0.0; th_ref_R=0.0
-            h_tgt_L=h0_L; h_tgt_R=h0_R
-        elif not handover:
-            # PHASE1 伸腿(30mm/s) -> PHASE2 保持, 满足条件交给 LQR
-            h_ref_L=min(h_ref_L+0.03*dt,0.190); h_ref_R=min(h_ref_R+0.03*dt,0.190)
-            phase='PHASE1' if (h_ref_L<0.1895 or h_ref_R<0.1895) else 'PHASE2'
-            th_ref_L=0.0; th_ref_R=0.0
-            h_tgt_L=h_ref_L; h_tgt_R=h_ref_R
-            if h_ref_L>=0.1899 and h_ref_R>=0.1899 and (abs(st['th_b'])>0.05 or abs(st['s_d'])>0.10):
-                handover=True; s_ref0=st['s']; phase='LQR_BAL'
+        transition_gate=False
+        handover_gate=False
+        if standup_active:
+            if phase==0:
+                stbl=(abs(st['thL'])<0.10 and abs(st['thR'])<0.10
+                      and abs(st['thLd'])<3.0 and abs(st['thRd'])<3.0
+                      and abs(st['th_b'])<0.20 and abs(st['pr'])<1.0)
+                stable_cnt=stable_cnt+1 if stbl else 0
+                if stable_cnt>=200:
+                    phase=1
+                    center_160_ok=True
+            swing_ok=(abs(st['thL'])<=np.radians(12.0)
+                      and abs(st['thR'])<=np.radians(12.0))
+            lavg=0.5*(st['lL']+st['lR'])
+            transition_gate=(np.isfinite(lavg) and lavg>=0.178
+                             and abs(st['lL']-st['lR'])<0.040
+                             and abs(st['thL'])<0.262
+                             and abs(st['thR'])<0.262
+                             and abs(st['th_b'])<0.45)
+            handover_gate=transition_gate
+            if handover_blend_s>0.0:
+                h_avg=0.5*(st['lL']*np.cos(st['thL'])+
+                           st['lR']*np.cos(st['thR']))
+                # Candidate: finish the requested vertical height and verify both
+                # wheels carry contact with the bench released before starting blend.
+                handover_gate=(transition_gate and h_avg>=0.190-0.005
+                               and wheel_ground_count==2 and not base_bench)
+            if firmware_handover:
+                transition_gate=bool(handover_lib.StandupHandover_Ready(
+                    ct.byref(handover),ct.byref(observation)))
+                handover_gate=transition_gate
+                transfer_after_tick=phase==1 and transition_gate
+            if not firmware_handover and phase==1 and transition_gate:
+                phase=2
+                stable_cnt=0
+                break_scale=0.0
+                if verbose:
+                    print(f"  [t={t:.3f}s] firmware phase1->2: "
+                          f"l={st['lL']:.4f}/{st['lR']:.4f}, "
+                          f"pitch={np.degrees(st['th_b']):+.2f}°")
+            # Firmware evaluates the same gate again below in the same task tick.
+            if not firmware_handover and phase==2 and handover_gate:
+                if handover_blend_s<=0.0:
+                    transfer_after_tick=True
+                    if lqr_leg_ref is None:
+                        lqr_leg_ref=0.5*(st['lL']+st['lR'])
+                elif handover_start is None:
+                    handover_start=t
+                    s_ref0=st['s']
+                    lqr_leg_ref=0.5*(st['lL']+st['lR'])
+                    if verbose:
+                        print(f"  [t={t:.3f}s] blend start: "
+                              f"l={st['lL']:.4f}/{st['lR']:.4f}, "
+                              f"pitch={np.degrees(st['th_b']):+.2f}°, "
+                              f"v={st['s_d']:+.3f}m/s, "
+                              f"duration={handover_blend_s:.3f}s")
+            if not firmware_handover and phase==2 and handover_start is not None:
+                transfer_after_tick=(t-handover_start)>=handover_blend_s
+
+        if phase in (1,2) and standup_active:
+            swing_ok=(abs(st['thL'])<=np.radians(12.0)
+                      and abs(st['thR'])<=np.radians(12.0))
+        phase_name=('PHASE0' if phase==0 else 'PHASE1' if phase==1 else
+                    'PHASE2' if phase==2 else 'LQR_BAL')
+        blend_alpha=0.0
+        if handover_start is not None:
+            blend_alpha=float(np.clip((t-handover_start)/handover_blend_s,0,1))
+            phase_name='HANDOVER' if blend_alpha<1.0 else 'LQR_BAL'
+        if firmware_handover and handover.started:
+            handover_lib.StandupHandover_Update(ct.byref(handover),ct.byref(observation),dt)
+            blend_alpha=float(handover.alpha)
+            phase_name='HANDOVER' if blend_alpha<1.0 else 'LQR_BAL'
+
+        # Firmware's 1 kHz vertical-height reference and 0.06 m/s effective slew.
+        if standup_active:
+            for side,(length,swing,h_start) in enumerate(((st['lL'],st['thL'],h0[0]),
+                                                          (st['lR'],st['thR'],h0[1]))):
+                if phase==0:
+                    h_target=h_start
+                elif phase==2 and handover_start is not None and t>handover_start:
+                    h_target=handover_h_ref[side]
+                elif phase==1 and not swing_ok:
+                    h_target=h_ref[side]
+                else:
+                    h_ref[side]=min(h_ref[side]+slew,0.190)
+                    h_target=h_ref[side]
+                desired=h_target/max(np.cos(swing),0.5)
+                leg_ref[side]=float(np.clip(desired,leg_ref[side]-slew,
+                                            leg_ref[side]+slew))
+                leg_ref[side]=float(np.clip(leg_ref[side],0.125,0.330))
+            if handover_start is not None and handover_h_ref is None:
+                handover_h_ref=tuple(h_ref)
         else:
-            phase='LQR_BAL'; th_ref_L=0.0; th_ref_R=0.0
-            h_tgt_L=h_ref_L; h_tgt_R=h_ref_R
-        # 竖直高度投影 -> 腿长参考
-        if phase in ('PHASE2','LQR_BAL'):
-            # 保持/交接阶段: 冻结腿长参考 (不能再按 h/cosθ 实时折算,
-            # 否则摆角变大 -> 参考腿长被放大 -> 腿力水平分量又推大摆角,
-            # 形成慢速正反馈漂移, 最后 pitch 一路涨到 40°+)
-            if l_frozen_L is None:
-                l_frozen_L=h_tgt_L/max(np.cos(st['thL']),0.5)
-                l_frozen_R=h_tgt_R/max(np.cos(st['thR']),0.5)
-            l_tgt_L=l_frozen_L; l_tgt_R=l_frozen_R
+            if firmware_handover and handover.started:
+                for side,swing in enumerate((st['thL'],st['thR'])):
+                    target=handover.height_ref[side]/max(np.cos(swing),.5)
+                    leg_ref[side]+=float(np.clip(target-leg_ref[side],-slew,slew))
+            elif lqr_leg_ref is None:
+                lqr_leg_ref=0.5*(st['lL']+st['lR'])
+            if not firmware_handover:
+                leg_ref=[lqr_leg_ref,lqr_leg_ref]
+
+        # Breakaway/filter update uses the same 500 Hz block as the C task.
+        if not firmware_handover or k%2==0:
+            for side,ld in enumerate((st['lLd'],st['lRd'])):
+                if np.isfinite(ld):
+                    break_rate[side]+=(ld-break_rate[side])*(0.002/0.022)
+            rate_max=max(abs(break_rate[0]),abs(break_rate[1]))
+            if rate_max>0.030:
+                break_moving=True
+            elif rate_max<0.008:
+                break_moving=False
+            lavg=0.5*(st['lL']+st['lR'])
+            err_avg=0.5*((leg_ref[0]-st['lL'])+(leg_ref[1]-st['lR']))
+            need=(standup_active and phase==1 and np.isfinite(lavg)
+                  and np.isfinite(err_avg) and lavg<0.165 and err_avg>0.005
+                  and not break_moving)
+            if need:
+                break_scale+=0.003
+            elif break_moving and standup_active:
+                break_scale-=0.050
+            elif standup_active:
+                break_scale-=0.004
+            else:
+                break_scale-=0.010
+            break_scale=float(np.clip(break_scale,0.0,1.0))
+        breakaway=95.0*break_scale if standup_active else 0.0
+        if not standup_active:
+            lmin=min(st['lL'],st['lR'])
+            if np.isfinite(lmin) and lmin<0.148:
+                breakaway=float(np.clip(90.0*(0.148-lmin)/0.020,0,90))
+
+        # LegLengthCtrl_Update: call at 500 Hz; full firmware position + gravity path.
+        if (k%2)==0:
+            phase_ff=0.0 if (standup_active and phase==0) else 1.0
+            ff=phase_ff
+            over_range=0.010 if standup_active and phase==1 else 0.030
+            if ff>0.0:
+                for length,ref in ((st['lL'],leg_ref[0]),(st['lR'],leg_ref[1])):
+                    over=length-ref
+                    if over>0:
+                        ff=min(ff,max(0.0,1.0-over/over_range))
+            damp=(40.0+80.0*blend_alpha if firmware_handover and handover.started
+                  else 40.0 if standup_active else 120.0)
+            assist_on=(not standup_active) or phase in (1,2)
+            for side,(length,swing,ld,ref,m_leg) in enumerate((
+                    (st['lL'],st['thL'],st['lLd'],leg_ref[0],mll),
+                    (st['lR'],st['thR'],st['lRd'],leg_ref[1],mlr))):
+                if np.isfinite(ld):
+                    leg_rate_f[side]+=(ld-leg_rate_f[side])*(0.002/(0.040+0.002))
+                pid_out=leg_pid[side].step(length,ref,0.002)
+                gravity=(0.5*mb+m_leg+mw)*9.81/max(np.cos(swing-st['th_b']),0.5)
+                e=ref-length
+                assist=(22.0*np.clip((e-0.003)/0.007,0,1)
+                        if assist_on and e>0.003 else 0.0)
+                f=float(np.clip(pid_out+ff*gravity+breakaway+assist
+                                -damp*leg_rate_f[side],-100,400))
+                if length>0.320 and f>0:
+                    f=0.0
+                if f>0:
+                    if ld>0.50:
+                        f=0.0
+                        if ld>0.60:
+                            leg_pid[side].reset()
+                    elif length-ref>(0.012 if assist_on else 0.020):
+                        f=0.0
+                        leg_pid[side].reset()
+                force[side]=f
+
+            # Firmware's extra standup interlocks after the leg-length controller.
+            dl=st['lL']-st['lR']
+            if (standup_active or not firmware_handover) and dl>0.025 and force[0]>0:
+                force[0]=0.0; leg_pid[0].reset()
+            if (standup_active or not firmware_handover) and dl< -0.025 and force[1]>0:
+                force[1]=0.0; leg_pid[1].reset()
+            if standup_active and phase==1 and not swing_ok:
+                for side in range(2):
+                    if force[side]>0:
+                        force[side]=0.0
+            if standup_active and (phase==0 or (phase==2 and not swing_ok)):
+                limit=50.0 if phase==0 else 8.0
+                force=[float(np.clip(f,-limit,limit)) for f in force]
+
+        # Body pitch reference and swing reference slew exactly as the C task.
+        if not standup_active or handover_start is not None:
+            if s_ref0 is None:
+                s_ref0=st['s']
+            if not lqr_pitch_init:
+                lqr_pitch_ref=float(np.clip(st['th_b'],-0.5,0.5))
+                lqr_pitch_init=True
+            pitch_trim=_firmware_scalar_interp(grid,trim_pitch_tab,lavg)
+            dp=pitch_trim-lqr_pitch_ref
+            lqr_pitch_ref+=float(np.clip(dp,-3.0*dt,3.0*dt))
+            if not lqr_swing_init:
+                lqr_swing_ref=[float(np.clip(st['thL'],-0.5,0.5)),
+                               float(np.clip(st['thR'],-0.5,0.5))]
+                lqr_swing_init=True
+            h_avg=0.5*(st['lL']*np.cos(st['thL'])+
+                       st['lR']*np.cos(st['thR']))
+            if not np.isfinite(h_avg) or h_avg<0.10 or h_avg>0.34:
+                h_avg=0.19
+            swing_target=-0.0085-0.0106*h_avg  # firmware theta_trim is currently disabled
+            for side in range(2):
+                lqr_swing_ref[side]+=float(np.clip(swing_target-lqr_swing_ref[side],
+                                                    -0.15*dt,0.15*dt))
+
+        # 500 Hz hip controller, with the firmware's world-frame energy shaping.
+        if (k%2)==0 and standup_active:
+            for side,(length,th,thd,m_leg) in enumerate((
+                    (st['lL'],st['thL'],st['thLd'],mll),
+                    (st['lR'],st['thR'],st['thRd'],mlr))):
+                thw=th-st['th_b']
+                thdw=thd-st['pr']
+                iw=0.5*mw*0.0735**2
+                jleg=(m_leg*0.6+mw)*length*length+iw
+                mgl=(m_leg*0.5+mw)*9.81*length
+                if phase==0:
+                    m=120.0*(-thw)-6.0*thdw
+                elif phase==2:
+                    m=-(60.0*thw+2.0*thdw)
+                else:
+                    energy=0.5*jleg*thdw*thdw+mgl*np.cos(thw)
+                    m=-60.0*(energy-mgl)*thdw-4.0*thdw
+                    if abs(thw)<0.80:
+                        m+=-400.0*thw-6.0*thdw
+                if thw>0.01:
+                    m-=2.5
+                elif thw< -0.01:
+                    m+=2.5
+                hip_u[side]=float(np.clip(m,-6.0 if phase==0 else -20.0,
+                                          6.0 if phase==0 else 20.0))
+
+        # Wheel control follows the same phase-0 wheel kinematics and phase-1/2 pitch PD.
+        if standup_active:
+            if phase==0:
+                for side,(length,th,thd,ld,jname,sign) in enumerate((
+                        (st['lL'],st['thL'],st['thLd'],st['lLd'],'wheel_L',-1.0),
+                        (st['lR'],st['thR'],st['thRd'],st['lRd'],'wheel_R',1.0))):
+                    vtarget=-ld*np.sin(th)-length*thd*np.cos(th)
+                    omega=bd.qvel[bm.jnt_dofadr[jid_b(jname)]]
+                    vmeas=-omega*Rw
+                    wheel_u[side]=float(np.clip(40.0*(vtarget-vmeas),-1.0,1.0))
+            else:
+                att=-(14.0*st['th_b']+1.5*st['pr'])
+                for side,(length,th) in enumerate(((st['lL'],st['thL']),
+                                                    (st['lR'],st['thR']))):
+                    h=length*np.cos(th)
+                    limit=3.0 if h>0.178 else 2.0
+                    wheel_u[side]=float(np.clip(att-Rw*force[side]*np.sin(th),
+                                                -limit,limit))
+            yaw=float(np.clip(0.8*st['phi_d'],-0.5,0.5))
+            wheel_u[0]=float(np.clip(wheel_u[0]+yaw,-3.0,3.0))
+            wheel_u[1]=float(np.clip(wheel_u[1]-yaw,-3.0,3.0))
+            u_stand=np.array([wheel_u[0],wheel_u[1],hip_u[0],hip_u[1]])
         else:
-            l_tgt_L=h_tgt_L/max(np.cos(st['thL']),0.5)
-            l_tgt_R=h_tgt_R/max(np.cos(st['thR']),0.5)
+            u_stand=None
 
-
-
-        slew=0.10*0.001
-        l_ref_L=float(np.clip(l_tgt_L,l_ref_L-slew,l_ref_L+slew))
-        l_ref_R=float(np.clip(l_tgt_R,l_ref_R-slew,l_ref_R+slew))
-
-        if k%2==0:
-            alpha=0.002/0.022
-            len_rate_L += (((st['lL']-l_prev_L)/0.002)-len_rate_L)*alpha
-            len_rate_R += (((st['lR']-l_prev_R)/0.002)-len_rate_R)*alpha
-            l_prev_L=st['lL']; l_prev_R=st['lR']
-            # 重力前馈 (后面统一算 gff), 先把基础力设为 0
-            FL=0.0; FR=0.0
-            if phase=='PHASE0':
-                # 摆正阶段: 位置轻持, 限 ±8N
-                FL=float(np.clip(pl.step(st['lL'],l_ref_L,0.002),-8,8))
-                FR=float(np.clip(pr.step(st['lR'],l_ref_R,0.002),-8,8))
-            elif phase=='PHASE1':
-                # 伸腿阶段: 速度环 (优雅方法), 直接控伸展速率, 积分破静摩擦/楔死
-                VREF=0.030
-                vel_int_L=float(np.clip(vel_int_L+(VREF-len_rate_L)*0.002,-80,80))
-                vel_int_R=float(np.clip(vel_int_R+(VREF-len_rate_R)*0.002,-80,80))
-                FL=KV_P*(VREF-len_rate_L)+KV_I*vel_int_L
-                FR=KV_P*(VREF-len_rate_R)+KV_I*vel_int_R
+        use_lqr=(not standup_active) or handover_start is not None
+        if use_lqr:
+            if firmware_handover and blend_alpha<1.:
+                int_state={'on':False,'hold':0,'isd':0.,'ithb':0.}
+            if balance_backend=='firmware_c':
+                u_lqr=np.array(native_balance.command(st,s_ref0,lqr_pitch_ref,lqr_swing_ref,
+                    integral_enabled=balance_integral_enabled and blend_alpha>=1. and all(contact_on)))
+                bc=native_balance.controller
+                int_state=dict(on=bool(bc.int_on),hold=int(bc.int_hold),
+                               isd=float(bc.i_sd),ithb=float(bc.i_thb))
             else:
-                # PHASE2 保持 / LQR: 位置 PID + 伸展助力 (与固件一致)
-                FL=pl.step(st['lL'],l_ref_L,0.002); FR=pr.step(st['lR'],l_ref_R,0.002)
-                def _assist(e):
-                    return 22.0*min(max((e-0.003)/0.007,0.0),1.0) if e>0.003 else 0.0
-                FL += _assist(l_ref_L-st['lL']) - 120.0*len_rate_L
-                FR += _assist(l_ref_R-st['lR']) - 120.0*len_rate_R
-            # 与固件一致的保护: 超参考 12mm / 速率>0.5m/s 切断向外推力
-            if st['lL']>0.320 and FL>0.0: FL=0.0
-            if st['lR']>0.320 and FR>0.0: FR=0.0
-            if FL>0.0 and (st['lL']-l_ref_L>0.012 or len_rate_L>0.5):
-                FL=0.0; vel_int_L=0.0
-            if FR>0.0 and (st['lR']-l_ref_R>0.012 or len_rate_R>0.5):
-                FR=0.0; vel_int_R=0.0
-            ff=1.0 if (grounded and not base_bench) else (0.5 if grounded else 0.0)
-            for lv,lr in ((st['lL'],l_ref_L),(st['lR'],l_ref_R)):
-                over=lv-lr
-                if over>0.0: ff=min(ff,max(0.0,1.0-over/0.030))
-            gff_l=GFF_SCALE*ff*(0.5*mb+mll+mw)*9.81/max(np.cos(st['thL']),0.5)
-            gff_r=GFF_SCALE*ff*(0.5*mb+mlr+mw)*9.81/max(np.cos(st['thR']),0.5)
-
-        if phase!='LQR_BAL':
-            # 能量整形摆腿: E = 0.5*J*θ̇² + mgl*cosθ, 直立能量 E*=mgl。
-            # τ = -kE*(E-E*)·θ̇ - kd·θ̇, 把腿泵到直立能量; 近直立后交给 LQR。
-            def es_torque(th, thd, l_now, ref_th):
-                J_sw = (mll*0.6 + mw)*max(l_now,0.12)**2
-                mgl_sw = (mll*0.5 + mw)*9.81*max(l_now,0.12)
-                E = 0.5*J_sw*thd*thd + mgl_sw*np.cos(th)
-                Estar = mgl_sw
-                tau = -ES_K*(E-Estar)*thd - ES_D*thd
-                # 近直立时加一点回到 ref 的弱 PD, 保证平滑交接
-                if abs(th)<0.80:
-                    tau += 60.0*(ref_th-th) - 4.0*thd
-                return float(np.clip(tau,-20.0,20.0))
-            thwL=st['thL']-st['th_b']; thwR=st['thR']-st['th_b']
-            thwdL=st['thLd']-st['pr']; thwdR=st['thRd']-st['pr']
-            if phase=='PHASE0':
-                ML=float(np.clip(120.0*(0-thwL)-6.0*thwdL,-10,10))
-                MR=float(np.clip(120.0*(0-thwR)-6.0*thwdR,-10,10))
-            elif phase=='PHASE2':
-                # 与平衡分支相同的简单律, 交接连续
-                ML=float(np.clip(-(SIMPLE_KPS*thwL+SIMPLE_KDS*thwdL),-20,20))
-                MR=float(np.clip(-(SIMPLE_KPS*thwR+SIMPLE_KDS*thwdR),-20,20))
+                u_lqr=bench_lqr_command(K_tab,ud_tab,grid,st,s_ref0,
+                                        lqr_pitch_ref,lqr_swing_ref,int_state,
+                                        apply_soft_limit=not firmware_handover)
+            if standup_active and handover_start is not None:
+                u=(1.0-blend_alpha)*u_stand+blend_alpha*u_lqr
             else:
-                ML=es_torque(st['thL'],st['thLd'],st['lL'],th_ref_L)
-                MR=es_torque(st['thR'],st['thRd'],st['lR'],th_ref_R)
-            TwL=-0.05*bd.qvel[bm.jnt_dofadr[jid_b('wheel_L')]]
-            TwR=-0.05*bd.qvel[bm.jnt_dofadr[jid_b('wheel_R')]]
-            # 摆正/伸腿阶段轮子已接地: 用 LQR 轮子通道压俯仰, 防止伸腿时车体下沉碰架
-            K_now,ud_now=interp_lqr(grid,K_tab,ud_tab,0.5*(st['lL']+st['lR']))
-            x=np.array([0.0,st['s_d'],st['phi'],st['phi_d'],st['thL'],st['thLd'],st['thR'],st['thRd'],st['th_b'],st['pr']])
-            ref=np.zeros(10); ref[0]=st['s']; ref[4]=th_ref_L; ref[6]=th_ref_R
-            err=x-ref; err[2]=(err[2]+np.pi)%(2*np.pi)-np.pi
-            err=np.clip(err,[-.5,-1,-.5,-1,-.5,-2,-.5,-2,-.5,-2],[.5,1,.5,1,.5,2,.5,2,.5,2])
-            # 简单显式律 (与固件 CHASSIS_SIMPLE_BALANCE 一致): 轮矩
-            _ep=st['s']-(s_ref0 if s_ref0 is not None else st['s'])
-            _tw=-(SIMPLE_KP*st['th_b']+SIMPLE_KD*st['pr']+SIMPLE_KV*st['s_d']+SIMPLE_KPP*_ep)
-            uw=np.array([float(np.clip(_tw,-3,3)),float(np.clip(_tw,-3,3))])
-            _h_avg=0.5*(st['lL']*np.cos(st['thL'])+st['lR']*np.cos(st['thR']))
-            if phase=='PHASE2':
-                wc=float(np.clip(5.0*st['th_b'],-2,2))
-                u=np.array([float(np.clip(uw[0],-3,3))+wc,float(np.clip(uw[1],-3,3))+wc,ML,MR])
-            elif phase=='PHASE1' and _h_avg>0.172:
-                # 轮子已触地: 提前放开平衡轮通道刹住后滑
-                u=np.array([float(np.clip(uw[0],-3,3)),float(np.clip(uw[1],-3,3)),ML,MR])
-            else:
-                u=np.array([0.0,0.0,ML,MR])
+                u=u_lqr
+            if firmware_handover:
+                blended=Quad(*u)
+                handover_lib.StandupHandover_Blend(ct.byref(handover),blended)
+                u=np.array(blended)
+                u[:2]=np.clip(u[:2],-3,3)
+                u[2:]=np.clip(u[2:],-20,20)
+                for side,th in enumerate((st['thL'],st['thR'])):
+                    scale=float(np.clip((.523599-abs(th))/(.523599-.436332),0,1))
+                    if th*u[side+2]>0:
+                        u[side+2]*=scale
         else:
-            K_now,ud_now=interp_lqr(grid,K_tab,ud_tab,0.5*(st['lL']+st['lR']))
-            # 参考: 车体水平 (pitch=0), 腿摆用辨识配平值 (质心不在中间)
-            import json as _json
-            from pathlib import Path as _P
-            if '_trim_tab' not in globals():
-                _d=_json.loads(open('tools/chassis_model/lqr_gain_diagnostic.json',encoding='utf-8').read())
-                globals()['_trim_tab']=np.asarray(_d['trim_force_moment_wheel_theta_pitch_dz'],float)
-            _tr=_trim_tab
-            _i=int(np.clip(np.searchsorted(grid,0.5*(st['lL']+st['lR']))-1,0,len(grid)-2))
-            _l0,_l1=grid[_i],grid[_i+1]
-            _tt=float(np.clip((0.5*(st['lL']+st['lR'])-_l0)/(_l1-_l0),0,1))
-            _sw=_tr[_i,6]+_tt*(_tr[_i+1,6]-_tr[_i,6])
-            if s_ref0 is None: s_ref0=st['s']   # 进入 LQR 时锁存位置参考
-            # 辨识 K 表 + 配平摆角参考 (与固件一致)
-            import json as _json
-            if '_trim_tab' not in globals():
-                _d=_json.loads(open('tools/chassis_model/lqr_gain_diagnostic.json',encoding='utf-8').read())
-                globals()['_trim_tab']=np.asarray(_d['trim_force_moment_wheel_theta_pitch_dz'],float)
-            _tr=_trim_tab
-            _i=int(np.clip(np.searchsorted(grid,0.5*(st['lL']+st['lR']))-1,0,len(grid)-2))
-            _tt=float(np.clip((0.5*(st['lL']+st['lR'])-grid[_i])/(grid[_i+1]-grid[_i]),0,1))
-            _sw=_tr[_i,6]+_tt*(_tr[_i+1,6]-_tr[_i,6])
-            x=np.array([0.0,st['s_d'],st['phi'],st['phi_d'],st['thL'],st['thLd'],st['thR'],st['thRd'],st['th_b'],st['pr']])
-            ref=np.zeros(10); ref[0]=s_ref0; ref[4]=_sw; ref[6]=_sw
-            err=x-ref; err[2]=(err[2]+np.pi)%(2*np.pi)-np.pi
-            err=np.clip(err,[-.5,-1,-.5,-1,-.5,-2,-.5,-2,-.5,-2],[.5,1,.5,1,.5,2,.5,2,.5,2])
-            u=-K_now@err+ud_now*0.0
-            u[0:2]=np.clip(u[0:2],-6.0,6.0); u[2:4]=np.clip(u[2:4],-12.0,12.0)
+            u=u_stand
 
-        _MR=u[3]+couple_k(st['lR'])*(FR+gff_r)
-        _ML=u[2]+couple_k(st['lL'])*(FL+gff_l)
-        tR=np.array([st['alR'],st['blR']])*(FR+gff_r)+np.array([st['atR'],st['btR']])*_MR
-        tL=np.array([st['alL'],st['blL']])*(FL+gff_l)+np.array([st['atL'],st['btL']])*_ML
-        bd.ctrl[:]=0
+        if trajectory_out is not None:
+            trajectory_out.append({
+                't':t, 'phase':phase_name,
+                'firmware_phase':(2 if blend_alpha<1. else 3)
+                    if firmware_handover and handover.started else phase,
+                'bench_present':bench_present,
+                'external_force_y':push_force_y,
+                'integral_on':bool(int_state['on']),
+                'integral_speed':float(int_state['isd']),
+                'integral_pitch':float(int_state['ithb']),
+                'leg_l':st['lL'], 'leg_r':st['lR'],
+                'swing_l':st['thL'], 'swing_r':st['thR'],
+                'pitch':st['th_b'], 'speed':st['s_d'],
+                'height_l':st['lL']*np.cos(st['thL']),
+                'height_r':st['lR']*np.cos(st['thR']),
+                'leg_ref_l':leg_ref[0], 'leg_ref_r':leg_ref[1],
+                'force_l':force[0], 'force_r':force[1],
+                'wheel_l':float(u[0]), 'wheel_r':float(u[1]),
+                'wheel_floor_contacts':wheel_floor,
+                'wheel_ground_count':wheel_ground_count,
+                'normal_load_l':normal_load[0], 'normal_load_r':normal_load[1],
+                'bench_normal':bench_normal,
+                'estimated_support_l':support[0] if firmware_handover else float('nan'),
+                'estimated_support_r':support[1] if firmware_handover else float('nan'),
+                'base_on_bench':bool(base_bench),
+                'blend':blend_alpha,
+                'height_ref_l':float(handover.height_ref[0]) if firmware_handover and handover.started else h_ref[0],
+                'height_ref_r':float(handover.height_ref[1]) if firmware_handover and handover.started else h_ref[1],
+            })
+
+        settling.append(bool(use_lqr and wheel_ground_count==2 and bench_normal<1.
+            and abs(st['th_b'])<.15 and abs(st['thL'])<.15 and abs(st['thR'])<.15
+            and abs(st['s_d'])<.10
+            and abs(st['lL']*np.cos(st['thL'])-.190)<.005
+            and abs(st['lR']*np.cos(st['thR'])-.190)<.005))
+
+        # Apply the same virtual-to-joint Jacobian and coupling correction as OutputMap_Apply.
+        actual_u=(u+actuator_bias if use_lqr else u).copy()
+        actual_u[:2]=np.clip(actual_u[:2],-3.,3.)
+        actual_u[2:]=np.clip(actual_u[2:],-20.,20.)
+        tau_r=actual_u[3]-couple_k(st['lR'])*force[1]
+        tau_l=actual_u[2]-couple_k(st['lL'])*force[0]
+        tR=np.array([st['alR'],st['blR']])*force[1]+np.array([st['atR'],st['btR']])*tau_r
+        tL=np.array([st['alL'],st['blL']])*force[0]+np.array([st['atL'],st['btL']])*tau_l
+        bd.ctrl[:]=0.0
         bd.ctrl[aid_b('thigh_R_motor')]=np.clip(tR[0],-40,40)
         bd.ctrl[aid_b('rocker_R1_joint_motor')]=np.clip(tR[1],-40,40)
         bd.ctrl[aid_b('thigh_L_motor')]=np.clip(tL[0],-40,40)
         bd.ctrl[aid_b('rocker_L1_joint _motor')]=np.clip(tL[1],-40,40)
-        bd.ctrl[aid_b('wheel_L_motor')]=u[0]; bd.ctrl[aid_b('wheel_R_motor')]=u[1]
-        mujoco.mj_step(bm,bd)
+        bd.ctrl[aid_b('wheel_L_motor')]=actual_u[0]
+        bd.ctrl[aid_b('wheel_R_motor')]=actual_u[1]
+        bd.xfrc_applied[base_body,1]=push_force_y
+        step_control_period(bm,bd)
         if viewer is not None:
-            viewer.sync(); time.sleep(0.0005)
+            viewer.sync()
+            time.sleep(0.0005)
 
-        if k in (0,499,1199,1650,2299,3500,5999,9999,14999,19999):
-            log.append((t,phase,st['lL'],st['lR'],np.degrees(st['thL']),np.degrees(st['thR']),
-                        np.degrees(st['th_b']),st['s_d'],int(base_bench),wheel_floor,
-                        st['s']-(s_ref0 if s_ref0 is not None else st['s']), u[0]))
-        if abs(st['th_b'])>0.8 or st['lL']<0.120 or st['lL']>0.335 or st['lR']<0.120 or st['lR']>0.335:
+        if transfer_after_tick:
+            if firmware_handover:
+                handover_lib.StandupHandover_Start(ct.byref(handover),ct.byref(observation),Quad(*u))
+                leg_ref=[st['lL'],st['lR']]
+            standup_active=False
+            phase=3
+            if verbose and handover_start is None:
+                print(f"  [t={t:.3f}s] firmware LQR takeover: "
+                      f"l={st['lL']:.4f}/{st['lR']:.4f}, "
+                      f"pitch={np.degrees(st['th_b']):+.2f}°, "
+                      f"v={st['s_d']:+.3f}m/s")
+        if k in (0,199,399,599,799,999,1199,1499,1999,2499,3499,4999,5999,9999):
+            logs.append((t,phase_name,st['lL'],st['lR'],np.degrees(st['thL']),
+                         np.degrees(st['thR']),np.degrees(st['th_b']),st['s_d'],
+                         int(base_bench),wheel_floor,u[0]))
+        if abs(st['th_b'])>0.8 or not 0.120<=st['lL']<=0.335 or not 0.120<=st['lR']<=0.335:
             fail_reason=f'out_of_domain_at_t={t:.3f}s'
-            log.append((t,phase,st['lL'],st['lR'],np.degrees(st['thL']),np.degrees(st['thR']),
-                        np.degrees(st['th_b']),st['s_d'],int(base_bench),wheel_floor,
-                        st['s']-(s_ref0 if s_ref0 is not None else st['s']), u[0]))
+            logs.append((t,phase_name,st['lL'],st['lR'],np.degrees(st['thL']),
+                         np.degrees(st['thR']),np.degrees(st['th_b']),st['s_d'],
+                         int(base_bench),wheel_floor,u[0]))
             break
 
     if viewer is not None:
-        time.sleep(1.0); viewer.close()
-    final_ok=(not fail_reason and grounded and not base_bench and wheel_floor>=2
+        viewer.close()
+    settled_ok=len(settling)==2000 and all(settling)
+    final_ok=(not fail_reason and grounded and bench_normal<1. and wheel_ground_count==2
               and abs(st['th_b'])<0.15 and leg_bench_hits==0 and leg_leg_hits==0
-              and min_dist>-0.003 and center_160_ok)
+              and min_dist>-0.003 and center_160_ok and settled_ok
+              and bench_recontact_peak<=5.0)
     if verbose:
-        print(f"\n=== 台架起身 LQR 平衡仿真 (H={bench_height*1000:.0f}mm, "
-              f"init=({init_left[0]:.3f}/{np.degrees(init_left[1]):+.0f}°, "
-              f"{init_right[0]:.3f}/{np.degrees(init_right[1]):+.0f}°)) ===  "
-              f"{'PASS' if final_ok else 'FAIL'}")
-        print("   t(s)   阶段         lL/lR(m)       θL/θR(°)       θb(°)   v(m/s) bench wf")
-        for r in log:
-            se=r[10] if len(r)>10 else 0.0
-            uw=r[11] if len(r)>11 else 0.0
-            print(f"  {r[0]:5.2f}  {r[1]:10s}  {r[2]:.3f}/{r[3]:.3f}  {r[4]:+6.2f}/{r[5]:+6.2f}  {r[6]:+6.2f}  {r[7]:+6.3f}   {r[8]}    {r[9]}  s_err={se:+6.2f}  Twl={uw:+5.2f}")
-        print(f"  检查: center_160_ok={center_160_ok}, leg_bench_hits={leg_bench_hits}, "
-              f"leg_leg_hits={leg_leg_hits}, min_dist={min_dist:.5f} m, "
-              f"final_bench={int(base_bench)}, final_wf={wheel_floor}")
+        print(f"\n=== 起身仿真 ({handover_mode}, H={bench_height*1000:.0f}mm) "
+              f"=== {'PASS' if final_ok else 'FAIL'}")
+        print("   t(s)   阶段        lL/lR(m)       θL/θR(°)       θb(°)    v(m/s) bench wf TwL")
+        for r in logs:
+            print(f"  {r[0]:5.2f}  {r[1]:10s}  {r[2]:.3f}/{r[3]:.3f}  "
+                  f"{r[4]:+6.2f}/{r[5]:+6.2f}  {r[6]:+6.2f}  {r[7]:+6.3f}  "
+                  f"{r[8]}    {r[9]}  {r[10]:+5.2f}")
+        print(f"  检查: final_bench={int(base_bench)}, final_wf={wheel_floor}, "
+              f"min_dist={min_dist:.5f}m, leg_bench_hits={leg_bench_hits}, "
+              f"settled_2s={settled_ok}, bench_recontact_peak={bench_recontact_peak:.2f}N, "
+              f"center_160_ok={center_160_ok}, fail={fail_reason or 'none'}")
     return final_ok
 
+
 if __name__ == '__main__':
-    import json
-    from pathlib import Path
-    diag_path=Path(__file__).resolve().with_name('lqr_gain_diagnostic.json')
-    if not diag_path.exists():
-        raise RuntimeError(f'missing {diag_path}; run tools/chassis_model/identify_lqr_table.py first')
-    diag=json.loads(diag_path.read_text(encoding='utf-8'))
-    grid=np.asarray(diag['leg_length_grid_m'],float)
-    K_tab=np.asarray(diag['K'],float)
-    ud_tab=np.asarray(diag['ud_wheel_then_hip'],float)
-    sc=np.array([1.0,1.0,1.0,1.0])
-    _trim=np.asarray(diag['trim_force_moment_wheel_theta_pitch_dz'],float)
-    for L_test in (0.160, 0.201875, 0.253125, 0.304375):
-        K_t,ud_t=interp_lqr(grid,K_tab,ud_tab,L_test)
-        _i=int(np.clip(np.searchsorted(grid,L_test)-1,0,len(grid)-2))
-        _t=float(np.clip((L_test-grid[_i])/(grid[_i+1]-grid[_i]),0,1))
-        _sw=_trim[_i,6]+_t*(_trim[_i+1,6]-_trim[_i,6])
-        run(K_t,ud_t,sc,f"辨识 LQR 地面平衡 L={L_test:.3f}m (pitch0=0.08 rad)",
-            dur=4.0,pitch0=0.08,leg_len_ref=L_test,gravity_ff_scale=1.0,
-            leg_swing_ref=(_sw,_sw))
-    # 台架高度按实车标定: 实车约在 l≈0.18m 离架 -> 台面 ≈ hip(l=0.18)-0.153 ≈ 0.10m
-    run_bench_standup(K_tab,ud_tab,grid,bench_height=0.100,
-                      init_left=(0.147,np.radians(3.0)),
-                      init_right=(0.148,np.radians(-3.0)))
-    run_bench_standup(K_tab,ud_tab,grid,bench_height=0.100,
-                      init_left=(0.147,np.radians(-5.0)),
-                      init_right=(0.148,np.radians(5.0)))
+    grid,K_tab,ud_tab,trim_pitch_tab,_=load_firmware_lqr_table()
+    args=dict(bench_height=0.100,
+              init_left=(0.147,np.radians(3.0)),
+              init_right=(0.148,np.radians(-3.0)),
+              dur=10.0,trim_pitch_tab=trim_pitch_tab)
+    for mode in ('legacy','firmware'):
+        run_bench_standup(K_tab,ud_tab,grid,handover_mode=mode,**args)

@@ -1,0 +1,34 @@
+{
+  "elf_gain_checks": {
+    "lqr_ident_K": {
+      "bytes": 3360,
+      "matches_exported_C_bytes_exactly": true,
+      "max_abs_error_vs_source_float64": 5.4481797633343376e-05
+    },
+    "lqr_ident_grid": {
+      "bytes": 84,
+      "matches_exported_C_bytes_exactly": true,
+      "max_abs_error_vs_source_float64": 1.3113021835042815e-08
+    }
+  },
+  "artifacts": {
+    "build/Basic_Framework_MC02.elf": {
+      "bytes": 1918528,
+      "sha256": "fe98758e5c512051b2278764e4209cf8268a77dcfcd3e8b7b9131a7dc4af842e"
+    },
+    "build/Basic_Framework_MC02.bin": {
+      "bytes": 182760,
+      "sha256": "60b0c5e89cc30ad9bee675bc8eab7e48b3231a3d96383d1ac2d67e1b79bb85be"
+    },
+    "build/Basic_Framework_MC02.hex": {
+      "bytes": 514135,
+      "sha256": "7baaa6c6b60bd4c363add4c15a52ddbc72e27976d6eb57dbf09b478e4b0367a6"
+    }
+  },
+  "flashed": false,
+  "control_source_sha256": {
+    "application/chassis/balance_task/standup_handover.c": "32749a11f5d5a1edb3809428889c13dc6b598999cbea783e9de9511fb2e5f0ef",
+    "application/chassis/balance_task/standup_handover.h": "a1501a32ce6c7184d4e30c3717cb953ceb05d9bc1aa24e6d0f163df013df657b",
+    "application/chassis/balance_task/balance_control.c": "657b768f9736d86b255838c83ecf94cd2cd6e9abfbcd31e3223e6bf428eb0549"
+  }
+}

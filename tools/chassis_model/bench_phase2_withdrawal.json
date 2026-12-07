@@ -1,0 +1,146 @@
+{
+  "bench_height_mm": 100,
+  "duration_s": 10,
+  "trigger": "First C phase2 / HANDOVER tick",
+  "diagnostic_status": "diagnostic_only",
+  "diagnostic_valid_rows": 0,
+  "limitations": "Planar MuJoCo, ideal base state, C handover with other loops ported to Python; no motor/CAN delays.",
+  "cases": {
+    "current_C_fixed": {
+      "passed": false,
+      "simulated_until_s": 9.999,
+      "settled_tail_passed": false,
+      "handover_no_recontact_passed": false,
+      "takeover_s": 1.305,
+      "takeover_lengths_m": [
+        0.18083317600135262,
+        0.18093384192977968
+      ],
+      "takeover_wheel_loads_N": [
+        80.75482889708158,
+        81.06093650612308
+      ],
+      "recontacts_after_20ms_release": 268,
+      "recontact_peak_N": 41.511467956472615,
+      "tail_pitch_max_deg": 4.88019869614336,
+      "tail_swing_max_deg": 5.89170739452063,
+      "tail_speed_max_mps": 0.33254114623603254,
+      "tail_height_range_mm": [
+        192.17686943767055,
+        194.33425421036677
+      ],
+      "tail_both_wheel_fraction": 1.0
+    },
+    "current_C_withdrawn": {
+      "passed": false,
+      "simulated_until_s": 9.999,
+      "settled_tail_passed": false,
+      "handover_no_recontact_passed": true,
+      "takeover_s": 1.305,
+      "takeover_lengths_m": [
+        0.18083317600135262,
+        0.18093384192977968
+      ],
+      "takeover_wheel_loads_N": [
+        80.74346477306281,
+        81.02560583504976
+      ],
+      "recontacts_after_20ms_release": 0,
+      "recontact_peak_N": 0.0,
+      "tail_pitch_max_deg": 40.431898662529775,
+      "tail_swing_max_deg": 25.34996000905511,
+      "tail_speed_max_mps": 0.20112164965158633,
+      "tail_height_range_mm": [
+        186.5077978730996,
+        195.89885933179033
+      ],
+      "tail_both_wheel_fraction": 0.9650174912543729,
+      "withdrawal": {
+        "t": 1.305,
+        "phase": 2,
+        "pitch_deg": -0.027294369394220072,
+        "height_mm": 180.87616418950307,
+        "wheel_loads_N": [
+          80.74346477306281,
+          81.02560583504976
+        ],
+        "bench_force_before_N": 1.3826723924640936,
+        "post_bench_force_max_N": 0.0,
+        "post_pitch_max_deg": 40.431898662529775,
+        "post_speed_max_mps": 0.20112164965158633,
+        "post_both_wheel_fraction": 0.9917193789534215,
+        "body_z_change_first_200ms_mm": 6.672353979918572
+      },
+      "identical_before_withdrawal": true,
+      "robot_position_velocity_unchanged_at_withdrawal": true
+    },
+    "diagnostic_1ms_fixed": {
+      "passed": false,
+      "simulated_until_s": 9.999,
+      "settled_tail_passed": true,
+      "handover_no_recontact_passed": false,
+      "takeover_s": 1.305,
+      "takeover_lengths_m": [
+        0.18083317600135262,
+        0.18093384192977968
+      ],
+      "takeover_wheel_loads_N": [
+        80.75482889708158,
+        81.06093650612308
+      ],
+      "recontacts_after_20ms_release": 180,
+      "recontact_peak_N": 19.49948529433435,
+      "tail_pitch_max_deg": 0.2825402021497437,
+      "tail_swing_max_deg": 0.6615503288458753,
+      "tail_speed_max_mps": 0.0034290312220593817,
+      "tail_height_range_mm": [
+        193.1951889458297,
+        193.34931489857183
+      ],
+      "tail_both_wheel_fraction": 1.0
+    },
+    "diagnostic_1ms_withdrawn": {
+      "passed": true,
+      "simulated_until_s": 9.999,
+      "settled_tail_passed": true,
+      "handover_no_recontact_passed": true,
+      "takeover_s": 1.305,
+      "takeover_lengths_m": [
+        0.18083317600135262,
+        0.18093384192977968
+      ],
+      "takeover_wheel_loads_N": [
+        80.74346477306281,
+        81.02560583504976
+      ],
+      "recontacts_after_20ms_release": 0,
+      "recontact_peak_N": 0.0,
+      "tail_pitch_max_deg": 0.16091776289950172,
+      "tail_swing_max_deg": 0.3538044362257084,
+      "tail_speed_max_mps": 0.0014150826719877608,
+      "tail_height_range_mm": [
+        193.18730573891918,
+        193.3678754684672
+      ],
+      "tail_both_wheel_fraction": 1.0,
+      "withdrawal": {
+        "t": 1.305,
+        "phase": 2,
+        "pitch_deg": -0.027294369394220072,
+        "height_mm": 180.87616418950307,
+        "wheel_loads_N": [
+          80.74346477306281,
+          81.02560583504976
+        ],
+        "bench_force_before_N": 1.3826723924640936,
+        "post_bench_force_max_N": 0.0,
+        "post_pitch_max_deg": 7.620393278786036,
+        "post_speed_max_mps": 0.010870536689384905,
+        "post_both_wheel_fraction": 1.0,
+        "body_z_change_first_200ms_mm": 5.851783227632117
+      },
+      "identical_before_withdrawal": true,
+      "robot_position_velocity_unchanged_at_withdrawal": true
+    }
+  }
+}

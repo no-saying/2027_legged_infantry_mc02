@@ -324,6 +324,42 @@ void DJIMotorSetTorque(DJIMotorInstance *motor, float torque_nm)
     if (limit <= 0.0f || !isfinite(torque_nm))
         return;
     LIMIT_MIN_MAX(torque_nm, -limit, limit);
+    /* Stribeck 摩擦前馈: 直接力矩模式绕过了速度环, 速度环里的摩擦补偿
+     * 不会生效。左轮前进方向静摩擦约 0.5 N·m, 起身 0.6~0.7 N·m 的轮矩
+     * 被吃掉后左轮几乎不转 (实测 w_l≈0, w_r=3.3 rad/s) → 车体偏航。
+     * 这里按同一套辨识参数补上; 0.35 系数与速度环一致, 防止近零速极限环。 */
+    if (motor->friction_ff_enable && motor->motor_type == M3508)
+    {
+        float ratio = DJIMotorOutputReductionRatio(motor);
+        float v, dir, a, c, fs, ws, b, ff;
+        if (ratio < 1.0e-3f)
+            ratio = 1.0f;
+        v = motor->measure.speed_aps * 0.017453292519943295f / ratio;
+        dir = (fabsf(v) > 0.2f) ? v : torque_nm;
+        a = fabsf(v);
+        if (dir >= 0.0f)
+        {
+            c = motor->friction_ff.c_pos;
+            fs = motor->friction_ff.fs_pos;
+            ws = motor->friction_ff.ws_pos;
+            b = motor->friction_ff.b_pos;
+        }
+        else
+        {
+            c = motor->friction_ff.c_neg;
+            fs = motor->friction_ff.fs_neg;
+            ws = motor->friction_ff.ws_neg;
+            b = motor->friction_ff.b_neg;
+        }
+        if (ws < 1.0e-3f)
+            ws = 1.0e-3f;
+        ff = c + (fs - c) * expf(-a / ws) + b * a;
+        ff *= 0.35f;
+        if (dir < 0.0f)
+            ff = -ff;
+        torque_nm += ff;
+        LIMIT_MIN_MAX(torque_nm, -limit, limit);
+    }
     cmd = DJIMotorOutputTorqueToCurrentCommand(motor, torque_nm);
     LIMIT_MIN_MAX(cmd, -DJI_M3508_CURRENT_CMD_MAX, DJI_M3508_CURRENT_CMD_MAX);
     motor->torque_ref_nm = torque_nm;

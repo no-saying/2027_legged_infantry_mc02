@@ -63,6 +63,9 @@ MEMORY
 {
 DTCMRAM (xrw)      : ORIGIN = 0x20000000, LENGTH = 128K
 RAM (xrw)      : ORIGIN = 0x24000000, LENGTH = 128K
+/* AXI SRAM2 (与 ITCM 共享物理 bank): J-Link 实测 0x24020000~0x2404FFFF
+ * (192KB) 可读写 (含 0x2404FFFC), 与 ITCM 64KB 不冲突。 */
+AXISRAM2 (xrw) : ORIGIN = 0x24020000, LENGTH = 192K
 RAM_D2 (xrw)      : ORIGIN = 0x30000000, LENGTH = 32K
 RAM_D3 (xrw)      : ORIGIN = 0x38000000, LENGTH = 16K
 ITCMRAM (xrw)      : ORIGIN = 0x00000000, LENGTH = 64K
@@ -165,6 +168,15 @@ SECTIONS
     _ebss = .;         /* define a global symbol at bss end */
     __bss_end__ = _ebss;
   } >RAM
+
+  /* 诊断录波缓冲: 移到 AXI SRAM2 (192KB, J-Link 已实测可读写), DTCM 空出来。
+   * 固件未开启 D-Cache, AXI 写入与 J-Link 读取一致, 不需要 cache 维护。 */
+  .diag_log (NOLOAD) :
+  {
+    . = ALIGN(4);
+    *(.diag_log)
+    . = ALIGN(4);
+  } >AXISRAM2
 
   /* User_heap_stack section, used to check that there is enough RAM left */
   ._user_heap_stack :

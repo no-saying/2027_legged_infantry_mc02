@@ -73,6 +73,7 @@ void LegLengthCtrl_Init(LegLengthCtrl_t *ll)
         return;
     memset(ll, 0, sizeof(*ll));
     ll->gravity_scale = 0.0f;   /* 默认关: 由 chassis_gravity_ff_scale 显式打开 */
+    ll->damp = 120.0f;          /* 默认按承重平衡整定; 起身阶段调用方改 40 */
     for (i = 0; i < CHASSIS_LEG_NUM; i++)
         PIDInit(&ll->pid[i], &cfg);
 }
@@ -158,7 +159,7 @@ float LegLengthCtrl_Update(LegLengthCtrl_t *ll, int side,
             }
         }
         force = clampf(pid_out + ll->gravity_scale * gravity_ff + ll->breakaway
-                       + assist - 120.0f * ll->len_rate_f[side],
+                       + assist - ll->damp * ll->len_rate_f[side],
                        LEG_F_MIN, LEG_F_MAX);
         ll->vel_integ[side] = 0.0f;
     }
