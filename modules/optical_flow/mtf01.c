@@ -20,6 +20,13 @@ static uint8_t micolink_parse_char(MICOLINK_MSG_t* msg, uint8_t data);
  */
 static void MTF01OfflineCallback(void *id)
 {
+    /* daemon 超时后每个周期都会回调 (100Hz); 台架不接 MTF01 时会把 RTT
+     * 刷满并反复重初始化串口。限到 1Hz。 */
+    static uint32_t last_ms;
+    uint32_t now = HAL_GetTick();
+    if ((uint32_t)(now - last_ms) < 1000U)
+        return;
+    last_ms = now;
     if (mtf01_usart_instance != NULL)
     {
         USARTServiceInit(mtf01_usart_instance);

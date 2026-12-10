@@ -531,13 +531,32 @@ int FsmRecovery_Step(FsmRecovery_t *r, ChassisCtx_t *ctx,
     for (i = 0; i < CHASSIS_LEG_NUM; ++i)
         leg_len[i] = estimator->joints.leg[i].length;
 
-    /* 恢复期间 FaultDetect 关闭 (PDF 11.2), 保留原起身分支的致命判据。 */
-    if (!isfinite(ctx->state.s) || !isfinite(ctx->state.s_dot) ||
-        !isfinite(ctx->state.phi) || !isfinite(ctx->state.theta_b) ||
-        fabsf(ctx->state.theta_l[0]) > 45.0f * RECOVERY_DEG2RAD ||
-        fabsf(ctx->state.theta_l[1]) > 45.0f * RECOVERY_DEG2RAD ||
-        fabsf(ctx->state.theta_b_dot) > 4.0f * 3.14159265f)
-        *r->io.hard_stop = 1U;
+    /* 恢复期间 FaultDetect 关闭 (PDF 11.2), 保留原起身分支的致命判据。
+     * 角度/角速度超限要求连续 3 拍确认: 单拍运动学毛刺 (编码器丢圈/回绕)
+     * 不再直接锁死硬停; 非有限状态仍然立即硬停。 */
+    {
+        static uint16_t fatal_cnt;
+        uint8_t nonfinite = (!isfinite(ctx->state.s) || !isfinite(ctx->state.s_dot) ||
+                             !isfinite(ctx->state.phi) || !isfinite(ctx->state.theta_b)) ? 1U : 0U;
+        uint8_t over = (fabsf(ctx->state.theta_l[0]) > 45.0f * RECOVERY_DEG2RAD ||
+                        fabsf(ctx->state.theta_l[1]) > 45.0f * RECOVERY_DEG2RAD ||
+                        fabsf(ctx->state.theta_b_dot) > 4.0f * 3.14159265f) ? 1U : 0U;
+        if (nonfinite)
+        {
+            *r->io.hard_stop = 1U;
+        }
+        else if (over)
+        {
+            if (fatal_cnt < 5U)
+                fatal_cnt++;
+            if (fatal_cnt >= 3U)
+                *r->io.hard_stop = 1U;
+        }
+        else
+        {
+            fatal_cnt = 0U;
+        }
+    }
 
     memset(&out, 0, sizeof(out));
 
@@ -987,7 +1006,7 @@ int FsmRecovery_Step(FsmRecovery_t *r, ChassisCtx_t *ctx,
                     /* 摆正阶段只用 PD, 且必须温和: 此时腿在台架上
                      * 基本不受力, 400 增益配 ±35N·m 限幅会把 5° 的
                      * 初始摆角打成高频振荡。降到 120 / ±10N·m。 */
-                    m_theta = 120.0f * (0.0f - th_w) - 6.0f * thd_w;
+                    m_theta = STANDUP_ALIGN_KP * (0.0f - th_w) - STANDUP_ALIGN_KD * thd_w;
                 }
                 else
                 {
@@ -998,10 +1017,14 @@ int FsmRecovery_Step(FsmRecovery_t *r, ChassisCtx_t *ctx,
                 }
                 /* 静摩擦前馈: 小角度 PD 被关节静摩擦吃掉, 腿停在
                  * 差 1~2° 的位置。误差超过 0.6° 时叠加 2.5 N·m。 */
-                if (th_w > 0.01f)
-                    m_theta -= 2.5f;
-                else if (th_w < -0.01f)
-                    m_theta += 2.5f;
+                {
+                    float stic = (r->active && r->phase == FSM_RECOVERY_ALIGN)
+                                     ? STANDUP_ALIGN_STICTION : 2.5f;
+                    if (th_w > 0.01f)
+                        m_theta -= stic;
+                    else if (th_w < -0.01f)
+                        m_theta += stic;
+                }
                 /* 摆矩限幅: 摆正阶段 6N·m; 抬升/保持阶段 20N·m。
                  * 折叠位(147mm)腿长方向杠杆约 0.15m/rad, 1N·m 摆矩
                  * 折算 6~7N 腿长等效力, 6N·m 约合 40N, 腿长环 50N 能压住。
@@ -1010,7 +1033,7 @@ int FsmRecovery_Step(FsmRecovery_t *r, ChassisCtx_t *ctx,
                  * 6N·m 在两者之间: 能破静摩擦, 腿长环也压得住。 */
                 {
                     float m_lim = (r->active && r->phase == FSM_RECOVERY_ALIGN)
-                                      ? 6.0f : 20.0f;
+                                      ? STANDUP_ALIGN_MAX : 20.0f;
                     if (m_theta > m_lim) m_theta = m_lim;
                     if (m_theta < -m_lim) m_theta = -m_lim;
                 }
@@ -1046,6 +1069,13 @@ int FsmRecovery_Step(FsmRecovery_t *r, ChassisCtx_t *ctx,
             }
             if (r->phase == FSM_RECOVERY_ALIGN)
             {
+#if STANDUP_SWING_ONLY
+                /* 只测摆正(腿回中位): 轮子完全放开, 不做轮心跟随。
+                 * 台架实测跟随环在轮子空载/反馈不匹配时会持续给 ±1N·m,
+                 * 轮子会越转越快; 回中测试不需要轮子参与。 */
+                for (w = 0; w < CHASSIS_LEG_NUM; w++)
+                    out.wheel_torque[w] = 0.0f;
+#else
                 /* 轮子跟随腿端点运动 (软速度环, ±1N·m):
                  * 腿摆角变化必然要求轮心水平移动; 轮子被卡死时摆矩
                  * 全部压进腿长方向 (折叠位耦合 >10N/N·m), 腿长被泵
@@ -1067,6 +1097,7 @@ int FsmRecovery_Step(FsmRecovery_t *r, ChassisCtx_t *ctx,
                     if (tq < -STANDUP_WHEEL_FOLLOW_MAX) tq = -STANDUP_WHEEL_FOLLOW_MAX;
                     out.wheel_torque[w] = tq;
                 }
+#endif
             }
             else
             {

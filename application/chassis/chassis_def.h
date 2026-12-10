@@ -229,10 +229,26 @@ typedef struct
 #ifndef STANDUP_H_TARGET
 #define STANDUP_H_TARGET STANDUP_HANDOVER_HEIGHT_M
 #endif
+/* 摆正 (ALIGN) 阶段摆角 PD: 台架上腿是悬空的, ±6N·m/120 增益会把几度的
+ * 初始误差直接打满, 腿在几十毫秒内甩过 0° 冲过 45° 触发致命判据。
+ * 默认与 HEAD 一致 (Kp=120, Kd=6, 限幅 ±6N·m, 静摩擦前馈 2.5N·m)。 */
+#ifndef STANDUP_ALIGN_KP
+#define STANDUP_ALIGN_KP 120.0f
+#endif
+#ifndef STANDUP_ALIGN_KD
+#define STANDUP_ALIGN_KD 6.0f
+#endif
+#ifndef STANDUP_ALIGN_MAX
+#define STANDUP_ALIGN_MAX 6.0f
+#endif
+#ifndef STANDUP_ALIGN_STICTION
+#define STANDUP_ALIGN_STICTION 2.5f
+#endif
+
 /* 台架分步测试: 1=只做"摆腿到 0°"(保持入口高度、轮子不出力、不伸腿),
  * 0=完整起身。调通摆角后再切回 0 测伸腿。 */
 #ifndef STANDUP_SWING_ONLY
-#define STANDUP_SWING_ONLY 0   /* 0=完整起身(摆腿->伸腿->LQR), 调通交接用 */
+#define STANDUP_SWING_ONLY 0   /* 0=完整起身(摆腿->伸腿->LQR), 台架对照 HEAD 用 */
 #endif
 /* 摆正阶段左右对称门 (2026-12-08 加入, 不在台架基线 HEAD 里):
  * 1 = 还要求两腿摆角差 <=2°、腿长差 <=10mm, 并把两腿收到共同竖直高度;

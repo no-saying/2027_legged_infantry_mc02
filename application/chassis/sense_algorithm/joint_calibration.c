@@ -92,6 +92,29 @@ int JointRotationTracker_Update(JointRotationTracker *tracker,
     return 0;
 }
 
+/* 拟合关节域 (与 chassis_guard 的拟合域判据一致):
+ * 五次多项式只在标定/拟合域内可信, 域外会外推出 ±数千度的假姿态。 */
+static const float q_dom_lo[4] = {4.706f, 1.126f, -1.577f, 1.066f};
+static const float q_dom_hi[4] = {7.015f, 2.287f,  0.731f, 2.246f};
+#define Q_DOM_MARGIN 0.25f
+
+/* 多圈编码器丢圈时的 ±2π 等价角选择:
+ * 原来取"离标定参考最近"的等价角, 但那个回绕边界可能正好切进拟合域
+ * (左大腿 delta≈π 对应 q≈0.69, 域内!), 腿再动一点 q 就跳 2π, 五次多项式
+ * 外推成 351mm/-255° 的假姿态 -> FAULT_DEAD。
+ * 现在改成选落在拟合域内的等价角; 都不在域内才保持原值。 */
+static float wrap_to_fit_domain(float q, float lo, float hi)
+{
+    int k;
+    for (k = -1; k <= 1; ++k)
+    {
+        float c = q + 6.28318531f * (float)k;
+        if (c >= lo - Q_DOM_MARGIN && c <= hi + Q_DOM_MARGIN)
+            return c;
+    }
+    return q;
+}
+
 void JointCalibration_MotorToActive(const float e_id[4], float q_active[4])
 {
     float e_motor[4];
@@ -118,6 +141,8 @@ void JointCalibration_MotorToActive(const float e_id[4], float q_active[4])
         while (delta > 3.14159265f) delta -= 6.28318531f;
         while (delta < -3.14159265f) delta += 6.28318531f;
         q_active[i] = q_ref_active[i] + delta;
+        /* 选落在拟合域内的等价角, 避免回绕边界切进工作区 (见上)。 */
+        q_active[i] = wrap_to_fit_domain(q_active[i], q_dom_lo[i], q_dom_hi[i]);
     }
 }
 

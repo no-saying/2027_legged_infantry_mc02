@@ -10,6 +10,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "SEGGER_RTT.h"
 #include "controller.h"
 #include "leg_geometry.h"
 #include "leg_kinematics.h"
@@ -544,101 +545,94 @@ static void sample_from_context(const ChassisDebugCtx *c,
         ? c->handover->alpha : 0.0f;
 }
 
-static float dbg_log[CHASSIS_DEBUG_LOG_CH][CHASSIS_DEBUG_LOG_N]
-    __attribute__((section(".diag_log")));
+/* ---- RTT 实时遥测 (替代 34 通道 RAM 录波) ----
+ * 100 Hz 一行 CSV (用 JLinkRTTLogger 直接抓, 不再 dump 内存):
+ * T,n,mode,fault,phase,thb_mrad,thL_mrad,thR_mrad,lenL_mm,lenR_mm,
+ *   refL_mm,refR_mm,FL_0.1N,FR_0.1N,TwL_mNm,TwR_mNm,wvL_cmps,wvR_cmps,
+ *   sdot_cmps,alpha_1e-3,flags
+ * 事件行 (原因变化时): E,n,reason,mode,phase
+ * reason: 1 估计无效, 2 hard_stop, 3 estop, 4 故障(DANGEROUS 及以上),
+ *         5 |θb|>0.5, 6 |θb_dot|>3 */
 static volatile uint32_t dbg_log_n;
-static uint8_t dbg_log_started;
-static uint8_t dbg_log_frozen;
-static uint8_t dbg_log_freeze_reason;
+static uint8_t dbg_log_last_reason;
 
 void ChassisDebugLog_OnArm(void)
 {
     dbg_log_n = 0U;
-    dbg_log_started = 0U;
-    dbg_log_frozen = 0U;
-    dbg_log_freeze_reason = 0U;
+    dbg_log_last_reason = 0xFFU;
+    SEGGER_RTT_printf(0, "# RTT telemetry armed, T=100Hz\r\n");
 }
 
 void ChassisDebugLog_Tick(const ChassisDebugCtx *c, uint8_t lqr_active,
                           uint8_t s_ref_valid, uint8_t armed, uint8_t hard_stop)
 {
     ChassisDebugLogSample sample;
-    const ChassisDebugLogSample *s = &sample;
-    uint32_t k;
-    uint8_t final_note = 0U;
+    uint32_t n, flags;
+    uint8_t reason = 0U;
 
     if (c == 0 || !armed)
+    {
+        dbg_log_last_reason = 0xFFU;
         return;
+    }
+    n = dbg_log_n++;
 
-    if (!dbg_log_frozen)
+    if (!c->estimator->valid)
+        reason = 1U;
+    else if (hard_stop)
+        reason = 2U;
+    else if (c->fsm != 0 && c->fsm->estop)
+        reason = 3U;
+    else if (c->detect->fault >= FAULT_DANGEROUS)
+        reason = 4U;
+    else if (isfinite(c->ctx->state.theta_b) &&
+             fabsf(c->ctx->state.theta_b) > 0.50f)
+        reason = 5U;
+    else if (isfinite(c->ctx->state.theta_b_dot) &&
+             fabsf(c->ctx->state.theta_b_dot) > 3.0f)
+        reason = 6U;
+
+    if (reason != dbg_log_last_reason)
     {
-        uint8_t reason = 0U;
-        if (!c->estimator->valid)
-            reason = 1U; /* 估计无效: 关节/IMU 反馈掉了 */
-        else if (hard_stop)
-            reason = 2U;
-        else if (c->fsm->estop)
-            reason = 3U;
-        else if (c->detect->fault >= FAULT_DANGEROUS)
-            reason = 4U;
-        else if (isfinite(c->ctx->state.theta_b) &&
-                 fabsf(c->ctx->state.theta_b) > 0.50f)
-            reason = 5U;
-        else if (isfinite(c->ctx->state.theta_b_dot) &&
-                 fabsf(c->ctx->state.theta_b_dot) > 3.0f)
-            reason = 6U;
-        if (reason)
-        {
-            /* 冻结前把最后一拍写进去, 原因放在 flags bit12..15:
-             * 1 估计无效, 2 hard_stop, 3 estop, 4 故障, 5 俯仰>0.5, 6 俯仰角速度>3 */
-            dbg_log_frozen = 1U;
-            dbg_log_freeze_reason = reason;
-            final_note = 1U;
-        }
+        SEGGER_RTT_printf(0, "E,%u,%u,%u,%u\r\n", (unsigned)n, (unsigned)reason,
+                          (unsigned)c->ctx->mode,
+                          (unsigned)(c->fsm ? c->fsm->recovery.phase : 0U));
+        dbg_log_last_reason = reason;
     }
-    else
-    {
-        return;
-    }
+
+    if ((n % 10U) != 0U)
+        return; /* 100 Hz */
 
     sample_from_context(c, &sample, lqr_active, s_ref_valid);
-    if (final_note)
-        sample.flags += (float)((uint32_t)dbg_log_freeze_reason << 12);
-    k = dbg_log_n++ % CHASSIS_DEBUG_LOG_N;
-    dbg_log[0][k] = s->theta_b;
-    dbg_log[1][k] = s->theta_L;
-    dbg_log[2][k] = s->theta_R;
-    dbg_log[3][k] = s->len_L;
-    dbg_log[4][k] = s->len_R;
-    dbg_log[5][k] = s->F_L;
-    dbg_log[6][k] = s->F_R;
-    dbg_log[7][k] = s->s_dot;
-    dbg_log[8][k] = s->Tw_L;
-    dbg_log[9][k] = s->Tw_R;
-    dbg_log[10][k] = s->s;
-    dbg_log[11][k] = s->speed_ref;
-    dbg_log[12][k] = s->wheel_v_L;
-    dbg_log[13][k] = s->wheel_v_R;
-    dbg_log[14][k] = s->flags;
-    dbg_log[15][k] = s->leg_torque_L;
-    dbg_log[16][k] = s->leg_torque_R;
-    dbg_log[17][k] = s->len_ref_L;
-    dbg_log[18][k] = s->len_ref_R;
-    dbg_log[19][k] = s->pitch_ref;
-    dbg_log[20][k] = s->speed_err_limit;
-    dbg_log[21][k] = s->theta_b_dot;
-    dbg_log[22][k] = s->theta_L_dot;
-    dbg_log[23][k] = s->theta_R_dot;
-    dbg_log[24][k] = s->swing_ref_L;
-    dbg_log[25][k] = s->swing_ref_R;
-    dbg_log[26][k] = s->position_ref;
-    dbg_log[27][k] = s->yaw_err;
-    dbg_log[28][k] = s->yaw_rate_err;
-    dbg_log[29][k] = s->u_wheel_L;
-    dbg_log[30][k] = s->u_wheel_R;
-    dbg_log[31][k] = s->u_leg_L;
-    dbg_log[32][k] = s->u_leg_R;
-    dbg_log[33][k] = s->handover_alpha;
+    flags = (uint32_t)sample.flags;
+    SEGGER_RTT_printf(0,
+        "T,%u,%u,%u,%u,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%u,%d,%d,%d,%d\r\n",
+        (unsigned)n,
+        (unsigned)c->ctx->mode,
+        (unsigned)c->detect->fault,
+        (unsigned)(c->fsm ? c->fsm->recovery.phase : 0U),
+        (int)lroundf(sample.theta_b * 1000.0f),
+        (int)lroundf(sample.theta_L * 1000.0f),
+        (int)lroundf(sample.theta_R * 1000.0f),
+        (int)lroundf(sample.len_L * 1000.0f),
+        (int)lroundf(sample.len_R * 1000.0f),
+        (int)lroundf(sample.len_ref_L * 1000.0f),
+        (int)lroundf(sample.len_ref_R * 1000.0f),
+        (int)lroundf(sample.F_L * 10.0f),
+        (int)lroundf(sample.F_R * 10.0f),
+        (int)lroundf(sample.Tw_L * 1000.0f),
+        (int)lroundf(sample.Tw_R * 1000.0f),
+        (int)lroundf(sample.wheel_v_L * 100.0f),
+        (int)lroundf(sample.wheel_v_R * 100.0f),
+        (int)lroundf(sample.s_dot * 100.0f),
+        (int)lroundf(sample.handover_alpha * 1000.0f),
+        (unsigned)flags,
+        /* 摆正/起身实际下发的虚拟腿摆矩 (mN·m) 和摆角速度 (mrad/s):
+         * 用来判断摆角是"被指令推着走"(同号)还是外力/假姿态。 */
+        (int)lroundf(c->ctx->input.leg_torque[0] * 1000.0f),
+        (int)lroundf(c->ctx->input.leg_torque[1] * 1000.0f),
+        (int)lroundf(sample.theta_L_dot * 1000.0f),
+        (int)lroundf(sample.theta_R_dot * 1000.0f));
 }
 
 #endif /* CHASSIS_DEBUG_ENABLE */

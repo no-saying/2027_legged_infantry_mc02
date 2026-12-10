@@ -252,9 +252,9 @@ AS_DEFS =
 C_DEFS =  \
 -DUSE_HAL_DRIVER \
 -DSTM32H723xx \
--DARM_MATH_CM7 \
--DDISABLE_LOG_SYSTEM 
-
+-DARM_MATH_CM7
+# 台架调试默认打开 RTT 日志 (JLinkRTTLogger 可看 [freeRTOS]/[bsp_can] 等 LOG)；
+# 发布/比赛版本如需关闭, 在这里加回 -DDISABLE_LOG_SYSTEM。
 
 # AS includes
 AS_INCLUDES =  \

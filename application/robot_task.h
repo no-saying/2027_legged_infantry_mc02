@@ -62,6 +62,18 @@ void OSTaskInit()
     //HTMotorControlInit(); // 没有注册HT电机则不会执行
 }
 
+/* 任务超时日志限频到 1Hz, 且不打印浮点 (日志库的 %f 会输出乱码字节,
+ * 加上每拍都触发, 会把 RTT 1KB 缓冲灌满, 遥测就被挤掉了)。 */
+static inline void TaskDelayLog(const char *name)
+{
+    static uint32_t last_ms;
+    uint32_t now = HAL_GetTick();
+    if ((uint32_t)(now - last_ms) < 1000U)
+        return;
+    last_ms = now;
+    LOGERROR("[freeRTOS] %s Task is being DELAY!", name);
+}
+
 __attribute__((noreturn)) void StartINSTASK(void const *argument)
 {
     static float ins_start;
@@ -75,7 +87,7 @@ __attribute__((noreturn)) void StartINSTASK(void const *argument)
         INS_Task();
         ins_dt = DWT_GetTimeline_ms() - ins_start;
         if (ins_dt > 1)
-            LOGERROR("[freeRTOS] INS Task is being DELAY! dt = [%f]", &ins_dt);
+            TaskDelayLog("INS");
         // VisionSend(); // 解算完成后发送视觉数据,但是当前的实现不太优雅,后续若添加硬件触发需要重新考虑结构的组织
         osDelay(1);
     }
@@ -95,7 +107,7 @@ __attribute__((noreturn)) void StartMOTORTASK(void const *argument)
         #endif
         motor_dt = DWT_GetTimeline_ms() - motor_start;
         if (motor_dt > 1)
-            LOGERROR("[freeRTOS] MOTOR Task is being DELAY! dt = [%f]", &motor_dt);
+            TaskDelayLog("MOTOR");
         osDelay(1);
     }
 }
@@ -111,7 +123,7 @@ __attribute__((noreturn)) void StartCHASSISTASK(void const *argument)
         ChassisTask();
         chassis_dt = DWT_GetTimeline_ms() - chassis_start;
         if (chassis_dt > 1)
-            LOGERROR("[freeRTOS] CHASSIS Task is being DELAY! dt = [%f]", &chassis_dt);
+            TaskDelayLog("CHASSIS");
         osDelay(1);
     }
 }
@@ -130,7 +142,7 @@ __attribute__((noreturn)) void StartDAEMONTASK(void const *argument)
         BuzzerTask();
         daemon_dt = DWT_GetTimeline_ms() - daemon_start;
         if (daemon_dt > 10)
-            LOGERROR("[freeRTOS] Daemon Task is being DELAY! dt = [%f]", &daemon_dt);
+            TaskDelayLog("Daemon");
         osDelay(10);
     }
 }
@@ -147,7 +159,7 @@ __attribute__((noreturn)) void StartROBOTTASK(void const *argument)
         RobotTask();
         robot_dt = DWT_GetTimeline_ms() - robot_start;
         if (robot_dt > 5)
-            LOGERROR("[freeRTOS] ROBOT core Task is being DELAY! dt = [%f]", &robot_dt);
+            TaskDelayLog("ROBOT");
         osDelay(5);
     }
 }

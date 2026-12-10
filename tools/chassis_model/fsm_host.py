@@ -39,7 +39,7 @@ def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fa
     library = directory/'fsm.so'
     command = ['cc', '-std=c99', '-Wall', '-Wextra', '-shared', '-fPIC', '-O2',
                '-DCHASSIS_MATURE_ADVANCED_ENABLE=1', '-DCHASSIS_STANDUP_IN_RECOVERY=1',
-               '-DCHASSIS_FSM_SPECIAL_ACTIONS=1']
+               '-DCHASSIS_FSM_SPECIAL_ACTIONS=1', '-DSTANDUP_SWING_ONLY=0']
     if fall_seq:
         # These roll gains are simulation candidates, not hardware defaults.
         command += ['-DCHASSIS_RECOVERY_FALL_SEQ=1', '-DMATURE_ROLL_KP=0.04f',

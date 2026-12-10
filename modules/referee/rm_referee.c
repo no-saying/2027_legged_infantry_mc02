@@ -115,6 +115,14 @@ static void RefereeRxCallback()
 // 裁判系统丢失回调函数,重新初始化裁判系统串口
 static void RefereeLostCallback(void *arg)
 {
+	/* daemon 超时后会每个 DaemonTask 周期 (100Hz) 回调一次, 直到收到裁判帧。
+	 * 台架/不接裁判系统时, 每 10ms 重初始化串口 + 打日志会把 RTT 灌满并
+	 * 占用 CPU; 这里限到 1Hz。 */
+	static uint32_t last_ms;
+	uint32_t now = HAL_GetTick();
+	if ((uint32_t)(now - last_ms) < 1000U)
+		return;
+	last_ms = now;
 	USARTServiceInit(referee_usart_instance);
 	LOGWARNING("[rm_ref] lost referee data");
 }

@@ -1,0 +1,28 @@
+{
+  "date": "2026-12-10",
+  "unit_tests": {
+    "command": "python3 -m unittest discover -s tools/chassis_model -p 'test_*.py'",
+    "passed": 39,
+    "failed": 0
+  },
+  "simulation_report": "fsm_fix_20261210.json",
+  "builds": {
+    "default": {
+      "elf": "build/Basic_Framework_MC02.elf",
+      "flash_bytes": 192712
+    },
+    "debug_off": {
+      "elf": "/tmp/chassis_fix_debug_off/Basic_Framework_MC02.elf",
+      "flash_bytes": 177308
+    }
+  },
+  "flashed": false,
+  "artifacts_sha256": {
+    "build/Basic_Framework_MC02.elf": "c7b6c234b6966ff8cc31c992bde9c4c7ccaf96dd2a54d8cf60027e4a88d259b1",
+    "build/Basic_Framework_MC02.hex": "37978e53c661557b86ef8dedc05cb5037d050a3a65c3ea9b6fb94f3ced246acc",
+    "build/Basic_Framework_MC02.bin": "ed083a4aea0c1077398dd9b630563facb734306606c88a6df915137a3b08c319",
+    "/tmp/chassis_fix_debug_off/Basic_Framework_MC02.elf": "2655b95267c9f52e7693b430c28a34286aafa58da5b9c945d69bb7af59cdef73",
+    "/tmp/chassis_fix_debug_off/Basic_Framework_MC02.hex": "b54fb416eafa756bffe5868446b09221349665e04e2ccc3cc5c5909bb70b637c",
+    "/tmp/chassis_fix_debug_off/Basic_Framework_MC02.bin": "5ac954037ec180bd358d56966f5d3f8be0bfc93dd395e124a065020254e614b2"
+  }
+}
