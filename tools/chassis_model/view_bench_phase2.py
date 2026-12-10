@@ -28,12 +28,25 @@ def main():
     parser.add_argument('--robust-case', help='Case name from robustness_1ms/results.json')
     parser.add_argument('--firmware-sync', action='store_true',
                         help='Replay the latest exported K with C handover and C balance control')
+    parser.add_argument('--current-mjcf-case', choices=(
+        'standard', 'legs_touch_floor', 'legs_touch_floor_push20N'),
+        help='Replay a run made with the currently exported firmware table')
     args = parser.parse_args()
     if not np.isfinite(args.speed) or args.speed <= 0:
         parser.error('--speed must be finite and positive')
-    if args.robust_case and args.firmware_sync:
-        parser.error('choose either --robust-case or --firmware-sync')
-    if args.robust_case:
+    if sum(bool(x) for x in (args.robust_case, args.firmware_sync,
+                             args.current_mjcf_case)) > 1:
+        parser.error('choose only one replay source')
+    if args.current_mjcf_case:
+        folder=ROOT/'lqr_speed_weight_sweep'/'current_firmware_mjcf'
+        logfile=folder/f'{args.current_mjcf_case}.csv.gz'
+        if not logfile.is_file():
+            parser.error('current firmware MJCF case is missing; rerun validate_current_firmware_mjcf.py')
+        with gzip.open(logfile,'rt') as f:
+            rows=list(csv.DictReader(f))
+        poses=np.load(folder/f'{args.current_mjcf_case}_poses.npz')
+        case_name=f'active firmware table + C balance/hand-over; {args.current_mjcf_case}'
+    elif args.robust_case:
         folder=ROOT/'robustness_1ms'
         logfile=folder/f'{args.robust_case}.csv.gz'
         if logfile.parent!=folder or not logfile.is_file():
@@ -124,9 +137,11 @@ def main():
                         np.zeros(3),origin,np.eye(3).ravel(),np.array([1.,.1,.05,1.]))
                     mujoco.mjv_connector(geom,mujoco.mjtGeom.mjGEOM_ARROW,.008,origin,endpoint)
                     window.user_scn.ngeom=1
-            title = ('1 ms K + C handover + C balance' if args.firmware_sync else
-                     '1 ms diagnostic K' if args.robust_case or args.case.startswith('diagnostic')
-                     else 'Current firmware K')
+            title = (
+                'Current firmware K + C handover + C balance' if args.current_mjcf_case else
+                '1 ms K + C handover + C balance' if args.firmware_sync else
+                '1 ms diagnostic K' if args.robust_case or args.case.startswith('diagnostic')
+                else 'Current firmware K')
             window.set_texts((mujoco.mjtFontScale.mjFONTSCALE_150,
                 mujoco.mjtGridPos.mjGRID_TOPLEFT,
                 f'{title} | interpolated 1 ms replay\n'

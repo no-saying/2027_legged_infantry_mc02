@@ -22,6 +22,7 @@ typedef struct
     float gyro[3];   /* rad/s, 机体系 */
     float accel_b[3];/* m/s^2, 机体系(已做杆臂补偿) */
     float accel_n[3];/* m/s^2, 近世界系(已去重力) */
+    uint8_t tilt_valid; /* 两个重力投影角远离其奇异方向 */
     uint8_t valid;
 } IMUState_t;
 

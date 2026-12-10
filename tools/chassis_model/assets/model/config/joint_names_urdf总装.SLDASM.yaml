@@ -1,0 +1,1 @@
+controller_joint_names: ['', 'thigh_L', 'knee_L', 'wheel_L', 'rocker_L1_joint', 'rocker_L2_joint', 'thigh_R', 'knee_R', 'wheel_R', 'rocker_R1_joint ', 'rocker_R2_joint', ]

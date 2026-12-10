@@ -4,6 +4,7 @@
  */
 #include "fault_detect.h"
 #include <math.h>
+#include <stddef.h>
 
 #define DEG2RAD 0.017453292519943295f
 #define C_MAX   100000.0f
@@ -48,22 +49,64 @@ void FaultDetect_Update(FaultDetect_t *fd, const ChassisState_t *state,
     if (!isfinite(dt) || dt <= 0.0f || dt > 0.05f)
         dt = 0.005f;
 
-    /* PDF 11.2: 恢复流程中完全关闭异常检测 (由 Recovery 自己管理) */
+    /* Invalid sensors are a hard fault in every mode, including Recovery.
+     * Posture limits are mode-specific; they must not prevent a fallen robot
+     * from ever leaving DEAD. Electrical health/estop are checked by FsmCore. */
+    dead = !isfinite(state->s) || !isfinite(state->s_dot) ||
+           !isfinite(state->phi) || !isfinite(state->phi_dot) ||
+           !isfinite(state->theta_b) || !isfinite(state->theta_b_dot) ||
+           !isfinite(imu->roll);
+    for (i = 0; i < CHASSIS_LEG_NUM; ++i)
+        if (!isfinite(state->theta_l[i]) || !isfinite(state->theta_l_dot[i]) ||
+            !isfinite(joints->leg[i].length) || !isfinite(joints->leg[i].swing) ||
+            !isfinite(joints->leg[i].length_dot) || !isfinite(joints->leg[i].swing_dot))
+            dead = 1;
+    for (i = 0; i < 3; ++i)
+        if (!isfinite(imu->gyro[i]) || !isfinite(imu->accel_b[i])) dead = 1;
+    if (dead)
+    {
+        detect->fault = FAULT_DEAD;
+        return;
+    }
+
+    /* Recovery has its own geometry/rate/deadline checks. DEAD and
+     * RESURRECTION must allow a finite fallen pose to reach that controller. */
     if (mode == CHASSIS_MODE_RECOVERY)
     {
+        FaultDetect_Reset(fd);
+        detect->fault = FAULT_ALL_STABLE;
+        return;
+    }
+#if CHASSIS_RECOVERY_FALL_SEQ
+    if (mode == CHASSIS_MODE_DEAD || mode == CHASSIS_MODE_RESURRECTION)
+    {
+        FaultDetect_Reset(fd);
         detect->fault = FAULT_ALL_STABLE;
         return;
     }
 
+    if (mode == CHASSIS_MODE_MATURE &&
+        fabsf(state->theta_b_dot) < 6.0f && fabsf(imu->gyro[0]) < 6.0f &&
+        fabsf(state->s_dot) < 2.0f &&
+        (fabsf(state->theta_b) > 0.65f || fabsf(imu->roll) > 0.65f ||
+         fabsf(state->theta_l[0]) > 0.6981317f ||
+         fabsf(state->theta_l[1]) > 0.6981317f))
+    {
+        detect->fault = FAULT_FALLEN;
+        return;
+    }
+#endif
+
     /* 飞行/跳跃使用一套更宽的阈值: 空中无支撑、姿态变化大 */
     flight = (mode == CHASSIS_MODE_FLIGHT || mode == CHASSIS_MODE_JUMP) ? 1U : 0U;
 
-    /* 立即致命项 (任何模式都生效)。摆角超过 35° 立即失能,
-     * 防止腿大幅摆动把轮子力矩逼到拉满(曾损坏减速箱)。 */
+    /* 立即致命项 (任何模式都生效)。摆角超过 45° 立即失能,
+     * 防止腿大幅摆动把轮子力矩逼到拉满(曾损坏减速箱)。
+     * 2026-12-08: 35°→45°, 与 swing_recover 40° 留 5° 余量。 */
     if (!isfinite(state->s) || !isfinite(state->s_dot) ||
         !isfinite(state->phi) || !isfinite(state->theta_b) ||
-        fabsf(state->theta_l[0]) > 35.0f * DEG2RAD ||
-        fabsf(state->theta_l[1]) > 35.0f * DEG2RAD ||
+        fabsf(state->theta_l[0]) > 45.0f * DEG2RAD ||
+        fabsf(state->theta_l[1]) > 45.0f * DEG2RAD ||
         fabsf(state->theta_b_dot) > 4.0f * 3.14159265f)
         dead = 1;
 

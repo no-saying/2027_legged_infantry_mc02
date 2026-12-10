@@ -20,24 +20,40 @@
 /* cmd应用包含的模块实例指针和交互信息存储*/
 #ifdef GIMBAL_BOARD // 对双板的兼容,条件编译
 #include "can_comm.h"
-static CANCommInstance *cmd_can_comm1; // 用于发送vx, vy
-static CANCommInstance *cmd_can_comm2; // 用于发送wz, offset_angle
-static CANCommInstance *cmd_can_comm3; // 用于发送chassis_mode, friction_mode, bullet_speed等
-static CANCommInstance *cmd_can_comm4; // 用于发送chassis_mode, friction_mode, bullet_speed等
+static CANCommInstance *cmd_can_comm1; // 0x312 运动包
+static CANCommInstance *cmd_can_comm2; // 0x313 航向/模式包
+static CANCommInstance *cmd_can_comm3; // 0x314 辅助包
 #endif
-#ifdef ONE_BOARD
-static Publisher_t *chassis_cmd_pub;   // 底盘控制消息发布者
-static Subscriber_t *chassis_feed_sub; // 底盘反馈信息订阅者
-#endif                                 // ONE_BOARD
 
-// 三个独立的结构体用于双板通信
-static Chassis_Ctrl_Cmd_1s chassis_cmd_1send;      // 发送给底盘的x, y速度控制信息
-static Chassis_Ctrl_Cmd_2s chassis_cmd_2send;      // 发送给底盘的z, offset_angle控制信息
-static Chassis_Ctrl_Cmd_3s chassis_cmd_3send;      // 发送给底盘控制模式信息
-static Chassis_Ctrl_Cmd_4s chassis_cmd_4send;      //chassis_cmd_4send 发送给底盘控制模式信息
-static Chassis_Ctrl_Cmd_s chassis_cmd_send;        // 完整的控制命令（用于单板模式）
+/* 底盘板 -> 云台板反馈 (0x311/0x315/0x316), Ozone 可直接查看 */
+Chassis_Fb_State_s g_chassis_fb_state;
+Chassis_Fb_Leg_s g_chassis_fb_leg;
+Chassis_Fb_Status_s g_chassis_fb_status;
 
-static Chassis_Upload_Data_s chassis_fetch_data;   // 从底盘应用接收的反馈信息信息,底盘功率枪口热量与底盘运动状态等
+/* 工作模式请求 (0 Depart / 1 Follow / 2 Gyro), 由操作手通道自行置位 */
+volatile uint8_t chassis_work_mode_req = 0U;
+/* 手动跳跃请求/使能 (13.8), 上升沿由底盘状态机消费 */
+volatile uint8_t chassis_jump_request = 0U;
+volatile uint8_t chassis_jump_enable = 0U;
+
+/* 发送前的暂存 (不是 CAN 包; 打包时再拆成 8 字节协议包) */
+typedef struct { float vx, vy; } CmdStagingMotion;
+typedef struct { float wz; float offset_angle_deg; } CmdStagingHeading;
+typedef struct
+{
+    uint8_t chassis_mode, leg_mode, supercap_enable, ui_init_enable;
+    uint8_t friction_mode, peek_mode, leg_switch, reverse_flag;
+} CmdStagingMode;
+
+static CmdStagingMotion chassis_cmd_1send;
+static CmdStagingHeading chassis_cmd_2send;
+static CmdStagingMode chassis_cmd_3send;
+static Chassis_Ctrl_Cmd_s chassis_cmd_send;
+static Chassis_Ctrl_Motion_s chassis_tx_motion;
+static Chassis_Ctrl_Heading_s chassis_tx_heading;
+static Chassis_Ctrl_Aux_s chassis_tx_aux;
+static uint8_t chassis_tx_seq;
+
 
 static RC_ctrl_t *rc_data;              // 遥控器数据,初始化时返回
 static Vision_Recv_s *vision_recv_data; // 视觉接收数据指针,初始化时返回
@@ -80,55 +96,36 @@ void RobotCMDInit()
     shoot_cmd_pub = PubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
     shoot_feed_sub = SubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
 
-#ifdef ONE_BOARD // 双板兼容
-    chassis_cmd_pub = PubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
-    chassis_feed_sub = SubRegister("chassis_feed", sizeof(Chassis_Upload_Data_s));
-#endif // ONE_BOARDb
 
 #ifdef GIMBAL_BOARD
     // 初始化三个独立的CAN通信实例，每个实例负责发送一个结构体
     
-    // 第一个CAN实例：发送vx, vy
+    /* 0x312 MOTION */
     CANComm_Init_Config_s comm_conf1 = {
-        .can_config = {
-            .can_handle = &hcan1,
-            .tx_id = 0x312,  // 云台板发送ID（vx, vy）
-            .rx_id = 0x311,  // 接收底盘反馈（如果需要）
-        },
-        .target_struct_len = sizeof(Chassis_Ctrl_Cmd_1s),
+        .can_config = { .can_handle = &hcan1,
+                        .tx_id = CHASSIS_CAN_ID_G2C_MOTION,
+                        .rx_id = CHASSIS_CAN_ID_C2G_STATE },
+        .target_struct_len = sizeof(Chassis_Ctrl_Motion_s),
     };
     cmd_can_comm1 = CANCommInit(&comm_conf1);
-    
-    // 第二个CAN实例：发送wz, offset_angle
+
+    /* 0x313 HEADING/MODE */
     CANComm_Init_Config_s comm_conf2 = {
-        .can_config = {
-            .can_handle = &hcan1,
-            .tx_id = 0x313,  // 云台板发送ID（wz, offset_angle）
-            .rx_id = 0x315,  // 接收底盘反馈（如果需要）
-        },
-        .target_struct_len = sizeof(Chassis_Ctrl_Cmd_2s),
+        .can_config = { .can_handle = &hcan1,
+                        .tx_id = CHASSIS_CAN_ID_G2C_HEADING,
+                        .rx_id = CHASSIS_CAN_ID_C2G_LEG },
+        .target_struct_len = sizeof(Chassis_Ctrl_Heading_s),
     };
     cmd_can_comm2 = CANCommInit(&comm_conf2);
-    
-    // 第三个CAN实例：发送chassis_mode, friction_mode, bullet_speed, cap_power
+
+    /* 0x314 AUX */
     CANComm_Init_Config_s comm_conf3 = {
-        .can_config = {
-            .can_handle = &hcan1,
-            .tx_id = 0x314,  // 云台板发送ID（控制模式等）
-            .rx_id = 0x316,  // 接收底盘反馈（如果需要）
-        },
-        .target_struct_len = sizeof(Chassis_Ctrl_Cmd_3s),
+        .can_config = { .can_handle = &hcan1,
+                        .tx_id = CHASSIS_CAN_ID_G2C_AUX,
+                        .rx_id = CHASSIS_CAN_ID_C2G_STATUS },
+        .target_struct_len = sizeof(Chassis_Ctrl_Aux_s),
     };
     cmd_can_comm3 = CANCommInit(&comm_conf3);
-    CANComm_Init_Config_s comm_conf4 = {
-        .can_config = {
-            .can_handle = &hcan1,
-            .tx_id = 0x317,  // 云台板发送ID（控制模式等）
-            .rx_id = 0x319,  // 接收底盘反馈（如果需要）
-        },
-        .target_struct_len = sizeof(Chassis_Ctrl_Cmd_4s),
-    };
-    cmd_can_comm4 = CANCommInit(&comm_conf4);
 #endif // GIMBAL_BOARD
     
     gimbal_cmd_send.pitch = 0;
@@ -171,10 +168,10 @@ static void SplitChassisCommands()
     chassis_cmd_1send.vy = chassis_cmd_send.vy;
     
     chassis_cmd_2send.wz = chassis_cmd_send.wz;
-    chassis_cmd_2send.offset_angle = chassis_cmd_send.offset_angle;
+    chassis_cmd_2send.offset_angle_deg = chassis_cmd_send.offset_angle;
     
-    chassis_cmd_3send.chassis_mode = chassis_cmd_send.chassis_mode;
-    chassis_cmd_3send.friction_mode = shoot_cmd_send.friction_mode;
+    chassis_cmd_3send.chassis_mode = (uint8_t)chassis_cmd_send.chassis_mode;
+    chassis_cmd_3send.friction_mode = (uint8_t)shoot_cmd_send.friction_mode;
 }
 
 /**
@@ -424,10 +421,10 @@ static void MouseKeySet()
     switch (rc_data[TEMP].key_count[KEY_PRESS][Key_B] % 2) // 关节电机供电
     {
         case 0:
-            chassis_cmd_4send.leg_switch=0;
+            chassis_cmd_3send.leg_switch=0;
             break;
         default:
-            chassis_cmd_4send.leg_switch=1;
+            chassis_cmd_3send.leg_switch=1;
             break;
     }
     switch (rc_data[TEMP].key_count[KEY_PRESS][Key_G]%2) // ui初始化
@@ -465,18 +462,18 @@ static void MouseKeySet()
             switch(rc_data[TEMP].key_count[KEY_PRESS][Key_X] % 2) //底盘模式
             {
                 case 0:
-                    chassis_cmd_4send.chassis_mode_leg = CHASSIS_HANGOFF;
+                    chassis_cmd_3send.leg_mode = CHASSIS_HANGOFF;
                     chassis_cmd_3send.peek_mode = peek_none;
                     break;
                 case 1:
-                    chassis_cmd_4send.chassis_mode_leg = CHASSIS_HANG;
+                    chassis_cmd_3send.leg_mode = CHASSIS_HANG;
                     break;
                 default:
                     break;
             }
             break;
         case 1:
-            chassis_cmd_4send.chassis_mode_leg = CHASSIS_JUMP;
+            chassis_cmd_3send.leg_mode = CHASSIS_JUMP;
             break;
     }
     switch (rc_data[TEMP].mouse.press_r) // 右键设置自瞄
@@ -596,28 +593,85 @@ static void EmergencyHandler()
 #endif // DEBUG
 }
 
+static int16_t sat_i16(float v)
+{
+    if (v > 32767.0f) return 32767;
+    if (v < -32768.0f) return -32768;
+    return (int16_t)v;
+}
+
+/* 暂存 -> 0x312 运动包 */
+static void BuildMotionPacket(void)
+{
+    chassis_tx_motion.vx_mmps = sat_i16(chassis_cmd_1send.vx * (1.0f / 6.0f));
+    chassis_tx_motion.vy_mmps = sat_i16(chassis_cmd_1send.vy * (1.0f / 6.0f));
+    chassis_tx_motion.wz_mrads = sat_i16(chassis_cmd_2send.wz * 1000.0f);
+    chassis_tx_motion.flags = 0U;
+    if (chassis_cmd_send.chassis_mode == CHASSIS_ZERO_FORCE)
+        chassis_tx_motion.flags |= CHASSIS_MOTION_ESTOP | CHASSIS_MOTION_ZERO_FORCE;
+    if (chassis_jump_request)
+        chassis_tx_motion.flags |= CHASSIS_MOTION_JUMP_REQ;
+    if (chassis_jump_enable)
+        chassis_tx_motion.flags |= CHASSIS_MOTION_JUMP_EN;
+    chassis_tx_motion.seq = chassis_tx_seq++;
+}
+
+/* 暂存 -> 0x313 航向/模式包 */
+static void BuildHeadingPacket(void)
+{
+    chassis_tx_heading.yaw_rel_cdeg = sat_i16(chassis_cmd_2send.offset_angle_deg * 100.0f);
+    chassis_tx_heading.work_mode = chassis_work_mode_req;
+    chassis_tx_heading.chassis_mode = chassis_cmd_3send.chassis_mode;
+    chassis_tx_heading.leg_mode = chassis_cmd_3send.leg_mode;
+    chassis_tx_heading.flags = 0U;
+    if (chassis_cmd_3send.supercap_enable)
+        chassis_tx_heading.flags |= CHASSIS_HEADING_SUPERCAP;
+    if (chassis_cmd_3send.ui_init_enable)
+        chassis_tx_heading.flags |= CHASSIS_HEADING_UI_INIT;
+    if (chassis_cmd_3send.leg_switch)
+        chassis_tx_heading.flags |= CHASSIS_HEADING_LEG_SWITCH;
+    if (chassis_cmd_3send.reverse_flag)
+        chassis_tx_heading.flags |= CHASSIS_HEADING_REVERSE;
+    chassis_tx_heading.reserved = 0U;
+}
+
+/* 暂存 -> 0x314 辅助包 */
+static void BuildAuxPacket(void)
+{
+    float h = hang_height * 1000.0f;
+    if (h < 0.0f) h = 0.0f;
+    if (h > 65535.0f) h = 65535.0f;
+    chassis_tx_aux.friction_mode = chassis_cmd_3send.friction_mode;
+    chassis_tx_aux.peek_mode = chassis_cmd_3send.peek_mode;
+    chassis_tx_aux.bullet_speed = (uint8_t)shoot_cmd_send.bullet_speed;
+    chassis_tx_aux.reserved = 0U;
+    chassis_tx_aux.power_limit_w = chassis_cmd_send.chassis_power_limit;
+    chassis_tx_aux.hang_height_mm = (uint16_t)(h + 0.5f);
+}
+
 void chassisCANSendCommands()
-{   
-    #ifdef GIMBAL_BOARD
-    // 1. 首先拆分控制命令
+{
+#ifdef GIMBAL_BOARD
+    static uint8_t div;
+    /* 运动包 0x312/0x313: 200 Hz (电机任务 1 kHz 的 1/5) */
+    if (++div < 5U)
+        return;
+    div = 0U;
     SplitChassisCommands();
-    
-    // 2. 通过两个独立的CAN实例发送两个结构体
-    CANCommSend(cmd_can_comm1, (void *)&chassis_cmd_1send, CAN_DATA_MIXED);
-    CANCommSend(cmd_can_comm2, (void *)&chassis_cmd_2send, CAN_DATA_MIXED);
-    #endif
+    BuildMotionPacket();
+    CANCommSend(cmd_can_comm1, (void *)&chassis_tx_motion, CAN_DATA_MIXED);
+#endif
 }
 uint8_t rc_flag=0;
 /* 机器人核心控制任务,200Hz频率运行(必须高于视觉发送频率) */
 void RobotCMDTask()
 {
     // 从其他应用获取回传数据
-#ifdef ONE_BOARD
-    SubGetMessage(chassis_feed_sub, (void *)&chassis_fetch_data);
-#endif // ONE_BOARD
 #ifdef GIMBAL_BOARD
-    // 注意：双板模式下，云台板可能不需要接收底盘反馈，或者通过CAN接收
-    // 如果需要接收，可以在这里添加CANCommGet逻辑
+    /* 底盘反馈 (0x311/0x315/0x316/0x319) */
+    CANCommGet(cmd_can_comm1, CAN_DATA_MIXED, &g_chassis_fb_state);
+    CANCommGet(cmd_can_comm2, CAN_DATA_MIXED, &g_chassis_fb_leg);
+    CANCommGet(cmd_can_comm3, CAN_DATA_MIXED, &g_chassis_fb_status);
 #endif // GIMBAL_BOARD
     SubGetMessage(shoot_feed_sub, &shoot_fetch_data);
     SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data);
@@ -656,17 +710,20 @@ void RobotCMDTask()
 
     // 推送消息,双板通信,视觉通信等
     // 其他应用所需的控制数据在remotecontrolsetmode和mousekeysetmode中完成设置
-#ifdef ONE_BOARD
-    // 单板模式：发布完整的控制命令
-    PubPushMessage(chassis_cmd_pub, (void *)&chassis_cmd_send);
-#endif // ONE_BOARD
-    
 #ifdef GIMBAL_BOARD
-    // 双板模式：将完整的控制命令拆分为三个独立的结构体，并通过CAN发送
-    CANCommSend(cmd_can_comm3, (void *)&chassis_cmd_3send, CAN_DATA_MIXED);
-    chassis_cmd_4send.hang_height=hang_height;
-    chassis_cmd_4send.reverse_flag=reverse_flag;
-    CANCommSend(cmd_can_comm4, (void *)&chassis_cmd_4send, CAN_DATA_MIXED);
+    /* 模式包 0x314/0x317: 50 Hz (本任务 200 Hz 的 1/4) */
+    {
+        static uint8_t div;
+        if (++div >= 4U)
+        {
+            div = 0U;
+            chassis_cmd_3send.reverse_flag = reverse_flag;
+            BuildHeadingPacket();
+            BuildAuxPacket();
+            CANCommSend(cmd_can_comm2, (void *)&chassis_tx_heading, CAN_DATA_MIXED);
+            CANCommSend(cmd_can_comm3, (void *)&chassis_tx_aux, CAN_DATA_MIXED);
+        }
+    }
 #endif // GIMBAL_BOARD
     
     // 发送给其他应用的控制消息

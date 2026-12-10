@@ -28,8 +28,8 @@
 #define CFG_BODY_COM_OFFSET_LC   0.0f     /* 机体质心偏移距离 l_c, m */
 #define CFG_BODY_COM_ANGLE_PHIC  0.0f     /* 机体质心偏移角度 φ_c, rad */
 
-/* 虚拟腿长工作范围 (模型拟合/控制下限为 0.125 m) */
-#define CFG_LEG_LEN_MIN          0.125f
+/* 虚拟腿长工作范围，与 LEG_KIN_LEN_MIN/MAX 和调度表端点一致。 */
+#define CFG_LEG_LEN_MIN          0.100f
 #define CFG_LEG_LEN_MAX          0.330f  /* 正常运动范围上限 */
 
 /* ======================== 质量与惯量 (TODO) ======================== */
@@ -92,7 +92,10 @@
 #define CFG_TIMEOUT_FLIGHT_MS    1300U
 #define CFG_TIMEOUT_JUMP_MS      2000U
 #define CFG_TIMEOUT_STEP_MS      3000U
-#define CFG_TIMEOUT_RECOVERY_MS  12000U
+/* 0 = 不设 FSM 级超时: Recovery 与起身共用同一段流程, 上电后可能长时间
+ * 等待 B,1。超时由 FsmRecovery 内部按 STANDUP_TIMEOUT_MS (arm 后才计时)
+ * 管理, 超时置 chassis_hard_stop。 */
+#define CFG_TIMEOUT_RECOVERY_MS  0U
 
 /* ======================== 功率 (文档 12) ======================== */
 #define CFG_POWER_MIN_RATIO      0.7f     /* P_min = 0.7 * 裁判上限 */

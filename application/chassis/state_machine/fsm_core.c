@@ -50,6 +50,7 @@ void FsmCore_Init(FsmCore_t *fsm)
     FsmFlight_Enter(&fsm->flight, 0);
     FsmStep_Enter(&fsm->step, 0, CHASSIS_STEP_ONESTEP);
     fsm->estop = 0U;
+    fsm->recovery_request = 0U;
     fsm->mode = CHASSIS_MODE_DEAD;
     fsm->mode_time = 0.0f;
     fsm->initialized = 1U;
@@ -65,16 +66,36 @@ void FsmCore_RequestEstop(FsmCore_t *fsm, uint8_t estop)
         fsm->overtime = 0U;
 }
 
+void FsmCore_RequestRecovery(FsmCore_t *fsm)
+{
+    if (fsm == 0)
+        return;
+    fsm->recovery_request = 1U;
+}
+
 ChassisMode_e FsmCore_Mode(const FsmCore_t *fsm)
 {
     return (fsm != 0 && fsm->initialized) ? fsm->mode : CHASSIS_MODE_DEAD;
 }
 
+void FsmCore_SetControlEnabled(FsmCore_t *fsm, uint8_t enabled,
+                               uint32_t tick, uint32_t now_ms)
+{
+    if (fsm == 0) return;
+    fsm->recovery.io.armed = fsm->mature.io.armed =
+        fsm->flight.io.armed = fsm->step.io.armed = enabled ? 1U : 0U;
+    fsm->recovery.io.tick = fsm->mature.io.tick =
+        fsm->flight.io.tick = fsm->step.io.tick = tick;
+    fsm->recovery.io.now_ms = now_ms;
+}
+
 void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
-                  const ChassisDetect_t *detect, uint8_t healthy, float dt)
+                  const ChassisDetect_t *detect, uint8_t healthy, float dt,
+                  uint32_t now_ms)
 {
     ChassisMode_e mode, target;
     uint8_t forced, done = 0;
+    uint8_t abnormal = 0U;
 
     if (fsm == 0 || ctx == 0 || detect == 0)
         return;
@@ -85,7 +106,7 @@ void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
 
     mode = ctx->mode;
 
-    /* 特殊动作硬超时 (PDF 11.5), 超时锁存后强制失能, 直到操作手急停确认 */
+    /* ---- 13.1(3): 特殊动作硬超时 (PDF 11.5) ---- */
     {
         uint32_t limit_ms = 0U;
         switch (mode)
@@ -100,25 +121,65 @@ void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
             fsm->overtime = 1U;
     }
 
-    forced = (fsm->estop || fsm->overtime ||
-              detect->fault == FAULT_DEAD ||
-              detect->fault == FAULT_DANGEROUS ||
-              detect->fault == FAULT_OVER_TURN) ? 1U : 0U;
-
-    /* 第一层: 电源状态 */
-    target = FsmPower_Step(&fsm->power, healthy, forced, dt, mode);
-
-    if (forced)
+    /* ---- 13.3 事件生成: 异常锁定 ---- */
+    abnormal = (fsm->overtime ||
+                detect->fault == FAULT_DEAD ||
+                detect->fault == FAULT_DANGEROUS ||
+                detect->fault == FAULT_OVER_TURN) ? 1U : 0U;
+    if (abnormal)
     {
+        fsm->abnormal_lock = 1U;
+        fsm->abnormal_time = 0.0f;
+    }
+    else if (fsm->abnormal_lock)
+    {
+        /* 锁定必须保持 50 ms 才允许解除 (文档 13.3) */
+        fsm->abnormal_time += dt;
+        if (fsm->abnormal_time >= 0.050f)
+        {
+            fsm->abnormal_lock = 0U;
+            fsm->abnormal_time = 0.0f;
+        }
+    }
+    fsm->events.abnormal = fsm->abnormal_lock;
+    /* 动作事件只在 Mature 下生成 (文档 13.3); 特种动作只能从 Mature 进入。
+     * 台架老测法 (CHASSIS_FSM_SPECIAL_ACTIONS=0) 不生成, 状态机只做
+     * 电源/急停/异常, 起身由 chassis.c 旧布局直接调度。 */
+#if CHASSIS_FSM_SPECIAL_ACTIONS
+    fsm->events.need_jump = (mode == CHASSIS_MODE_MATURE && detect->need_jump &&
+                             detect->jump_allowed) ? 1U : 0U;
+    fsm->events.need_flight = (mode == CHASSIS_MODE_MATURE && detect->need_flight) ? 1U : 0U;
+    fsm->events.need_step = (mode == CHASSIS_MODE_MATURE && detect->need_step &&
+                             detect->step_allowed) ? 1U : 0U;
+#else
+    fsm->events.need_jump = 0U;
+    fsm->events.need_flight = 0U;
+    fsm->events.need_step = 0U;
+#endif
+
+    forced = (fsm->estop || fsm->events.abnormal) ? 1U : 0U;
+
+    /* ---- 13.2 第一层: 电源状态 ---- */
+    target = FsmPower_Step(&fsm->power, healthy, forced, dt, now_ms, mode);
+
+    /* ---- 13.4/13.5 第二层: 仲裁与转移合法性 ---- */
+    if (fsm->estop || fsm->events.abnormal || target == CHASSIS_MODE_DEAD)
+    {
+        /* Highest / Level1: 强制打断权, 任何模式、任何子阶段;
+         * 电源层因不健康返回 Dead 时也必须生效, 不能被下层仲裁覆盖 */
         target = CHASSIS_MODE_DEAD;
     }
     else if (mode == CHASSIS_MODE_DEAD || mode == CHASSIS_MODE_RESURRECTION)
     {
-        /* 由电源层决定 */
+#if CHASSIS_STANDUP_IN_RECOVERY
+        /* 13.5(4): Dead -> Mature 必须经过 Recovery */
+        if (target == CHASSIS_MODE_MATURE)
+            target = CHASSIS_MODE_RECOVERY;
+#endif
     }
     else if (is_atomic(mode))
     {
-        /* 原子动作锁: 只允许自身 Return 或强制打断 */
+        /* 原子动作锁: 只允许自身 Return 或强制打断 (已在上面的分支处理) */
         switch (mode)
         {
         case CHASSIS_MODE_RECOVERY:
@@ -140,17 +201,32 @@ void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
     }
     else
     {
-        /* Mature 下的优先级仲裁: Jump > Flight > Step > 手动 */
+        /* Lowest 层之前: 动作优先级 Jump > Flight > Step, 最后才是操作手请求 */
         target = CHASSIS_MODE_MATURE;
-        if (detect->need_jump && detect->jump_allowed)
+        /* A finite fallen posture needs ground recovery, even if one wheel
+         * simultaneously reports airborne. Hard faults/estop/health have
+         * already won arbitration above. */
+#if CHASSIS_FSM_SPECIAL_ACTIONS
+        if (detect->fault == FAULT_FALLEN)
+            target = CHASSIS_MODE_RECOVERY;
+        else
+#endif
+        if (fsm->events.need_jump)
             target = CHASSIS_MODE_JUMP;
-        else if (detect->need_flight)
+        else if (fsm->events.need_flight)
             target = CHASSIS_MODE_FLIGHT;
-        else if (detect->need_step && detect->step_allowed)
+        else if (fsm->events.need_step)
             target = CHASSIS_MODE_STEP;
+#if CHASSIS_STANDUP_IN_RECOVERY
+        else if (fsm->recovery_request)
+            target = CHASSIS_MODE_RECOVERY;
+#endif
     }
 
-    /* 状态转移 */
+    /* 恢复请求只在一个调度周期内有效 (操作手每拍重新请求) */
+    fsm->recovery_request = 0U;
+
+    /* ---- 13.5 状态转移 + 退出清理 ---- */
     if (target != mode)
     {
         ctx->last_last_mode = ctx->last_mode;
@@ -159,6 +235,9 @@ void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
         fsm->mode = target;
         fsm->mode_time = 0.0f;
         enter_mode(fsm, ctx, detect, target);
+        /* 进入 MATURE 的同一拍也推进平衡步 (交接完成沿不丢 1 ms 输出) */
+        if (target == CHASSIS_MODE_MATURE)
+            FsmMature_Step(&fsm->mature, ctx, detect, dt);
     }
     else
     {
@@ -166,5 +245,4 @@ void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
         if (mode == CHASSIS_MODE_MATURE)
             FsmMature_Step(&fsm->mature, ctx, detect, dt);
     }
-
 }

@@ -57,8 +57,9 @@ static void SuperCapStatusCallback(CANInstance *_instance)
     sc->CAN_SuperCapRXData.SuperCapReady =
         (sc->CAN_SuperCapRXData.SuperCapState == SUPERCAP_STATE_CLOSED_LOOP) ? READY : UNREADY;
 
-    sc->CAN_SuperCapRXData.LastStatusTick = HAL_GetTick();
     sc->LastCapTick = HAL_GetTick();
+    sc->CAN_SuperCapRXData.LastStatusTick = sc->LastCapTick;
+    sc->StatusReceived = 1U;
 }
 
 /**
@@ -90,21 +91,35 @@ static void SuperCapPowerCallback(CANInstance *_instance)
   */
 uint8_t get_supercap_online_state(void)
 {
+    uint32_t energy_elapsed;
+
     if (SuperCap == NULL)
         return 0;
 
     SuperCap->NowCapTick = HAL_GetTick();
     SuperCap->DeltaCapTick = SuperCap->NowCapTick - SuperCap->LastCapTick;
+    energy_elapsed = SuperCap->NowCapTick - SuperCap->EnergyUpdateTick;
+    SuperCap->EnergyUpdateTick = SuperCap->NowCapTick;
 
-    if (SuperCap->CAN_SuperCapRXData.SuperCapReady == READY)
+    if (SuperCap->StatusReceived && SuperCap->DeltaCapTick <= 1000U &&
+        SuperCap->CAN_SuperCapRXData.SuperCapReady == READY)
     {
         float energy_j = SuperCap->CAN_SuperCapRXData.BasePowerW *
-                         (float)SuperCap->DeltaCapTick * 0.001f;
+                         (float)energy_elapsed * 0.001f +
+                         SuperCap->chassis_energy_fraction_j;
         if (energy_j > 0.0f)
-            SuperCap->chassis_energy_in_gamming += (uint32_t)energy_j;
+        {
+            uint32_t whole_j = (uint32_t)energy_j;
+            SuperCap->chassis_energy_in_gamming += whole_j;
+            SuperCap->chassis_energy_fraction_j = energy_j - (float)whole_j;
+        }
+        else
+        {
+            SuperCap->chassis_energy_fraction_j = 0.0f;
+        }
     }
 
-    return (SuperCap->DeltaCapTick > 1000U) ? 0U : 1U;
+    return (SuperCap->StatusReceived && SuperCap->DeltaCapTick <= 1000U) ? 1U : 0U;
 }
 
 /**
@@ -198,6 +213,7 @@ SuperCap_s *SuperCapInit(FDCAN_HandleTypeDef *can_handle)
     if (SuperCap == NULL)
         return NULL;
     memset(SuperCap, 0, sizeof(SuperCap_s));
+    SuperCap->EnergyUpdateTick = HAL_GetTick();
 
     /* 0x2C7 状态帧; 发送走 0x2C8 */
     memset(&status_cfg, 0, sizeof(status_cfg));

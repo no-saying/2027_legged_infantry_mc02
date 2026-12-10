@@ -13,6 +13,15 @@
 #include "fsm_flight.h"
 #include "fsm_step.h"
 
+/* 第二层事件层输出 (文档 13.3) */
+typedef struct
+{
+    uint8_t abnormal;    /* 异常锁定 (Dangerous/Dead/OverTurn/超时) */
+    uint8_t need_flight; /* 仅 Mature 下更新 */
+    uint8_t need_jump;
+    uint8_t need_step;
+} FsmEvents_t;
+
 typedef struct
 {
     FsmPower_t power;
@@ -24,6 +33,10 @@ typedef struct
 
     uint8_t estop;
     uint8_t overtime; /* 特殊动作超时锁 (PDF 11.5), 需操作手急停确认清除 */
+    uint8_t abnormal_lock; /* 异常锁定, 恢复后保持 50 ms (文档 13.3) */
+    float abnormal_time;
+    FsmEvents_t events;
+    uint8_t recovery_request; /* 操作手请求进入 Recovery (起身/重新 arm) */
     ChassisMode_e mode;
     float mode_time;
     uint8_t initialized;
@@ -34,11 +47,21 @@ void FsmCore_Init(FsmCore_t *fsm);
 /* 急停请求 (遥控/键鼠) */
 void FsmCore_RequestEstop(FsmCore_t *fsm, uint8_t estop);
 
+/* 起身/恢复请求: 在 MATURE 仲裁时优先进入 CHASSIS_MODE_RECOVERY。
+ * 硬件上下文由 FsmRecovery_Bind 预先绑定, 这里只置请求位。 */
+void FsmCore_RequestRecovery(FsmCore_t *fsm);
+
+/* 电机总许可与当前模式无关，避免进入 Flight/Step 后反向撤销许可。 */
+void FsmCore_SetControlEnabled(FsmCore_t *fsm, uint8_t enabled,
+                               uint32_t tick, uint32_t now_ms);
+
 /**
  * @param healthy 电源/传感器/电机基本正常, 允许 Resurrection
+ * @param now_ms  真实毫秒时基 (HAL_GetTick), 电源层用它计时
  */
 void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
-                  const ChassisDetect_t *detect, uint8_t healthy, float dt);
+                  const ChassisDetect_t *detect, uint8_t healthy, float dt,
+                  uint32_t now_ms);
 
 ChassisMode_e FsmCore_Mode(const FsmCore_t *fsm);
 

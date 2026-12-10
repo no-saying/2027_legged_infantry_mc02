@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="urdf总装.SLDASM">
+  <compiler angle="radian" meshdir="../meshes" balanceinertia="false" />
+  <option timestep="0.002" gravity="0 0 0" integrator="implicitfast" />
+  <default>
+    <joint damping="0.01" />
+    <geom contype="1" conaffinity="1" group="0" density="0" />
+  </default>
+  <asset>
+    <mesh name="mesh_0" file="base_link.STL" />
+    <mesh name="mesh_1" file="thigh_L.STL" />
+    <mesh name="mesh_2" file="shin_L.STL" />
+    <mesh name="mesh_3" file="wheel_L.STL" />
+    <mesh name="mesh_4" file="rocker_L1.STL" />
+    <mesh name="mesh_5" file="coupler_L1  .STL" />
+    <mesh name="mesh_6" file="rocker_L2.STL" />
+    <mesh name="mesh_7" file="coupler_L2 .STL" />
+    <mesh name="mesh_8" file="thigh_R.STL" />
+    <mesh name="mesh_9" file="shin_R.STL" />
+    <mesh name="mesh_10" file="wheel_R.STL" />
+    <mesh name="mesh_11" file="rocker_R1.STL" />
+    <mesh name="mesh_12" file="coupler_R1.STL" />
+    <mesh name="mesh_13" file="rocker_R2.STL" />
+    <mesh name="mesh_14" file="coupler_R2.STL" />
+  </asset>
+  <worldbody>
+    <body name="base_link">
+      <inertial mass="13.481" fullinertia="0.033486 0.022722 0.040247 7.0127e-06 -1.625e-09 3.0257e-06" pos="0.0019581 0.012798 -0.031626" />
+      <geom type="mesh" mesh="mesh_0" pos="0 0 0" quat="1 0 0 0" rgba="0.89804 0.91765 0.92941 1" />
+      <body name="thigh_R" pos="0.1897 0 0" quat="0.540190549234 0.456281009663 -0.540193901261 -0.456281009663">
+        <inertial mass="0.13732" fullinertia="5.8264e-05 0.00072648 0.00077946 -6.9234e-07 1.0596e-06 -1.5295e-07" pos="0.097433 -0.00028697 0.0072372" />
+        <geom type="mesh" mesh="mesh_1" pos="0 0 0" quat="1 0 0 0" rgba="0.79216 0.81961 0.93333 1" />
+        <joint name="thigh_R" type="hinge" axis="0 0 1" limited="false" />
+        <body name="shin_R" pos="0.21 0 -0.017" quat="0.211829269366 0 0 -0.977306687095">
+          <inertial mass="0.34579" fullinertia="0.00011262 0.0028625 0.0029561 -0.00011843 -1.7421e-06 3.9285e-07" pos="0.084358 -0.0026776 0.009421" />
+          <geom type="mesh" mesh="mesh_2" pos="0 0 0" quat="1 0 0 0" rgba="1 1 1 1" />
+          <joint name="knee_R" type="hinge" axis="0 0 1" limited="false" />
+          <body name="wheel_R" pos="0.25 0 0" quat="1.34924357313e-11 -3.67320510332e-06 -0.999999999987 3.67320510332e-06">
+            <inertial mass="0.748788390983331" fullinertia="0.00102056467531 0.00102056467531 0.00193682511872 -1.02999206386e-18 2.54363860536e-19 1.93885703163e-19" pos="-7.6327832943e-17 0 0.0140878836196" />
+            <geom type="mesh" mesh="mesh_3" pos="0 0 0" quat="1 0 0 0" rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
+            <joint name="wheel_R" type="hinge" axis="0 0 1" limited="false" />
+          </body>
+        </body>
+        <body name="rocker_R1" pos="0 0 -0.012" quat="0.231039862732 0 0 -0.972944285059">
+          <inertial mass="0.0683908851440408" fullinertia="1.30735658337e-05 9.66592609379e-05 0.000108743357707 4.35374934889e-19 3.26246823957e-07 -3.1499037726e-21" pos="0.0355336693872 -2.60208521397e-16 0.00513424805757" />
+          <geom type="mesh" mesh="mesh_4" pos="0 0 0" quat="1 0 0 0" rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
+          <joint name="rocker_R1_joint" type="hinge" axis="0 0 1" limited="false" />
+          <body name="coupler_R1  " pos="0.1 0 0" quat="0.231039862732 0 0 0.972944285059">
+            <inertial mass="0.0398131695306767" fullinertia="3.66802110911e-06 3.31227888992e-05 3.20412183877e-05 -3.81694221856e-19 -4.31083502586e-21 -4.50672516153e-22" pos="0.032 2.22044604925e-16 0.0198118323916" />
+            <geom type="mesh" mesh="mesh_5" pos="0 0 0" quat="1 0 0 0" rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
+            <joint name="coupler_R1_join" type="hinge" pos="3.4305354066e-09 3.6991946901e-09 0.0170000010082" axis="1.01428483025e-07 -4.96119113719e-08 -1" limited="false" />
+          </body>
+        </body>
+        <body name="rocker_R2" pos="0.064 0 -0.012" quat="0.972942590265 0 0 0.231046999655">
+          <inertial mass="0.0816265728145266" fullinertia="2.68418803159e-05 0.000222923597236 0.000244685696151 -5.41350127669e-05 -3.17992459532e-06 -8.3617659102e-07" pos="-0.00851218537877 0.00291736649809 0.00610182739556" />
+          <geom type="mesh" mesh="mesh_6" pos="0 0 0" quat="1 0 0 0" rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
+          <joint name="rocker_R2_joint" type="hinge" axis="0 0 1" limited="false" />
+          <body name="coupler_R2 " pos="0.0649315977037 0.0295446715947 0" quat="0.840879013624 0 0 -0.541223137391">
+            <inertial mass="0.0505451449728334" fullinertia="5.58143528204e-05 8.44395895236e-05 0.000139597164083 -6.52761364718e-05 -1.182966265e-21 -1.04612872002e-21" pos="0.0568785423705 0.0457584027017 0.023" />
+            <geom type="mesh" mesh="mesh_7" pos="0 0 0" quat="1 0 0 0" rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
+            <joint name="coupler_R2_joint" type="hinge" pos="-0.00078952215773 -0.00278814739992 0.0114999999507" axis="7.14946474288e-09 2.09257634085e-07 -1" limited="false" />
+          </body>
+        </body>
+      </body>
+      <body name="thigh_L" pos="-0.2017 0 0" quat="0.540192919264 0.456280188018 -0.540192919264 -0.456280188018">
+        <inertial mass="0.13732" fullinertia="5.8264e-05 0.00072648 0.00077946 -6.9234e-07 1.0596e-06 -1.5295e-07" pos="0.097433 -0.00028697 0.0072372" />
+        <geom type="mesh" mesh="mesh_8" pos="0 0 0" quat="1 0 0 0" rgba="1 1 1 1" />
+        <joint name="thigh_L" type="hinge" axis="0 0 1" limited="false" />
+        <body name="shin_L" pos="0.21 0 0" quat="0.2118512506 0 0 -0.977301922447">
+          <inertial mass="0.345789633731863" fullinertia="0.000112617200079 0.00286245750363 0.00295609228103 -0.00011843193095 1.74214600429e-06 -3.92847932919e-07" pos="0.0843579479507 -0.00267759585031 -0.00442103520964" />
+          <geom type="mesh" mesh="mesh_9" pos="0 0 0" quat="1 0 0 0" rgba="1 1 1 1" />
+          <joint name="knee_L" type="hinge" axis="0 0 1" limited="false" />
+          <body name="wheel_L" pos="0.25 0 0" quat="2.60998427198e-30 1.61554457443e-15 -1 -1.61554457443e-15">
+            <inertial mass="0.748788390983332" fullinertia="0.00102056467531 0.00102056467531 0.00193682511872 -5.42101086243e-19 -2.97079188498e-19 -1.76619849241e-19" pos="-3.46944695195e-17 0 -0.0190878836196" />
+            <geom type="mesh" mesh="mesh_10" pos="0 0 0" quat="1 0 0 0" rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
+            <joint name="wheel_L" type="hinge" axis="0 0 1" limited="false" />
+          </body>
+        </body>
+        <body name="rocker_L1" pos="0 0 0" quat="0.231046999655 0 0 -0.972942590265">
+          <inertial mass="0.0683908851440409" fullinertia="1.30735658337e-05 9.66592609379e-05 0.000108743357707 4.61632956254e-19 -3.26246823957e-07 4.44692297309e-21" pos="0.0355336693872 -2.60208521397e-16 -0.00513424805757" />
+          <geom type="mesh" mesh="mesh_11" pos="0 0 0" quat="1 0 0 0" rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
+          <joint name="rocker_L1_joint " type="hinge" axis="0 0 1" limited="false" />
+          <body name="coupler_L1" pos="0.1 0 0" quat="0.85134920351 0 0 0.524599403053">
+            <inertial mass="0.0398131695306767" fullinertia="3.31227888992e-05 3.66802110911e-06 3.20412183877e-05 3.8746463381e-19 -7.71604525651e-22 2.34530385812e-21" pos="-2.28983498829e-16 0.032 -0.0198118323916" />
+            <geom type="mesh" mesh="mesh_12" pos="0 0 0" quat="1 0 0 0" rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
+            <joint name="coupler_L1_joint" type="hinge" pos="0.00264016977517 0.00123047617923 0.0005" axis="-3.44169137634e-15 3.49720252757e-15 1" limited="false" />
+          </body>
+        </body>
+        <body name="rocker_L2" pos="0.064 0 0" quat="0.524599403053 0 0 0.85134920351">
+          <inertial mass="0.0816265728145266" fullinertia="0.000222923597236 2.68418803159e-05 0.000244685696151 5.41350127669e-05 8.3617659102e-07 -3.17992459532e-06" pos="0.00291736649809 0.00851218537877 -0.00610182739556" />
+          <geom type="mesh" mesh="mesh_13" pos="0 0 0" quat="1 0 0 0" rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
+          <joint name="rocker_L2_joint" type="hinge" axis="0 0 1" limited="false" />
+          <body name="coupler_L2" pos="0.0295446715947 -0.0649315977037 0" quat="0.211888702106 0 0 -0.977293803275">
+            <inertial mass="0.0505451449728334" fullinertia="5.58143528204e-05 8.44395895236e-05 0.000139597164083 -6.52761364718e-05 -8.37565592675e-22 -6.60302666534e-22" pos="0.0568785423705 0.0457584027017 -0.023" />
+            <geom type="mesh" mesh="mesh_14" pos="0 0 0" quat="1 0 0 0" rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
+            <joint name="coupler_L2_joint" type="hinge" pos="-0.00078952026861 -0.00278814605022 -0.0115" axis="4.4408920985e-16 4.77395900589e-15 1" limited="false" />
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <equality>
+    <connect name="coupler_R2_to_shin_R_axis" body1="coupler_R2 " body2="shin_R" anchor="0.113758688537 0.0915168043806 0.011499997525" solref="0.004 1" solimp="0.99 0.999 0.001" />
+    <connect name="rocker_R2_to_coupler_R1_axis" body1="rocker_R2" body2="coupler_R1  " anchor="-0.0999999985868 7.32854126655e-07 0.00349999923429" solref="0.004 1" solimp="0.99 0.999 0.001" />
+    <connect name="coupler_L1_to_rocker_L2_axis" body1="coupler_L1" body2="rocker_L2" anchor="-8.10992965491e-10 0.0639999951669 0.0015" solref="0.004 1" solimp="0.99 0.999 0.001" />
+    <connect name="shin_L_to_coupler_L2_axis" body1="shin_L" body2="coupler_L2" anchor="-0.0637184186921 -0.0320774581952 -0.0065" solref="0.004 1" solimp="0.99 0.999 0.001" />
+  </equality>
+  <contact>
+    <exclude body1="base_link" body2="thigh_R" />
+    <exclude body1="base_link" body2="shin_R" />
+    <exclude body1="base_link" body2="wheel_R" />
+    <exclude body1="base_link" body2="rocker_R1" />
+    <exclude body1="base_link" body2="coupler_R1  " />
+    <exclude body1="base_link" body2="rocker_R2" />
+    <exclude body1="base_link" body2="coupler_R2 " />
+    <exclude body1="base_link" body2="thigh_L" />
+    <exclude body1="base_link" body2="shin_L" />
+    <exclude body1="base_link" body2="wheel_L" />
+    <exclude body1="base_link" body2="rocker_L1" />
+    <exclude body1="base_link" body2="coupler_L1" />
+    <exclude body1="base_link" body2="rocker_L2" />
+    <exclude body1="base_link" body2="coupler_L2" />
+    <exclude body1="coupler_R1  " body2="rocker_R2" />
+    <exclude body1="coupler_R1  " body2="wheel_R" />
+    <exclude body1="coupler_R2 " body2="shin_R" />
+    <exclude body1="rocker_R1" body2="rocker_R2" />
+    <exclude body1="rocker_R2" body2="shin_R" />
+    <exclude body1="rocker_R2" body2="wheel_R" />
+    <exclude body1="coupler_L1" body2="rocker_L2" />
+    <exclude body1="coupler_L1" body2="wheel_L" />
+    <exclude body1="coupler_L2" body2="shin_L" />
+    <exclude body1="rocker_L1" body2="rocker_L2" />
+    <exclude body1="rocker_L2" body2="shin_L" />
+    <exclude body1="rocker_L2" body2="wheel_L" />
+  </contact>
+  <actuator>
+    <motor name="thigh_R_motor" joint="thigh_R" gear="1" />
+    <motor name="wheel_R_motor" joint="wheel_R" gear="-1" />
+    <motor name="rocker_R1_joint_motor" joint="rocker_R1_joint" gear="1" />
+    <motor name="thigh_L_motor" joint="thigh_L" gear="1" />
+    <motor name="wheel_L_motor" joint="wheel_L" gear="-1" />
+    <motor name="rocker_L1_joint _motor" joint="rocker_L1_joint " gear="1" />
+  </actuator>
+</mujoco>

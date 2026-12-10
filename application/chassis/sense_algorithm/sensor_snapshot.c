@@ -17,20 +17,6 @@
 static SensorSnapshotConfig_t cfg;
 static uint8_t initialized;
 
-static void project_accel(IMUState_t *imu)
-{
-    float cp = cosf(imu->pitch);
-    float sp = sinf(imu->pitch);
-    float sr = sinf(imu->roll);
-    float cr = cosf(imu->roll);
-    float ax = imu->accel_b[0];
-    float ay = imu->accel_b[1];
-    float az = imu->accel_b[2];
-
-    imu->accel_n[0] = cp * ax + sp * sr * ay + sp * cr * az;
-    imu->accel_n[1] = cr * ay - sr * az;
-    imu->accel_n[2] = -sp * ax + cp * sr * ay + cp * cr * az - GRAVITY;
-}
 
 void SensorSnapshot_Init(const SensorSnapshotConfig_t *config)
 {

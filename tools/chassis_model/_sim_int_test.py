@@ -39,12 +39,13 @@ INT_LIMIT=2.0
 INT_HOLD=100   # 接入前需保持稳定的拍数 (1kHz)
 
 # 关节摩擦 (2026-11-30 辨识): (库仑 N·m, 粘性 N·m·s/rad)
-# 物理左腿 = MJCF-R 侧 (thigh_L / rocker_L1_joint), 物理右腿 = MJCF-L 侧
+# 旧版独立仿真快照; 以下键是 MJCF joint 名, 不是 STL 文件名或电机 ID。
+# 当前主仿真的侧别约定见 sim_balance.py / output_host.py。
 JOINT_FRICTION={
-    'thigh_L':         (1.454, 0.000),   # ID3 左后大腿
-    'rocker_L1_joint ': (1.623, 0.848),  # ID1 左前摇臂 (名字带尾空格)
-    'thigh_R':         (0.677, 1.406),   # ID4 右后大腿
-    'rocker_R1_joint': (0.000, 2.431),   # ID2 右前摇臂
+    'thigh_L':         (1.454, 0.000),   # 左侧大腿主动坐标
+    'rocker_L1_joint ': (1.623, 0.848),  # 左侧摇臂主动坐标 (名字带尾空格)
+    'thigh_R':         (0.677, 1.406),   # 右侧大腿主动坐标
+    'rocker_R1_joint': (0.000, 2.431),   # 右侧摇臂主动坐标
 }
 
 JOINT_LIMITS={

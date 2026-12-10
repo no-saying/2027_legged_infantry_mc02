@@ -22,6 +22,7 @@ Run:
 """
 import argparse
 import json
+import os
 import struct
 from pathlib import Path
 
@@ -31,17 +32,20 @@ from scipy.linalg import expm, solve_discrete_are
 from scipy.optimize import least_squares
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_MJCF = Path('/home/yeht/ZZU_LEG_CODE/model/mjcf/urdf总装_mujoco.xml')
+PACKAGED_MJCF = Path(__file__).resolve().parent/'assets'/'model'/'mjcf'/'urdf总装_mujoco.xml'
+DEFAULT_MJCF = Path(os.environ.get('ZZU_MODEL_ROOT',
+    str(PACKAGED_MJCF.parent.parent if PACKAGED_MJCF.is_file() else
+        Path('/home/yeht/ZZU_LEG_CODE/model'))))/'mjcf'/'urdf总装_mujoco.xml'
 
 ACTIVE = ('thigh_R', 'rocker_R1_joint', 'thigh_L', 'rocker_L1_joint ')
 PASSIVE = ('knee_R', 'coupler_R1_join', 'rocker_R2_joint', 'coupler_R2_joint',
            'knee_L', 'coupler_L1_joint', 'rocker_L2_joint', 'coupler_L2_joint')
 WHEELS = ('wheel_R', 'wheel_L')
-# IMPORTANT: the MJCF/Link names are mirrored relative to the real robot.
-#   MJCF *_L  == physical RIGHT leg   (motors 2/4, RF/RR)
-#   MJCF *_R  == physical LEFT  leg   (motors 1/3, LF/LR)
-# See ZZU_LEG_CODE/code/LINUXCODE/source/src/algorithms/slip_odometry.cpp.
-MJCF_SIDE = {'RIGHT': 'R', 'LEFT': 'L'}  # 已修正命名: MJCF L/R 与物理一致
+# Current generator convention labels MJCF R (+X) as RIGHT and L (-X) as LEFT.
+# STL filenames have the opposite suffix; do not use them to select a model group.
+# q_active is ordered as the R pair then the L pair. Physical side correspondence
+# is not independently established by this convention or by model self-tests.
+MJCF_SIDE = {'RIGHT': 'R', 'LEFT': 'L'}
 LEG_BODIES = {'RIGHT': [2, 3, 5, 6, 7, 8], 'LEFT': [9, 10, 12, 13, 14, 15]}
 
 # LQR weights (TODO: tune on hardware). State order:
@@ -57,6 +61,12 @@ def qmat(quat):
     mat = np.empty(9)
     mujoco.mju_quat2Mat(mat, np.asarray(quat, dtype=np.float64))
     return mat.reshape(3, 3)
+
+
+def body_inertia_world(model, data, body):
+    """body_iquat orients principal inertia axes, never the body's COM vector."""
+    rotation = data.xmat[body].reshape(3, 3) @ qmat(model.body_iquat[body])
+    return rotation @ np.diag(model.body_inertia[body]) @ rotation.T
 
 
 def build_kinematics(model, data):
@@ -98,8 +108,9 @@ def build_kinematics(model, data):
 
 def leg_stats(model, data, q, physical_side):
     mjcf_side = MJCF_SIDE[physical_side]
-    hip_joint = 'thigh_R' if mjcf_side == 'L' else 'thigh_L'
-    wheel_joint = 'wheel_R' if mjcf_side == 'L' else 'wheel_L'
+    # Use the generator's side-label-to-MJCF map above, independently of STL names.
+    hip_joint = 'thigh_L' if mjcf_side == 'L' else 'thigh_R'
+    wheel_joint = 'wheel_L' if mjcf_side == 'L' else 'wheel_R'
     jid = lambda name: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
     data.qpos[:] = q
     mujoco.mj_kinematics(model, data)
@@ -115,8 +126,7 @@ def leg_stats(model, data, q, physical_side):
     inertia_x = 0.0
     for body in ids:
         rot = data.xmat[body].reshape(3, 3)
-        inertial_rot = qmat(model.body_iquat[body])
-        inertia_world = inertial_rot @ np.diag(model.body_inertia[body]) @ inertial_rot.T
+        inertia_world = body_inertia_world(model, data, body)
         offset = data.xpos[body] + rot @ model.body_ipos[body] - com
         inertia_x += inertia_world[0, 0] + model.body_mass[body] * (
             offset[1] ** 2 + offset[2] ** 2)
@@ -129,7 +139,7 @@ def leg_stats(model, data, q, physical_side):
     lb = np.hypot(com_from_hip[1], com_from_hip[2])
     lw = np.hypot(com_from_wheel[1], com_from_wheel[2])
     q_front = float(data.qpos[model.jnt_qposadr[jid(hip_joint)]])
-    q_rear = float(data.qpos[model.jnt_qposadr[jid('rocker_R1_joint' if mjcf_side == 'L' else 'rocker_L1_joint ')]])
+    q_rear = float(data.qpos[model.jnt_qposadr[jid('rocker_L1_joint ' if mjcf_side == 'L' else 'rocker_R1_joint')]])
     return dict(l=float(length), theta=float(swing), lb=float(lb),
                 lw=float(lw), ileg=float(inertia_x), front=q_front, rear=q_rear,
                 side=physical_side, com=com, hip=hip, wheel=wheel)
@@ -293,7 +303,7 @@ def main():
     parser.add_argument('--mjcf', type=Path, default=DEFAULT_MJCF)
     parser.add_argument('--out', type=Path,
                         default=ROOT / 'application/chassis/model/model_generated.h')
-    parser.add_argument('--lmin', type=float, default=0.125)
+    parser.add_argument('--lmin', type=float, default=0.100)
     parser.add_argument('--lmax', type=float, default=0.330)
     parser.add_argument('--grid', type=int, default=9)
     parser.add_argument('--target-mass-kg', type=float, default=16.1,
@@ -316,9 +326,9 @@ def main():
                                @ wheel_rot.T @ wheel_axis) * mass_scale
 
     # ---- targeted sampling over the real operating range -------------------
-    # 正常运动腿长 0.167~0.330 m。左右腿的主动关节零位不对称(MJCF L/R 与
-    # 实物相反, 且 CAD 两侧零点不同), 因此分别对物理右(MJCF L)和
-    # 物理左(MJCF R)反解/拟合, 不做镜像假设。
+    # 两组主动关节零位不对称, 分别对生成器标作右侧(MJCF R)和左侧(MJCF L)
+    # 的关节组反解/拟合, 不做镜像假设。R/L 指 body/joint, 不是 STL 文件名；
+    # 该标签不构成实车物理侧别的独立验证。
     q_cal = close(np.array([3.83288538, 2.28721236, -2.45030296, 2.24642859]),
                   np.zeros(8))
     active_pair = {'RIGHT': (0, 1), 'LEFT': (2, 3)}
@@ -404,11 +414,12 @@ def main():
     m_leg = float(model.body_mass[LEG_BODIES['LEFT']].sum()) * mass_scale
     m_leg_r = float(model.body_mass[LEG_BODIES['RIGHT']].sum()) * mass_scale
     base_mass = float(model.body_mass[1]) * mass_scale
-    base_inertia = model.body_inertia[1] * mass_scale
-    base_com = model.body_ipos[1]
-    # physical frame: x forward = CAD Y, y left = -CAD X, z up = CAD Z
-    com_x = base_com[1]
-    com_z = base_com[2]
+    forward(q0)
+    base_inertia = body_inertia_world(model, data, 1) * mass_scale
+    # COM is body_ipos transformed by the BODY pose (xmat), not body_iquat.
+    base_com_world = data.xipos[1] - data.xpos[1]
+    com_x = float(base_com_world[1])  # CAD forward +Y
+    com_z = float(base_com_world[2])  # CAD up +Z; COM can be below hip
     l_c = float(np.hypot(com_x, com_z))
     phi_c = float(np.arctan2(com_x, com_z))
     r_wheel = stl_radius(Path(args.mjcf).parent.parent / 'meshes' / 'wheel_R.STL')
@@ -423,8 +434,8 @@ def main():
     radii = []
     for l in grid:
         params = dict(
-            m_body=base_mass, i_body_pitch=float(base_inertia[0]),
-            i_body_yaw=float(base_inertia[2]),
+            m_body=base_mass, i_body_pitch=float(base_inertia[0, 0]),
+            i_body_yaw=float(base_inertia[2, 2]),
             m_wheel=float(model.body_mass[4]) * mass_scale,
             i_wheel_axis=wheel_inertia_axis, m_leg_l=m_leg, m_leg_r=m_leg_r,
             i_leg_l=eval_poly(poly_ileg, l), i_leg_r=eval_poly(poly_ileg, l),
@@ -443,6 +454,10 @@ def main():
 
     summary = dict(
         mjcf=str(args.mjcf), samples=len(used),
+        coordinate_convention='CAD +Y forward, +Z up, +X right; body_iquat is inertia only',
+        body_com_relative_to_hip_world_m=base_com_world.tolist(),
+        body_inertia_world_kg_m2=base_inertia.tolist(),
+        gain_validation='analytical diagnostic only; requires firmware-basis nonlinear validation',
         mjcf_mass_total=mjcf_mass, target_mass_total=float(args.target_mass_kg),
         mass_scale=float(mass_scale),
         l_range=[float(l_used.min()), float(l_used.max())],
@@ -456,7 +471,7 @@ def main():
             left=[kin['front_nom_left'], kin['rear_nom_left'],
                   kin['l_nom_left'], kin['theta_nom_left']]),
         m_body=base_mass, m_wheel=float(model.body_mass[4]) * mass_scale, m_leg=m_leg,
-        i_body_pitch=float(base_inertia[0]), i_body_yaw=float(base_inertia[2]),
+        i_body_pitch=float(base_inertia[0, 0]), i_body_yaw=float(base_inertia[2, 2]),
         i_wheel_axis=wheel_inertia_axis, l_c=l_c, phi_c=phi_c,
         r_wheel=r_wheel, r_half_track=r_half_track,
         lqr_radius_max=float(max(radii)), grid=list(grid),
@@ -476,8 +491,8 @@ def main():
         '',
         '/* body / wheel / leg parameters (SI) */',
         f'#define MODEL_M_BODY {base_mass:.9g}f',
-        f'#define MODEL_I_BODY_PITCH {float(base_inertia[0]):.9g}f',
-        f'#define MODEL_I_BODY_YAW {float(base_inertia[2]):.9g}f',
+        f'#define MODEL_I_BODY_PITCH {float(base_inertia[0, 0]):.9g}f',
+        f'#define MODEL_I_BODY_YAW {float(base_inertia[2, 2]):.9g}f',
         f'#define MODEL_M_WHEEL {float(model.body_mass[4]) * mass_scale:.9g}f',
         f'#define MODEL_I_WHEEL_AXIS {wheel_inertia_axis:.9g}f',
         f'#define MODEL_M_LEG_L {m_leg:.9g}f',

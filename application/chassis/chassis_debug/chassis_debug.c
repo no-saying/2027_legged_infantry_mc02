@@ -1,0 +1,644 @@
+/**
+ * @file chassis_debug.c
+ * @brief 台架调试接口与连续录波实现 (从 chassis.c 拆出)
+ *
+ * chassis.c 不再直接处理这些调试模式, 只填上下文并调用:
+ *   ChassisDebug_Init / Poll / Apply / ChassisDebugLog_Tick.
+ */
+#include "chassis_debug.h"
+
+#include <math.h>
+#include <string.h>
+
+#include "controller.h"
+#include "leg_geometry.h"
+#include "leg_kinematics.h"
+#include "output_map.h"
+#include "model_generated.h"
+#include "wheel_odometry.h"
+
+/* ---- 命令实例 (Ozone/USB 直接改这些变量) ---- */
+ChassisBenchCmd_t chassis_bench;
+volatile float chassis_gravity_ff_scale = 0.0f;
+ChassisLegTestCmd_t chassis_legtest;
+ChassisWheelSpeedTest_t chassis_wheelspeed;
+ChassisLqrTestCmd_t chassis_lqrtest;
+ChassisHipTestCmd_t chassis_hiptest;
+
+/* 关闭台架调试时只保留上面的命令结构体 (USB 命令解析仍会写这些变量,
+ * 但没有 Poll/Apply 消费), 其余实现与 AXI SRAM 录波缓冲不参与编译。 */
+#if CHASSIS_DEBUG_ENABLE
+
+/* ---- 各模式触发序号/起始时刻 (改变 seq 触发一次) ---- */
+static uint32_t bench_last_seq;
+static uint32_t bench_t0;
+static uint32_t legtest_last_seq;
+static uint32_t legtest_t0;
+static uint32_t wheelspeed_last_seq;
+static uint32_t wheelspeed_t0;
+static uint32_t lqrtest_last_seq;
+static uint32_t lqrtest_t0;
+static uint32_t hiptest_last_seq;
+static uint32_t hiptest_t0;
+
+/* ---- 髋关节摆角闭环 ---- */
+static PIDInstance hiptest_pid[CHASSIS_LEG_NUM];
+static float hiptest_len_ref[CHASSIS_LEG_NUM] = {0.330f, 0.330f};
+static float hiptest_m_theta[CHASSIS_LEG_NUM];
+static uint8_t hiptest_pid_ready;
+
+void ChassisDebug_Init(void)
+{
+    int i;
+    if (hiptest_pid_ready)
+        return;
+    {
+        PID_Init_Config_s hip_cfg = {
+            .Kp = 20.0f,
+            .Ki = 8.0f,
+            .Kd = 0.3f,
+            .MaxOut = 15.0f,
+            .MaxOut_ = -15.0f,
+            .IntegralLimit = 8.0f,
+            /* 死区内 PID 库会把输出清零, 摆角环必须死区 0, 否则到位后腿会
+             * 掉出死区再被拉回, 形成 0.1° 左右的抖动 */
+            .DeadBand = 0.0f,
+            .Improve = PID_Integral_Limit,
+        };
+        for (i = 0; i < CHASSIS_LEG_NUM; i++)
+            PIDInit(&hiptest_pid[i], &hip_cfg);
+    }
+    hiptest_pid_ready = 1U;
+}
+
+uint8_t ChassisDebug_Poll(ChassisDebugCtx *c, float dt)
+{
+    uint8_t modes = 0U;
+    uint32_t now = HAL_GetTick();
+    uint32_t tmo;
+    int i;
+    (void)dt;
+
+    if (c == 0)
+        return 0U;
+    ChassisDebug_Init();
+
+    /* ---- 台架单电机力矩 (W/J) ---- */
+    tmo = chassis_bench.timeout_ms;
+    if (chassis_bench.magic == CHASSIS_BENCH_MAGIC &&
+        chassis_bench.seq != bench_last_seq)
+    {
+        bench_last_seq = chassis_bench.seq;
+        bench_t0 = now;
+    }
+    if (tmo == 0U || tmo > 1000U)
+        tmo = 200U;
+    if (chassis_bench.magic == CHASSIS_BENCH_MAGIC &&
+        bench_last_seq != 0U && c->fsm->estop == 0U &&
+        (uint32_t)(now - bench_t0) < tmo)
+        modes |= CHASSIS_DEBUG_MODE_BENCH;
+
+    /* ---- 腿长闭环 (H) ---- */
+    tmo = chassis_legtest.timeout_ms;
+    if (chassis_legtest.magic == CHASSIS_LEGTEST_MAGIC &&
+        chassis_legtest.seq != legtest_last_seq)
+    {
+        legtest_last_seq = chassis_legtest.seq;
+        legtest_t0 = now;
+    }
+    /* timeout_ms==0 表示持续保持腿长, 直到急停或再次发 H */
+    if (tmo > 60000U)
+        tmo = 1000U;
+    if (chassis_legtest.magic == CHASSIS_LEGTEST_MAGIC &&
+        legtest_last_seq != 0U && c->fsm->estop == 0U &&
+        (tmo == 0U || (uint32_t)(now - legtest_t0) < tmo))
+        modes |= CHASSIS_DEBUG_MODE_LEGTEST;
+
+    /* ---- 髋关节摆角闭环 (T) ---- */
+    tmo = chassis_hiptest.timeout_ms;
+    if (chassis_hiptest.magic == CHASSIS_HIPTEST_MAGIC &&
+        chassis_hiptest.seq != hiptest_last_seq)
+    {
+        hiptest_last_seq = chassis_hiptest.seq;
+        hiptest_t0 = now;
+        /* 触发瞬间锁存实测腿长, 摆角环只转不改腿长 */
+        for (i = 0; i < CHASSIS_LEG_NUM; i++)
+        {
+            float l = c->estimator->joints.leg[i].length;
+            if (!isfinite(l) || l < 0.20f || l > 0.34f)
+                l = 0.330f;
+            if (l < LEG_KIN_LEN_MIN) l = LEG_KIN_LEN_MIN;
+            if (l > LEG_KIN_LEN_MAX) l = LEG_KIN_LEN_MAX;
+            hiptest_len_ref[i] = l;
+            hiptest_m_theta[i] = 0.0f;
+            PIDReset(&hiptest_pid[i]);
+        }
+    }
+    if (tmo == 0U || tmo > 10000U)
+        tmo = 2000U;
+    if (chassis_hiptest.magic == CHASSIS_HIPTEST_MAGIC &&
+        hiptest_last_seq != 0U && c->fsm->estop == 0U &&
+        c->raw->leg_online[0] && c->raw->leg_online[1] &&
+        c->raw->leg_online[2] && c->raw->leg_online[3] &&
+        (uint32_t)(now - hiptest_t0) < tmo)
+        modes |= CHASSIS_DEBUG_MODE_HIPTEST;
+
+    /* ---- 轮子速度环 (S) ---- */
+    tmo = chassis_wheelspeed.timeout_ms;
+    if (chassis_wheelspeed.magic == CHASSIS_WHEELSPEED_MAGIC &&
+        chassis_wheelspeed.seq != wheelspeed_last_seq)
+    {
+        wheelspeed_last_seq = chassis_wheelspeed.seq;
+        wheelspeed_t0 = now;
+    }
+    if (tmo == 0U || tmo > 10000U)
+        tmo = 2000U;
+    if (chassis_wheelspeed.magic == CHASSIS_WHEELSPEED_MAGIC &&
+        wheelspeed_last_seq != 0U && c->fsm->estop == 0U &&
+        (uint32_t)(now - wheelspeed_t0) < tmo)
+        modes |= CHASSIS_DEBUG_MODE_WHEELSPEED;
+
+    /* ---- LQR 方向测试 (L) ---- */
+    tmo = chassis_lqrtest.timeout_ms;
+    if (chassis_lqrtest.magic == CHASSIS_LQRTEST_MAGIC &&
+        chassis_lqrtest.seq != lqrtest_last_seq)
+    {
+        lqrtest_last_seq = chassis_lqrtest.seq;
+        lqrtest_t0 = now;
+    }
+    if (tmo == 0U || tmo > 5000U)
+        tmo = 2000U;
+    if (chassis_lqrtest.magic == CHASSIS_LQRTEST_MAGIC &&
+        lqrtest_last_seq != 0U && c->fsm->estop == 0U &&
+        (uint32_t)(now - lqrtest_t0) < tmo)
+        modes |= CHASSIS_DEBUG_MODE_LQRTEST;
+
+    return modes;
+}
+
+void ChassisDebug_Apply(ChassisDebugCtx *c, uint8_t modes, uint32_t tick)
+{
+    int i;
+    if (c == 0)
+        return;
+
+    /* ---- 台架单电机力矩 (W/J) ---- */
+    if (modes & CHASSIS_DEBUG_MODE_BENCH)
+    {
+        for (i = 0; i < 2; i++)
+        {
+            float tq = chassis_bench.wheel[i];
+            if (c->wheel_motors[i] != NULL && isfinite(tq) && tq != 0.0f)
+            {
+                if (tq > 2.0f) tq = 2.0f;
+                if (tq < -2.0f) tq = -2.0f;
+                DJIMotorSetTorque(c->wheel_motors[i], tq);
+            }
+        }
+        for (i = 0; i < 4; i++)
+        {
+            float tq = chassis_bench.leg[i];
+            DMMotorInstance *m = c->leg_motors[i];
+            if (m != NULL && isfinite(tq) && tq != 0.0f)
+            {
+                if (tq > 10.0f) tq = 10.0f;
+                if (tq < -10.0f) tq = -10.0f;
+                m->motor_settings.outer_loop_type = OPEN_LOOP;
+                m->motor_settings.close_loop_type = OPEN_LOOP;
+                DMMotorSetRef(m, tq);
+                DMMotorEnable(m);
+            }
+        }
+    }
+
+    /* ---- 腿长闭环 (H) ----
+     * LegLengthCtrl -> F_l -> OutputMap(J^T/A^T) -> DM 力矩, 轮子禁用。
+     * DM 反馈/控制为 500Hz(2ms), 腿长 PID 必须同频, 否则 D 项在两次相同
+     * 测量值之间跳变引起高频振荡。 */
+    if ((modes & CHASSIS_DEBUG_MODE_LEGTEST) &&
+        !(modes & CHASSIS_DEBUG_MODE_HIPTEST))
+    {
+        static ChassisVirtualInput_t u;
+        {
+            /* 前馈按两腿"平均超参考量"统一衰减, 左右用同一个系数 —— 若按
+             * 单腿各自衰减, 两腿超量不同会导致左右推力不等, 车体侧偏。 */
+            float ff = chassis_gravity_ff_scale;
+            float over = 0.0f;
+            for (i = 0; i < CHASSIS_LEG_NUM; i++)
+                over += c->estimator->joints.leg[i].length - chassis_legtest.leg_len[i];
+            over *= 0.5f;
+            if (over > 0.0f)
+            {
+                float sc = 1.0f - over / 0.025f;
+                if (sc < 0.0f) sc = 0.0f;
+                ff *= sc;
+            }
+            if (ff < 0.0f) ff = 0.0f;
+            c->leg_ctrl->gravity_scale = ff;
+        }
+        if ((tick % 2U) == 0U)
+        {
+            for (i = 0; i < CHASSIS_LEG_NUM; i++)
+                LegLengthCtrl_Update(c->leg_ctrl, i,
+                                     &c->estimator->joints.leg[i],
+                                     chassis_legtest.leg_len[i], 0.002f);
+        }
+        memset(&u, 0, sizeof(u));
+        OutputMap_Apply(&c->estimator->joints, c->leg_ctrl, &u,
+                        c->wheel_motors, c->leg_motors, 1U);
+    }
+    else if (!(modes & CHASSIS_DEBUG_MODE_HIPTEST))
+    {
+        c->leg_ctrl->gravity_scale = chassis_gravity_ff_scale;
+    }
+
+    /* ---- 髋关节摆角闭环 (T) ----
+     * 锁存腿长由 LegLengthCtrl 保持, 摆角 PID 输出 M_theta, 两者合成
+     * [F_l, M_theta] 经 J^T 下发。竖直=0°, 正=腿向后摆 (PDF 8.1)。 */
+    if (modes & CHASSIS_DEBUG_MODE_HIPTEST)
+    {
+        static ChassisVirtualInput_t u;
+        /* 重力前馈必须开: 车体压在腿上时需要 ~80N 支撑力。 */
+        c->leg_ctrl->gravity_scale = chassis_gravity_ff_scale;
+        memset(&u, 0, sizeof(u));
+        if ((tick % 2U) == 0U)
+        {
+            for (i = 0; i < CHASSIS_LEG_NUM; i++)
+            {
+                float err, l, scale;
+                LegLengthCtrl_Update(c->leg_ctrl, i,
+                                     &c->estimator->joints.leg[i],
+                                     hiptest_len_ref[i], 0.002f);
+                err = chassis_hiptest.swing_deg[i] * DEG2RAD -
+                      c->estimator->joints.leg[i].swing;
+                while (err > 3.14159265f) err -= 6.28318531f;
+                while (err < -3.14159265f) err += 6.28318531f;
+
+                /* 腿长拟合范围(167~330)交给腿长环拉回; 只有超出机械安全范围
+                 * (150/350mm)才关摆角力矩, 防止机构硬限位后雅可比奇异振荡 */
+                l = c->estimator->joints.leg[i].length;
+                scale = (l > 0.150f && l < 0.350f) ? 1.0f : 0.0f;
+
+                {
+                    float swing = c->estimator->joints.leg[i].swing;
+                    float m_leg = (i == LEG_SIDE_LEFT) ? MODEL_M_LEG_L
+                                                       : MODEL_M_LEG_R;
+                    float m_theta =
+                        PIDCalculateWithDt(&hiptest_pid[i], 0.0f, err, 0.002f);
+
+                    /* 腿悬空时的自重重力补偿 */
+                    m_theta += (m_leg * LegGeometry_Lb(l) + MODEL_M_WHEEL * l) *
+                               9.81f * sinf(swing);
+
+                    if (err > 0.01f)
+                        m_theta += 1.5f;
+                    else if (err < -0.01f)
+                        m_theta -= 1.5f;
+                    if (m_theta > 6.0f) m_theta = 6.0f;
+                    if (m_theta < -6.0f) m_theta = -6.0f;
+                    hiptest_m_theta[i] = m_theta * scale;
+                }
+            }
+        }
+        /* 500Hz 计算, 1kHz 下发: 奇数拍保持上一拍力矩, 避免通断抖动 */
+        for (i = 0; i < CHASSIS_LEG_NUM; i++)
+            u.leg_torque[i] = hiptest_m_theta[i];
+        OutputMap_Apply(&c->estimator->joints, c->leg_ctrl, &u,
+                        c->wheel_motors, c->leg_motors, 1U);
+    }
+
+    /* ---- LQR 方向测试 (L): 只计算不下发, 结果看 balance.u / 录波 29~32 ---- */
+    if (modes & CHASSIS_DEBUG_MODE_LQRTEST)
+    {
+        static ChassisVirtualInput_t u;
+        static float leg_len[CHASSIS_LEG_NUM];
+        for (i = 0; i < CHASSIS_LEG_NUM; i++)
+            leg_len[i] = c->estimator->joints.leg[i].length;
+
+        c->ctx->ref.pitch = chassis_lqrtest.pitch_ref_deg * DEG2RAD;
+        c->ctx->ref.pitch_dot = 0.0f;
+        c->ctx->ref.leg_swing[0] = chassis_lqrtest.swing_ref_deg * DEG2RAD;
+        c->ctx->ref.leg_swing[1] = chassis_lqrtest.swing_ref_deg * DEG2RAD;
+        c->ctx->ref.leg_swing_dot[0] = 0.0f;
+        c->ctx->ref.leg_swing_dot[1] = 0.0f;
+        c->ctx->ref.speed_ref = 0.0f;
+        c->ctx->ref.position_ref = c->ctx->state.s;
+        c->ctx->ref.gain_mask = 0x3FFU;
+        BalanceControl_SetIntegralEnabled(c->balance, 0U);
+        (void)BalanceControl_Update(c->balance, &c->ctx->state,
+                                    &c->ctx->ref, leg_len, &u);
+    }
+
+    /* ---- 轮子速度环 (S): 走 DJI 内部 speed_PID (100Hz 抽帧) ---- */
+    if (modes & CHASSIS_DEBUG_MODE_WHEELSPEED)
+    {
+        for (i = 0; i < 2; i++)
+        {
+            if (c->wheel_motors[i] != NULL)
+            {
+                float spd = chassis_wheelspeed.speed[i];
+                if (spd > 45.0f) spd = 45.0f;
+                if (spd < -45.0f) spd = -45.0f;
+                DJIMotorSetRef(c->wheel_motors[i], spd);
+                DJIMotorEnable(c->wheel_motors[i]);
+            }
+        }
+    }
+}
+
+/* ---- 台架驻车保持 (未 arm 待命; 只在 CHASSIS_DEBUG_ENABLE 下编译) ----
+ * 串联腿零力矩会被自重慢慢撑开 (148mm/-5° -> 366mm/-35° 翻过死点),
+ * 以进入时的实测腿长/摆角为目标做轻力保持, 力限 ±30N。 */
+typedef struct
+{
+    uint8_t init;
+    float len[CHASSIS_LEG_NUM];
+    float swing[CHASSIS_LEG_NUM];
+    uint16_t push_cnt; /* 人手推腿让位计数 (0.2s 重新锁存) */
+} ChassisParkHold;
+static ChassisParkHold park;
+
+uint8_t ChassisDebugParkHold(ChassisDebugCtx *c, uint32_t tick, uint8_t active)
+{
+    /* 驻车保持: MATURE 且未 arm。串联腿零力矩时会被自重慢慢撑开
+     * (实测待机几十秒左腿 148mm/-5° -> 366mm/-35°, 翻过死点后
+     * FAULT_DEAD 锁死, 再 arm 也起不来)。以进入时的实测腿长/摆角
+     * 为目标轻力保持: 腿不会塌, 目标就是当前位姿, 也不会"上电自己动"。
+     * 力限 ±30N (两腿共 60N < 车重, 不会把车顶离台架)。 */
+    int i;
+    if (c == 0 || c->estimator == 0 || c->leg_ctrl == 0)
+        return 0U;
+    if (!active)
+    {
+        park.init = 0U;
+        return 0U;
+    }
+    if (!park.init)
+    {
+        for (i = 0; i < CHASSIS_LEG_NUM; i++)
+        {
+            park.len[i] = c->estimator->joints.leg[i].length;
+            park.swing[i] = c->estimator->joints.leg[i].swing;
+        }
+        park.push_cnt = 0U;
+        park.init = 1U;
+    }
+    else
+    {
+        /* 手动摆腿让位: 腿长偏差 >10mm 或摆角偏差 >2° 持续 0.2s
+         * (200 拍 @1kHz) 就认为操作手在推腿, 把目标重新锁存到当前
+         * 位姿。自重慢漂只有 ~5mm/s / ~1°/s, 0.2s 内远达不到阈值,
+         * 不会误触发; 人手推很容易超过。 */
+        uint8_t pushed = 0U;
+        for (i = 0; i < CHASSIS_LEG_NUM; i++)
+        {
+            float de = fabsf(c->estimator->joints.leg[i].length
+                             - park.len[i]);
+            float da = fabsf(c->estimator->joints.leg[i].swing
+                             - park.swing[i]);
+            if (de > 0.010f || da > 0.0349f)
+                pushed = 1U;
+        }
+        if (pushed)
+        {
+            if (park.push_cnt < 200U)
+                park.push_cnt++;
+        }
+        else if (park.push_cnt > 0U)
+        {
+            park.push_cnt--;
+        }
+        if (park.push_cnt >= 200U)
+        {
+            for (i = 0; i < CHASSIS_LEG_NUM; i++)
+            {
+                park.len[i] = c->estimator->joints.leg[i].length;
+                park.swing[i] = c->estimator->joints.leg[i].swing;
+                /* 误差突然归零, 清掉位置环积分, 避免残余力顶一下 */
+                c->leg_ctrl->pid[i].Iout = 0.0f;
+            }
+            park.push_cnt = 0U;
+        }
+    }
+    c->leg_ctrl->gravity_scale = 0.0f;
+    c->leg_ctrl->vel_ref = 0.0f;
+    c->leg_ctrl->extend_assist = 0.0f;
+    c->leg_ctrl->breakaway = 0.0f;
+    c->leg_ctrl->damp = 120.0f;
+    if ((tick % 2U) == 0U)
+    {
+        for (i = 0; i < CHASSIS_LEG_NUM; i++)
+            LegLengthCtrl_Update(c->leg_ctrl, i,
+                                 &c->estimator->joints.leg[i],
+                                 park.len[i], 0.002f);
+    }
+    for (i = 0; i < CHASSIS_LEG_NUM; i++)
+    {
+        float f = c->leg_ctrl->force[i];
+        if (f > 30.0f) f = 30.0f;
+        if (f < -30.0f) f = -30.0f;
+        c->leg_ctrl->force[i] = f;
+    }
+    {
+        static ChassisVirtualInput_t u0;
+        memset(&u0, 0, sizeof(u0));
+        for (i = 0; i < CHASSIS_LEG_NUM; i++)
+        {
+            float th = c->estimator->joints.leg[i].swing;
+            float thd = c->estimator->joints.leg[i].swing_dot;
+            float m;
+            if (!isfinite(th)) th = park.swing[i];
+            if (!isfinite(thd)) thd = 0.0f;
+            m = 120.0f * (park.swing[i] - th) - 6.0f * thd;
+            if (m > 10.0f) m = 10.0f;
+            if (m < -10.0f) m = -10.0f;
+            u0.leg_torque[i] = m;
+        }
+        if (OutputMap_Apply(&c->estimator->joints, c->leg_ctrl,
+                            &u0, c->wheel_motors, c->leg_motors,
+                            1U) == 0)
+            return 1U;
+    }
+    return 0U;
+}
+
+/* =====================================================================
+ * 34 通道连续录波 (原 chassis.c 末尾)
+ * 通道: 0 θb, 1/2 θL/R, 3/4 lenL/R, 5/6 FL/R, 7 s_dot,
+ * 8/9 轮矩命令, 10 s, 11 speed_ref, 12/13 原始轮速, 14 flags,
+ * 15/16 LQR 限幅后的虚拟腿摆矩 L/R, 17/18 腿长参考 L/R,
+ * 19 pitch_ref, 20 speed_err_limit, 21 θb_dot, 22/23 θL/R_dot,
+ * 24/25 swing_ref L/R, 26 position_ref, 27/28 LQR yaw/yaw-rate errors,
+ * 29..32 LQR 未限幅输出 wheel L/R, leg L/R, 33 handover alpha。
+ * flags: bit0 积分使能, 1/2 触地, 3 交接完成, 4 位置参考有效, 5 LQR 输出,
+ *        6 Recovery 正在输出, 8..11 Recovery 阶段, 12..15 冻结原因
+ *        (1 估计无效, 2 hard_stop, 3 estop, 4 故障, 5 俯仰>0.5, 6 俯仰角速度>3,
+ *         只写在冻结前最后一拍)。
+ * ===================================================================== */
+/* 单拍采样 (chassis.c 只传本拍标志, 其余从上下文组装) */
+typedef struct
+{
+    float theta_b, theta_L, theta_R, len_L, len_R, F_L, F_R, s_dot;
+    float Tw_L, Tw_R, s, speed_ref, wheel_v_L, wheel_v_R, flags;
+    float leg_torque_L, leg_torque_R, len_ref_L, len_ref_R, pitch_ref;
+    float speed_err_limit, theta_b_dot, theta_L_dot, theta_R_dot;
+    float swing_ref_L, swing_ref_R, position_ref, yaw_err, yaw_rate_err;
+    float u_wheel_L, u_wheel_R, u_leg_L, u_leg_R, handover_alpha;
+} ChassisDebugLogSample;
+
+static void sample_from_context(const ChassisDebugCtx *c,
+                                ChassisDebugLogSample *s,
+                                uint8_t lqr_active, uint8_t s_ref_valid)
+{
+    const ChassisState_t *st = &c->ctx->state;
+    const ChassisRef_t *ref = &c->ctx->ref;
+    s->theta_b = st->theta_b;
+    s->theta_L = st->theta_l[0];
+    s->theta_R = st->theta_l[1];
+    s->len_L = c->estimator->joints.leg[0].length;
+    s->len_R = c->estimator->joints.leg[1].length;
+    s->F_L = c->leg_ctrl->force[0];
+    s->F_R = c->leg_ctrl->force[1];
+    s->s_dot = st->s_dot;
+    s->Tw_L = c->wheel_motors[0]
+        ? c->wheel_motors[0]->torque_ref_nm * WHEEL_DIR_SIGN_LEFT : 0.0f;
+    s->Tw_R = c->wheel_motors[1]
+        ? c->wheel_motors[1]->torque_ref_nm * WHEEL_DIR_SIGN_RIGHT : 0.0f;
+    s->s = st->s;
+    s->speed_ref = ref->speed_ref;
+    s->wheel_v_L = isfinite(c->raw->wheel_omega[0])
+        ? c->raw->wheel_omega[0] * WHEEL_DIR_SIGN_LEFT * MODEL_R_WHEEL : 0.0f;
+    s->wheel_v_R = isfinite(c->raw->wheel_omega[1])
+        ? c->raw->wheel_omega[1] * WHEEL_DIR_SIGN_RIGHT * MODEL_R_WHEEL : 0.0f;
+    s->flags = (float)((c->balance->int_on ? 1U : 0U) |
+        ((c->ctx->detect.on_ground[0] ? 1U : 0U) << 1) |
+        ((c->ctx->detect.on_ground[1] ? 1U : 0U) << 2) |
+        (((c->handover && c->handover->started && c->handover->alpha >= 1.0f)
+          ? 1U : 0U) << 3) |
+        ((s_ref_valid ? 1U : 0U) << 4) |
+        ((lqr_active ? 1U : 0U) << 5) |
+        /* bit6: Recovery 正在输出; bit8..11: Recovery 阶段
+         * (0 IDLE,1 ALIGN,2 RAISE,3 HOLD,4 DONE, ...)。用来判断
+         * "没进 LQR" 到底卡在摆正还是抬升。 */
+        ((c->fsm && c->fsm->recovery.active ? 1U : 0U) << 6) |
+        ((uint32_t)((c->fsm ? c->fsm->recovery.phase : 0U) & 0x0FU) << 8));
+    s->leg_torque_L = lqr_active ? c->virtual_input->leg_torque[0] : 0.0f;
+    s->leg_torque_R = lqr_active ? c->virtual_input->leg_torque[1] : 0.0f;
+    s->len_ref_L = ref->leg_len[0];
+    s->len_ref_R = ref->leg_len[1];
+    s->pitch_ref = ref->pitch;
+    s->speed_err_limit = c->balance->speed_err_limit;
+    s->theta_b_dot = st->theta_b_dot;
+    s->theta_L_dot = st->theta_l_dot[0];
+    s->theta_R_dot = st->theta_l_dot[1];
+    s->swing_ref_L = ref->leg_swing[0];
+    s->swing_ref_R = ref->leg_swing[1];
+    s->position_ref = ref->position_ref;
+    s->yaw_err = lqr_active ? c->balance->x_err[2] : 0.0f;
+    s->yaw_rate_err = lqr_active ? c->balance->x_err[3] : 0.0f;
+    s->u_wheel_L = lqr_active ? c->balance->u[0] : 0.0f;
+    s->u_wheel_R = lqr_active ? c->balance->u[1] : 0.0f;
+    s->u_leg_L = lqr_active ? c->balance->u[2] : 0.0f;
+    s->u_leg_R = lqr_active ? c->balance->u[3] : 0.0f;
+    s->handover_alpha = (c->handover && c->handover->started)
+        ? c->handover->alpha : 0.0f;
+}
+
+static float dbg_log[CHASSIS_DEBUG_LOG_CH][CHASSIS_DEBUG_LOG_N]
+    __attribute__((section(".diag_log")));
+static volatile uint32_t dbg_log_n;
+static uint8_t dbg_log_started;
+static uint8_t dbg_log_frozen;
+static uint8_t dbg_log_freeze_reason;
+
+void ChassisDebugLog_OnArm(void)
+{
+    dbg_log_n = 0U;
+    dbg_log_started = 0U;
+    dbg_log_frozen = 0U;
+    dbg_log_freeze_reason = 0U;
+}
+
+void ChassisDebugLog_Tick(const ChassisDebugCtx *c, uint8_t lqr_active,
+                          uint8_t s_ref_valid, uint8_t armed, uint8_t hard_stop)
+{
+    ChassisDebugLogSample sample;
+    const ChassisDebugLogSample *s = &sample;
+    uint32_t k;
+    uint8_t final_note = 0U;
+
+    if (c == 0 || !armed)
+        return;
+
+    if (!dbg_log_frozen)
+    {
+        uint8_t reason = 0U;
+        if (!c->estimator->valid)
+            reason = 1U; /* 估计无效: 关节/IMU 反馈掉了 */
+        else if (hard_stop)
+            reason = 2U;
+        else if (c->fsm->estop)
+            reason = 3U;
+        else if (c->detect->fault >= FAULT_DANGEROUS)
+            reason = 4U;
+        else if (isfinite(c->ctx->state.theta_b) &&
+                 fabsf(c->ctx->state.theta_b) > 0.50f)
+            reason = 5U;
+        else if (isfinite(c->ctx->state.theta_b_dot) &&
+                 fabsf(c->ctx->state.theta_b_dot) > 3.0f)
+            reason = 6U;
+        if (reason)
+        {
+            /* 冻结前把最后一拍写进去, 原因放在 flags bit12..15:
+             * 1 估计无效, 2 hard_stop, 3 estop, 4 故障, 5 俯仰>0.5, 6 俯仰角速度>3 */
+            dbg_log_frozen = 1U;
+            dbg_log_freeze_reason = reason;
+            final_note = 1U;
+        }
+    }
+    else
+    {
+        return;
+    }
+
+    sample_from_context(c, &sample, lqr_active, s_ref_valid);
+    if (final_note)
+        sample.flags += (float)((uint32_t)dbg_log_freeze_reason << 12);
+    k = dbg_log_n++ % CHASSIS_DEBUG_LOG_N;
+    dbg_log[0][k] = s->theta_b;
+    dbg_log[1][k] = s->theta_L;
+    dbg_log[2][k] = s->theta_R;
+    dbg_log[3][k] = s->len_L;
+    dbg_log[4][k] = s->len_R;
+    dbg_log[5][k] = s->F_L;
+    dbg_log[6][k] = s->F_R;
+    dbg_log[7][k] = s->s_dot;
+    dbg_log[8][k] = s->Tw_L;
+    dbg_log[9][k] = s->Tw_R;
+    dbg_log[10][k] = s->s;
+    dbg_log[11][k] = s->speed_ref;
+    dbg_log[12][k] = s->wheel_v_L;
+    dbg_log[13][k] = s->wheel_v_R;
+    dbg_log[14][k] = s->flags;
+    dbg_log[15][k] = s->leg_torque_L;
+    dbg_log[16][k] = s->leg_torque_R;
+    dbg_log[17][k] = s->len_ref_L;
+    dbg_log[18][k] = s->len_ref_R;
+    dbg_log[19][k] = s->pitch_ref;
+    dbg_log[20][k] = s->speed_err_limit;
+    dbg_log[21][k] = s->theta_b_dot;
+    dbg_log[22][k] = s->theta_L_dot;
+    dbg_log[23][k] = s->theta_R_dot;
+    dbg_log[24][k] = s->swing_ref_L;
+    dbg_log[25][k] = s->swing_ref_R;
+    dbg_log[26][k] = s->position_ref;
+    dbg_log[27][k] = s->yaw_err;
+    dbg_log[28][k] = s->yaw_rate_err;
+    dbg_log[29][k] = s->u_wheel_L;
+    dbg_log[30][k] = s->u_wheel_R;
+    dbg_log[31][k] = s->u_leg_L;
+    dbg_log[32][k] = s->u_leg_R;
+    dbg_log[33][k] = s->handover_alpha;
+}
+
+#endif /* CHASSIS_DEBUG_ENABLE */

@@ -9,7 +9,7 @@
   2. 用 poly2d 逆解出站立姿态 (l=0.20m, θ=0)
   3. 按地面高度重新构建, 运行 腿长PID + 10态LQR
 
-已核对的符号约定 (与实物一致):
+坐标接口约定（几何/虚功测试见 test_physics_alignment.py，不能代替实车动态验证）:
   θ_b > 0  : 后仰/抬头    (mujoco: 绕世界X轴正向; 实物: theta_b = -INS.Pitch)
   θ_l > 0  : 腿后摆       (车体系 atan2(-ΔY,-ΔZ), 与编码器+poly2d 一致)
   u[0,1]>0 : 轮子向前     (wheel_R/wheel_L 正力矩 → v_y>0)
@@ -18,9 +18,13 @@
 运动学雅可比已与 CAD 几何核对 (l=0.20 站立姿态):
   ∂l/∂thigh=0.000  ∂l/∂rocker=0.217   ∂θ/∂thigh=1.000  ∂θ/∂rocker=0.780
 """
+import os
+from functools import lru_cache
+from pathlib import Path
 import numpy as np, mujoco, re, time
 from scipy.optimize import least_squares
 from scipy.linalg import expm, solve_discrete_are
+from output_host import FirmwareOutput, STATE_SIGNS
 
 CONTROL_DT=0.001
 PHYSICS_DT=0.0001
@@ -32,9 +36,21 @@ def step_control_period(model,data):
     for _ in range(PHYSICS_SUBSTEPS):
         mujoco.mj_step(model,data)
 
-SRC='/home/yeht/ZZU_LEG_CODE/model/mjcf/urdf总装_mujoco.xml'
+REPO_ROOT=Path(__file__).resolve().parents[2]
+PACKAGED_MODEL_ROOT=Path(__file__).resolve().parent/'assets'/'model'
+MODEL_ROOT=Path(os.environ.get('ZZU_MODEL_ROOT',
+    str(PACKAGED_MODEL_ROOT if PACKAGED_MODEL_ROOT.is_dir() else
+        Path('/home/yeht/ZZU_LEG_CODE/model')))).expanduser().resolve()
+SRC=str(MODEL_ROOT/'mjcf'/'urdf总装_mujoco.xml')
+MESH_DIR=(MODEL_ROOT/'meshes').as_posix()
+
+
+def _repo_file(*parts):
+    return REPO_ROOT.joinpath(*parts)
+
+
 def model_macro(name):
-    header=open('application/chassis/model/model_generated.h',encoding='utf-8').read()
+    header=_repo_file('application','chassis','model','model_generated.h').read_text(encoding='utf-8')
     match=re.search(rf'#define {name} ([0-9.eE+-]+)f',header)
     if not match: raise RuntimeError(f'cannot find generated model parameter: {name}')
     return float(match.group(1))
@@ -45,33 +61,42 @@ GFF_SCALE=0.9
 ES_K=6.0    # 能量整形增益
 ES_D=0.30   # 能量整形阻尼
 WHEEL_CLIP=3.0
-INT_GAIN_SD=2.0   # 积分增益, 与 balance_control.c 对应
+INT_GAIN_SD=2.0   # legacy run() 简化控制器的积分增益
 INT_GAIN_THB=20.0
-INT_LIMIT=2.0
+INT_LIMIT=2.0     # legacy run() 简化控制器的积分限幅
+INT_LIMIT_SD=0.80
+INT_LIMIT_THB=0.30
+FIRMWARE_INT_GAIN_SD=3.0
 INT_HOLD=100   # 接入前需保持稳定的拍数 (1kHz)
 
 # 关节摩擦 (2026-11-30 辨识): (库仑 N·m, 粘性 N·m·s/rad)
-# 物理左腿 = MJCF-R 侧 (thigh_L / rocker_L1_joint), 物理右腿 = MJCF-L 侧
+# 当前生成器约定把 MJCF *_L/*_R 标作左/右侧组; STL 文件后缀相反。
+# 这只是模型分组约定, 实体物理左右对应尚未独立验证。
+# 以下为沿用的关节摩擦参数, 不是各 DM 电机摩擦经标定矩阵变换后的辨识结果。
 JOINT_FRICTION={
-    'thigh_L':         (1.454, 0.000),   # ID3 左后大腿
-    'rocker_L1_joint ': (1.623, 0.848),  # ID1 左前摇臂 (名字带尾空格)
-    'thigh_R':         (0.677, 1.406),   # ID4 右后大腿
-    'rocker_R1_joint': (0.000, 2.431),   # ID2 右前摇臂
+    'thigh_L':         (1.454, 0.000),   # 左侧大腿主动坐标
+    'rocker_L1_joint ': (1.623, 0.848),  # 左侧摇臂主动坐标 (名字带尾空格)
+    'thigh_R':         (0.677, 1.406),   # 右侧大腿主动坐标
+    'rocker_R1_joint': (0.000, 2.431),   # 右侧摇臂主动坐标
 }
 
 JOINT_LIMITS={
     'thigh_R': (4.0, 7.6),
     'thigh_L': (-2.3, 1.3),
-    'rocker_R1_joint': (1.15, 2.55),
-    'rocker_L1_joint ': (1.10, 2.50),
-    'knee_R': (0.02, 1.50),
-    'knee_L': (0.02, 1.50),
-    'rocker_R2_joint': (0.02, 1.50),
-    'rocker_L2_joint': (0.02, 1.50),
+    # The 100 mm closed-linkage pose has rocker angles 1.126/1.066 rad
+    # and passive angles about -0.025 rad in these CAD joint coordinates.
+    # The previous positive passive lower bounds excluded that valid branch.
+    # These are simulation envelopes, not measured physical joint stops.
+    'rocker_R1_joint': (1.05, 2.55),
+    'rocker_L1_joint ': (1.00, 2.50),
+    'knee_R': (-0.08, 1.50),
+    'knee_L': (-0.08, 1.50),
+    'rocker_R2_joint': (-0.08, 1.50),
+    'rocker_L2_joint': (-0.08, 1.50),
 }
 
 def build_xml(floor_z, bench_height=None, xml_path='/tmp/bal_scene.xml',
-              with_joint_limits=True):
+              with_joint_limits=True, free_base=False, rotary_front=False):
     t=open(SRC).read()
     def scale_inertial(match):
         mass=float(match.group(1))*MASS_SCALE
@@ -82,13 +107,15 @@ def build_xml(floor_z, bench_height=None, xml_path='/tmp/bal_scene.xml',
              scale_inertial,t)
     t=t.replace('<option timestep="0.002" gravity="0 0 0" integrator="implicitfast" />',
                 f'<option timestep="{PHYSICS_DT:.4f}" gravity="0 0 -9.81" integrator="implicitfast" />')
-    t=t.replace('meshdir="../meshes"','meshdir="/home/yeht/ZZU_LEG_CODE/model/meshes"')
+    t=t.replace('meshdir="../meshes"',f'meshdir="{MESH_DIR}"')
     # 基座式平面模型 (与实车 10 状态模型一致): 只保留 Y 平移、Z 平移、俯仰、偏航,
     # 显式去掉 roll 和横向平移 (不在建模范围内)。
     base_joints=('\n      <joint name="base_y" type="slide" axis="0 1 0" limited="false" />'
                  '\n      <joint name="base_z" type="slide" axis="0 0 1" limited="false" />'
                  '\n      <joint name="base_pitch" type="hinge" axis="1 0 0" limited="false" />'
                  '\n      <joint name="base_yaw" type="hinge" axis="0 0 1" limited="false" />')
+    if free_base:
+        base_joints='\n      <freejoint name="base_free" />'
     t=t.replace('<body name="base_link">','<body name="base_link">'+base_joints,1)
     for jn,(cf,bf) in JOINT_FRICTION.items():
         pat=rf'(<joint name="{re.escape(jn)}"[^>]*?)(\s*/>)'
@@ -98,6 +125,8 @@ def build_xml(floor_z, bench_height=None, xml_path='/tmp/bal_scene.xml',
             raise RuntimeError(f'failed to set joint friction: {jn}')
     if with_joint_limits:
         for jn,(lo,hi) in JOINT_LIMITS.items():
+            if rotary_front and jn in ('thigh_R', 'thigh_L'):
+                continue
             pat=rf'(<joint name="{re.escape(jn)}"[^>]*?)limited="false"'
             rep=rf'\1limited="true" range="{lo:.2f} {hi:.2f}"'
             t=re.sub(pat,rep,t)
@@ -139,17 +168,22 @@ def build_xml(floor_z, bench_height=None, xml_path='/tmp/bal_scene.xml',
              'rocker_L2','coupler_L2'),
     }
     excludes=[]
+    if free_base:
+        # The source CAD file already excludes these pairs; removing only our
+        # added excludes would leave wheel/chassis collision disabled.
+        t = re.sub(r'<exclude\s+body1="base_link"\s+body2="wheel_[LR]"\s*/>', '', t)
     all_bodies=side_bodies['L']+side_bodies['R']
-    excludes.extend(f'<exclude body1="base_link" body2="{body}" />' for body in all_bodies)
+    excludes.extend(f'<exclude body1="base_link" body2="{body}" />' for body in all_bodies
+                    if not (free_base and body in ('wheel_L', 'wheel_R')))
     for bodies in side_bodies.values():
         for i,body1 in enumerate(bodies):
             for body2 in bodies[i+1:]:
                 excludes.append(f'<exclude body1="{body1}" body2="{body2}" />')
     t=t.replace('</contact>','\n    '+'\n    '.join(excludes)+'\n  </contact>',1)
-    open(xml_path,'w').write(t)
+    Path(xml_path).write_text(t,encoding='utf-8')
 
 def load_poly(name):
-    source = open('application/chassis/model/model_generated.c', encoding='utf-8').read()
+    source = _repo_file('application','chassis','model','model_generated.c').read_text(encoding='utf-8')
     match = re.search(rf'const float {name}\[21\] = \{{([^}}]+)\}};', source)
     if not match:
         raise RuntimeError(f'cannot find generated coefficients: {name}')
@@ -158,8 +192,8 @@ def load_poly(name):
 
 def load_firmware_lqr_table():
     """Load the exact gain/trim tables compiled by lqr_gain.c."""
-    header=open('application/chassis/model/lqr_ident_table.h',encoding='utf-8').read()
-    source=open('application/chassis/model/lqr_ident_table.c',encoding='utf-8').read()
+    header=_repo_file('application','chassis','model','lqr_ident_table.h').read_text(encoding='utf-8')
+    source=_repo_file('application','chassis','model','lqr_ident_table.c').read_text(encoding='utf-8')
     n=int(re.search(r'#define LQR_IDENT_GRID_N\s+(\d+)',header).group(1))
     def array(name):
         match=re.search(rf'const float {name}\[.*?=\s*(.*?);',source,re.S)
@@ -173,6 +207,26 @@ def load_firmware_lqr_table():
     trim_pitch=array('lqr_ident_trim_pitch').reshape(n)
     trim_swing=array('lqr_ident_trim_swing').reshape(n)
     return grid,K,ud,trim_pitch,trim_swing
+
+
+@lru_cache(maxsize=1)
+def firmware_lqr_integral_enabled():
+    """Read the compile-time integral switch from the active firmware table."""
+    header=_repo_file('application','chassis','model','lqr_ident_table.h').read_text(encoding='utf-8')
+    match=re.search(r'^#define LQR_IDENT_USE_AUX_INTEGRAL\s+(\d+)',header,re.M)
+    if not match:
+        raise RuntimeError('missing LQR_IDENT_USE_AUX_INTEGRAL in firmware table header')
+    return bool(int(match.group(1)))
+
+
+@lru_cache(maxsize=1)
+def firmware_position_error_limit():
+    """Keep the Python comparison path aligned with the firmware envelope."""
+    source=_repo_file('application','chassis','chassis_def.h').read_text(encoding='utf-8')
+    match=re.search(r'^#define LQR_POSITION_ERROR_LIMIT\s+([0-9.eE+-]+)f',source,re.M)
+    if not match:
+        raise RuntimeError('missing numeric LQR_POSITION_ERROR_LIMIT in chassis_def.h')
+    return float(match.group(1))
 
 
 class FirmwareLegPID:
@@ -223,9 +277,13 @@ def p2(c,a,b):
 
 SIMPLE_KP=80.0; SIMPLE_KD=6.0; SIMPLE_KV=40.0; SIMPLE_KPP=5.0; SIMPLE_KPS=60.0; SIMPLE_KDS=2.0
 
-def couple_k(l):
-    # 与固件 output_map.c 一致: 腿长力 F 同时施加 M_comp=k(l)*F 抵消动态耦合
-    return 9.7898608*l*l*l - 10.2224737*l*l + 2.9211255*l - 0.3193604
+# All simulation paths use the actual output_map.c, including compensation,
+# calibration, joint protection, active AND motor torque saturation.
+firmware_output = FirmwareOutput()
+
+
+def apply_firmware_output(model, data, force, u):
+    return firmware_output.apply(model, data, force, u)
 
 
 # 阶段1: floor=-999 求站立姿态
@@ -241,10 +299,13 @@ def close(q):
         q[pasq]=v; d.qpos[:]=q; mujoco.mj_kinematics(m,d)
         pts=d.xpos[bodies]+np.einsum('nij,nj->ni',d.xmat[bodies].reshape(-1,3,3),anchors)
         return (pts[::2]-pts[1::2]).ravel()
-    q[pasq]=least_squares(res,q[pasq],xtol=1e-9,ftol=1e-9,gtol=1e-9,max_nfev=80).x
+    q[pasq]=least_squares(res,q[pasq],xtol=1e-13,ftol=1e-13,gtol=1e-13,max_nfev=150).x
+    if np.max(np.abs(res(q[pasq]))) >= 1e-7:
+        raise RuntimeError('five-bar closure did not converge')
     return q
 q=np.zeros(m.nq)   # 基座关节 (base_y/z/pitch/yaw) 初始为 0
 def ik(side,l_t,th_t,seed):
+    # side is physical and matches the current MJCF body/joint suffix.
     nm=('thigh_R','rocker_R1_joint') if side=='R' else ('thigh_L','rocker_L1_joint ')
     cl,ct=(KLR,KTR) if side=='R' else (KLL,KTL)
     f=lambda v: np.array([p2(cl,v[0],v[1])[0]-l_t, p2(ct,v[0],v[1])[0]-th_t])
@@ -263,8 +324,8 @@ WHEEL_RADII=[float(m.geom_size[i][0]) for i in WHEEL_CONTACT_IDS]
 d.qpos[:]=q; mujoco.mj_kinematics(m,d)
 FLOOR=min(d.geom_xpos[i][2]-r for i,r in zip(WHEEL_CONTACT_IDS,WHEEL_RADII))+0.001
 Q_STAND=q.copy()
-print(f"站立 l={p2(KLR,q[jq('thigh_R')],q[jq('rocker_R1_joint')])[0]:.4f}/{p2(KLL,q[jq('thigh_L')],q[jq('rocker_L1_joint ')])[0]:.4f}"
-      f" θ={np.degrees(p2(KTR,q[jq('thigh_R')],q[jq('rocker_R1_joint')])[0]):+.2f}/{np.degrees(p2(KTL,q[jq('thigh_L')],q[jq('rocker_L1_joint ')])[0]):+.2f}°  地面z={FLOOR:.4f}")
+print(f"站立 lL/lR={p2(KLL,q[jq('thigh_L')],q[jq('rocker_L1_joint ')])[0]:.4f}/{p2(KLR,q[jq('thigh_R')],q[jq('rocker_R1_joint')])[0]:.4f}"
+      f" θL/θR={np.degrees(p2(KTL,q[jq('thigh_L')],q[jq('rocker_L1_joint ')])[0]):+.2f}/{np.degrees(p2(KTR,q[jq('thigh_R')],q[jq('rocker_R1_joint')])[0]):+.2f}°  地面z={FLOOR:.4f}")
 
 def pose_at_length(length, com_fwd_bias=0.0):
     """Closed-chain CAD pose; no real-robot COM correction is applied by default."""
@@ -328,7 +389,7 @@ class PID:
         return min(max(s.kp*e+s.ki*s.i-s.kd*dv,s.omn),s.omx)
 
 def load_poly3(name):
-    source=open('application/chassis/model/model_generated.c',encoding='utf-8').read()
+    source=_repo_file('application','chassis','model','model_generated.c').read_text(encoding='utf-8')
     match=re.search(rf'const float {name}\[4\] = \{{([^}}]+)\}};',source)
     if not match: raise RuntimeError(f'cannot find generated geometry fit: {name}')
     return np.fromstring(match.group(1),sep=',')
@@ -374,7 +435,8 @@ Q0=np.diag([100.,10.,100.,10.,100.,20.,100.,20.,2000.,100.])
 
 def run(K,ud,sc,name,dur=5.0,pitch0=0.02,verbose=True,
         leg_len_ref=0.22,com_fwd_bias=0.0,gravity_ff_scale=1.0,
-        leg_force_bias=None,pitch_ref=0.0,leg_swing_ref=None,leg_force_hold=None):
+        leg_force_bias=None,pitch_ref=0.0,leg_swing_ref=None,leg_force_hold=None,
+        speed_err_limit=1.0):
     # Match LegLengthCtrl_Init and the chassis defaults (simulated PID update: 500 Hz).
     pl=PID(2000,120,30,40,400,-100); pr=PID(2000,120,30,40,400,-100)
     dd=mujoco.MjData(m); dd.qpos[:]=pose_at_length(leg_len_ref,com_fwd_bias); dd.qvel[:]=0.
@@ -410,9 +472,13 @@ def run(K,ud,sc,name,dur=5.0,pitch0=0.02,verbose=True,
             ref[4]=float(leg_swing_ref[0]); ref[6]=float(leg_swing_ref[1])
         ref[8]=float(pitch_ref)
         err=x-ref; err[2]=(err[2]+np.pi)%(2*np.pi)-np.pi
-        err=np.clip(err,[-.5,-1,-.5,-1,-.5,-2,-.5,-2,-.5,-2],[.5,1,.5,1,.5,2,.5,2,.5,2])
+        sl=1.0
+        if speed_err_limit>0.0 and speed_err_limit<sl: sl=speed_err_limit
+        err=np.clip(err,[-.5,-sl,-.5,-1,-.5,-2,-.5,-2,-.5,-2],[.5,sl,.5,1,.5,2,.5,2,.5,2])
+        # 积分用未钳位的速度误差 (与固件 state->s_dot-speed_ref, 限 ±0.6 一致)
+        esd_i=float(np.clip(x[1]-ref[1],-0.6,0.6))
         # 稳态积分: 迟滞 + 0.3 s 保持
-        esd=float(err[1]); eth=float(err[8])
+        esd=esd_i; eth=float(err[8])
         thbd=abs(float(err[9])); swd=max(abs(float(err[5])),abs(float(err[7])))
         sw=max(abs(float(err[4])),abs(float(err[6])))
         if int_on:
@@ -431,14 +497,7 @@ def run(K,ud,sc,name,dur=5.0,pitch0=0.02,verbose=True,
         u[0:2]-=INT_GAIN_SD*i_sd
         u[2:4]-=INT_GAIN_THB*i_thb
         u[0:2]=np.clip(u[0:2],-WHEEL_CLIP,WHEEL_CLIP); u[2:4]=np.clip(u[2:4],-12,12)
-        _MR=u[3]-couple_k(st['lR'])*(FR+gff_r)
-        _ML=u[2]-couple_k(st['lL'])*(FL+gff_l)
-        tR=np.array([st['alR'],st['blR']])*(FR+gff_r)+np.array([st['atR'],st['btR']])*_MR
-        tL=np.array([st['alL'],st['blL']])*(FL+gff_l)+np.array([st['atL'],st['btL']])*_ML
-        dd.ctrl[:]=0
-        dd.ctrl[aid('thigh_R_motor')]=np.clip(tR[0],-40,40); dd.ctrl[aid('rocker_R1_joint_motor')]=np.clip(tR[1],-40,40)
-        dd.ctrl[aid('thigh_L_motor')]=np.clip(tL[0],-40,40); dd.ctrl[aid('rocker_L1_joint _motor')]=np.clip(tL[1],-40,40)
-        dd.ctrl[aid('wheel_L_motor')]=u[0]; dd.ctrl[aid('wheel_R_motor')]=u[1]
+        apply_firmware_output(m,dd,[FL+gff_l,FR+gff_r],u)
         step_control_period(m,dd)
         if k%250==0: log.append((dd.time,np.degrees(st['th_b']),np.degrees(st['thL']),np.degrees(st['thR']),st['s_d'],st['lL'],u[0],u[2]))
         if abs(st['th_b'])>0.8:
@@ -465,45 +524,85 @@ def interp_lqr(grid, K_tab, ud_tab, length):
 
 
 def bench_lqr_command(K_tab, ud_tab, grid, st, s_ref0,
-                      pitch_ref, swing_ref, int_state, apply_soft_limit=True):
+                      pitch_ref, swing_ref, int_state, apply_soft_limit=True,
+                      integral_enabled=False, speed_err_limit=1.0,
+                      speed_ref=0.0, return_prelimit=False):
     """Current firmware LQR output, including its delayed integral and limits."""
-    l0=float(np.clip(st['lL'],0.176,0.289))
-    l1=float(np.clip(st['lR'],0.176,0.289))
-    K_now,_=interp_lqr(grid,K_tab,ud_tab,0.5*(l0+l1))
+    l0=float(np.clip(st['lL'],grid[0],grid[-1]))
+    l1=float(np.clip(st['lR'],grid[0],grid[-1]))
+    K_now,ud_now=interp_lqr(grid,K_tab,ud_tab,0.5*(l0+l1))
     if s_ref0 is None:
         s_ref0 = st['s']
-    x = np.array([st['s'],st['s_d'],st['phi'],st['phi_d'],st['thL'],
-                  st['thLd'],st['thR'],st['thRd'],st['th_b'],st['pr']])
-    ref = np.zeros(10)
-    ref[0] = s_ref0
-    ref[4] = swing_ref[0]
-    ref[6] = swing_ref[1]
-    ref[8] = pitch_ref
+    # The table was identified in the firmware internal basis.  Construct
+    # physical state/reference first, then apply the same diagonal basis
+    # transform used by BalanceControl_Update.  Keeping this transform in the
+    # Python path prevents the legacy host controller from silently using the
+    # opposite wheel-position and speed signs.
+    x_phys = np.array([st['s'],st['s_d'],st['phi'],st['phi_d'],st['thL'],
+                       st['thLd'],st['thR'],st['thRd'],st['th_b'],st['pr']])
+    ref_phys = np.zeros(10)
+    ref_phys[0] = s_ref0
+    ref_phys[1] = speed_ref
+    ref_phys[4] = swing_ref[0]
+    ref_phys[6] = swing_ref[1]
+    ref_phys[8] = pitch_ref
+    x = STATE_SIGNS * x_phys
+    ref = STATE_SIGNS * ref_phys
     err = x-ref
     err[2] = (err[2]+np.pi)%(2*np.pi)-np.pi
-    err = np.clip(err,[-.5,-1,-.5,-1,-.5,-2,-.5,-2,-.5,-2],
-                  [.5,1,.5,1,.5,2,.5,2,.5,2])
+    error_limit=np.array([firmware_position_error_limit(),1.0,.50,1.0,.50,2.0,.50,2.0,.50,2.0])
+    if 0.0<speed_err_limit<error_limit[1]:
+        error_limit[1]=speed_err_limit
+    err=np.clip(err,-error_limit,error_limit)
     thbd=abs(float(err[9]))
     swd=max(abs(float(err[5])),abs(float(err[7])))
     sw=max(abs(float(err[4])),abs(float(err[6])))
-    if int_state['on']:
-        if thbd>0.60 or swd>1.00 or sw>0.70:
+    if not integral_enabled:
+        int_state.update(on=False,hold=0,isd=0.0,ithb=0.0)
+    elif int_state['on']:
+        if (abs(float(err[8]))>0.45 or thbd>0.60 or
+                swd>1.00 or sw>0.40):
             int_state.update(on=False,hold=0,isd=0.0,ithb=0.0)
-    elif thbd<0.30 and swd<0.50 and sw<0.40:
-        int_state['hold']=min(100,int_state['hold']+1)
-        if int_state['hold']>=100:
-            int_state['on']=True
     else:
-        int_state['hold']=0
+        if abs(float(err[8]))<0.262 and thbd<0.50 and swd<0.80 and sw<0.262:
+            int_state['hold']=min(INT_HOLD,int_state['hold']+1)
+            if int_state['hold']>=INT_HOLD:
+                int_state['on']=True
+        else:
+            int_state['hold']=0
+    feedback=ud_now-K_now@err
     if int_state['on']:
-        int_state['isd']=float(np.clip(int_state['isd']+float(err[1])*0.001,-2,2))
-        int_state['ithb']=float(np.clip(int_state['ithb']+float(err[8])*0.001,-2,2))
-    u = -K_now@err
-    u[0:2] -= 2.0*int_state['isd']
+        # Firmware integrates the physical velocity error before the state
+        # basis sign change.  This makes a forward speed excess accumulate a
+        # positive brake integral and keeps the sign independent of K's basis.
+        speed_error=float(np.clip(st['s_d']-speed_ref,-0.6,0.6))
+        next_isd=float(np.clip(int_state['isd']+speed_error*0.001,
+                               -INT_LIMIT_SD,INT_LIMIT_SD))
+        next_ithb=float(np.clip(int_state['ithb']+float(err[8])*0.001,
+                                -INT_LIMIT_THB,INT_LIMIT_THB))
+        for index in range(2):
+            delta=-FIRMWARE_INT_GAIN_SD*(next_isd-int_state['isd'])
+            candidate=feedback[index]-FIRMWARE_INT_GAIN_SD*next_isd
+            if ((delta>0.0 and candidate>3.0) or
+                    (delta<0.0 and candidate< -3.0)):
+                next_isd=int_state['isd']
+        for index in range(2,4):
+            delta=-INT_GAIN_THB*(next_ithb-int_state['ithb'])
+            candidate=feedback[index]-INT_GAIN_THB*next_ithb
+            if ((delta>0.0 and candidate>12.0) or
+                    (delta<0.0 and candidate< -12.0)):
+                next_ithb=int_state['ithb']
+        int_state['isd']=next_isd
+        int_state['ithb']=next_ithb
+    u=feedback.copy()
+    u[0:2] -= FIRMWARE_INT_GAIN_SD*int_state['isd']
     u[2:4] -= 20.0*int_state['ithb']
-    u[0:2] = np.clip(u[0:2], -3.0, 3.0)
-    u[2:4] = np.clip(u[2:4], -12.0, 12.0)
-    for i,th in enumerate((st['thL'],st['thR'])) if apply_soft_limit else ():
+    if not return_prelimit:
+        u[0:2]=np.clip(u[0:2],-3.0,3.0)
+        u[2:4]=np.clip(u[2:4],-12.0,12.0)
+    soft_limited_sides=((st['thL'],st['thR'])
+                        if apply_soft_limit and not return_prelimit else ())
+    for i,th in enumerate(soft_limited_sides):
         a=abs(th)
         scale=1.0 if a<=0.436332 else max(0.0,(0.523599-a)/(0.523599-0.436332))
         if ((th>0 and u[i+2]>0) or (th<0 and u[i+2]<0)):
@@ -527,7 +626,8 @@ def run_bench_standup(K_tab, ud_tab, grid, bench_height=0.160,
                       remove_bench_on_phase2=False, handover_pushes=(),
                       balance_backend='python', lqr_actuator_bias=(0.,0.,0.,0.),
                       balance_integral_enabled=True, handover_duration_override=None,
-                      handover_rise_override=None):
+                      handover_rise_override=None,candidate_gain_table=None,
+                      task_logic=None):
     """Firmware handover, or explicit legacy mode for before/after comparisons.
 
     The handover itself executes the C implementation. Other controllers remain a
@@ -536,17 +636,38 @@ def run_bench_standup(K_tab, ud_tab, grid, bench_height=0.160,
     without resetting robot position, velocity, references, or controller state.
     handover_pushes contains (delay_s, duration_s, force_y_N) pulses relative to
     phase2 entry, applied at the base COM along world Y (positive is forward).
+    C balance + C handover defaults to executing chassis.c reference and output
+    restriction blocks on host. task_logic='latch_once' changes only position
+    reference release; 'legacy_host' preserves the old simplified task port.
+    The host stops at the firmware swing-recovery boundary because its recovery
+    output path and remaining scheduler/estimator are not reproduced here.
     """
     if handover_mode not in ('firmware', 'legacy'):
         raise ValueError(handover_mode)
-    if balance_backend not in ('python','firmware_c'):
+    if balance_backend not in ('python','firmware_c','candidate_c'):
         raise ValueError(balance_backend)
-    if balance_backend=='firmware_c':
+    if task_logic is None:
+        task_logic=('firmware' if handover_mode=='firmware' and
+                    balance_backend in ('firmware_c','candidate_c') else 'legacy_host')
+    if task_logic not in ('firmware','latch_once','legacy_host'):
+        raise ValueError(task_logic)
+    if task_logic!='legacy_host' and (handover_mode!='firmware' or balance_backend=='python'):
+        raise ValueError('task blocks require both C balance and C handover')
+    native_task=None
+    if balance_backend in ('firmware_c','candidate_c'):
         from balance_host import FirmwareBalance
-        native_balance=FirmwareBalance()
-        actual_grid,actual_k,_,_,_=load_firmware_lqr_table()
-        if not (np.array_equal(grid,actual_grid) and np.array_equal(K_tab,actual_k)):
-            raise ValueError('firmware_c backend requires the exported firmware gain table')
+        if balance_backend=='candidate_c':
+            if not candidate_gain_table:
+                raise ValueError('candidate_c backend needs (table_c, table_h)')
+            native_balance=FirmwareBalance(*candidate_gain_table,include_task=task_logic!='legacy_host')
+        else:
+            native_balance=FirmwareBalance(include_task=task_logic!='legacy_host')
+            actual_grid,actual_k,_,_,_=load_firmware_lqr_table()
+            if not (np.array_equal(grid,actual_grid) and np.array_equal(K_tab,actual_k)):
+                raise ValueError('firmware_c backend requires the exported firmware gain table')
+        if task_logic!='legacy_host':
+            from task_host import FirmwareTask
+            native_task=FirmwareTask(native_balance,latch_once=task_logic=='latch_once')
     actuator_bias=np.asarray(lqr_actuator_bias,float)
     if actuator_bias.shape!=(4,) or not np.all(np.isfinite(actuator_bias)):
         raise ValueError('lqr_actuator_bias must be four finite torques')
@@ -688,6 +809,9 @@ def run_bench_standup(K_tab, ud_tab, grid, bench_height=0.160,
                 print(f"  [t={t:.3f}s] phase2: 台子撤除 (机器人状态不重置)")
         transfer_after_tick=False
         st=state(bd)
+        if native_task is not None:
+            native_task.observe(st,[bd.qpos[jq_b(name)] for name in
+                ('thigh_R','rocker_R1_joint','thigh_L','rocker_L1_joint ')],standup_active)
         if snapshot_callback is not None:
             # Read-only instrumentation; do not forward/step or mutate this live data.
             snapshot_callback(bm, bd, t)
@@ -849,6 +973,12 @@ def run_bench_standup(K_tab, ud_tab, grid, bench_height=0.160,
             blend_alpha=float(np.clip((t-handover_start)/handover_blend_s,0,1))
             phase_name='HANDOVER' if blend_alpha<1.0 else 'LQR_BAL'
         if firmware_handover and handover.started:
+            if native_task is not None:
+                # chassis.c computes references BEFORE advancing handover alpha.
+                task_ref=native_task.references(handover,dt)
+                s_ref0=float(task_ref.position_ref)
+                lqr_pitch_ref=float(task_ref.pitch)
+                lqr_swing_ref=list(task_ref.leg_swing)
             handover_lib.StandupHandover_Update(ct.byref(handover),ct.byref(observation),dt)
             blend_alpha=float(handover.alpha)
             phase_name='HANDOVER' if blend_alpha<1.0 else 'LQR_BAL'
@@ -963,8 +1093,8 @@ def run_bench_standup(K_tab, ud_tab, grid, bench_height=0.160,
                 limit=50.0 if phase==0 else 8.0
                 force=[float(np.clip(f,-limit,limit)) for f in force]
 
-        # Body pitch reference and swing reference slew exactly as the C task.
-        if not standup_active or handover_start is not None:
+        # Historical Python reference port, retained only for explicit comparison.
+        if native_task is None and (not standup_active or handover_start is not None):
             if s_ref0 is None:
                 s_ref0=st['s']
             if not lqr_pitch_init:
@@ -1041,36 +1171,81 @@ def run_bench_standup(K_tab, ud_tab, grid, bench_height=0.160,
         if use_lqr:
             if firmware_handover and blend_alpha<1.:
                 int_state={'on':False,'hold':0,'isd':0.,'ithb':0.}
-            if balance_backend=='firmware_c':
+            if balance_backend in ('firmware_c','candidate_c'):
+                speed_err_limit=(native_task.speed_err_limit(handover) if native_task is not None
+                    else 0.12 if firmware_handover and handover.started and
+                    (blend_alpha<1. or handover.still_time<1.000) else 1.0)
                 u_lqr=np.array(native_balance.command(st,s_ref0,lqr_pitch_ref,lqr_swing_ref,
-                    integral_enabled=balance_integral_enabled and blend_alpha>=1. and all(contact_on)))
+                    integral_enabled=balance_integral_enabled and blend_alpha>=1. and all(contact_on),
+                    speed_err_limit=speed_err_limit))
                 bc=native_balance.controller
                 int_state=dict(on=bool(bc.int_on),hold=int(bc.int_hold),
                                isd=float(bc.i_sd),ithb=float(bc.i_thb))
             else:
+                speed_err_limit=(0.12 if firmware_handover and handover.started and
+                    (blend_alpha<1. or handover.still_time<1.000) else 1.0)
                 u_lqr=bench_lqr_command(K_tab,ud_tab,grid,st,s_ref0,
                                         lqr_pitch_ref,lqr_swing_ref,int_state,
-                                        apply_soft_limit=not firmware_handover)
+                                        apply_soft_limit=not firmware_handover,
+                                        integral_enabled=(balance_integral_enabled and
+                                            firmware_lqr_integral_enabled() and
+                                            blend_alpha>=1. and all(contact_on)),
+                                        speed_err_limit=speed_err_limit,
+                                        return_prelimit=(
+                                            (firmware_handover and handover.started) or
+                                            (standup_active and handover_start is not None)))
             if standup_active and handover_start is not None:
                 u=(1.0-blend_alpha)*u_stand+blend_alpha*u_lqr
             else:
                 u=u_lqr
             if firmware_handover:
-                blended=Quad(*u)
+                # The production task blends unsaturated LQR feedback.
+                blended=Quad(*(native_balance.controller.u if balance_backend in
+                               ('firmware_c','candidate_c') else u))
                 handover_lib.StandupHandover_Blend(ct.byref(handover),blended)
                 u=np.array(blended)
                 u[:2]=np.clip(u[:2],-3,3)
                 u[2:]=np.clip(u[2:],-20,20)
-                for side,th in enumerate((st['thL'],st['thR'])):
-                    scale=float(np.clip((.523599-abs(th))/(.523599-.436332),0,1))
-                    if th*u[side+2]>0:
-                        u[side+2]*=scale
+                if native_task is not None:
+                    u=np.asarray(native_task.limit(u,handover,dt))
+                else:
+                    for side,th in enumerate((st['thL'],st['thR'])):
+                        scale=float(np.clip((.523599-abs(th))/(.523599-.436332),0,1))
+                        if th*u[side+2]>0:
+                            u[side+2]*=scale
         else:
             u=u_stand
 
         if trajectory_out is not None:
+            task_debug=(native_task.debug() if native_task is not None else
+                dict(position_ref_valid=s_ref0 is not None,attitude_stable_ticks=0,
+                     soft_ticks=0,swing_recover_required=False))
+            detail={}
+            channels=('wl','wr','hl','hr')
+            states=('position','speed','yaw','yaw_rate','swing_l','swing_rate_l',
+                    'swing_r','swing_rate_r','pitch','pitch_rate')
+            for channel in channels:
+                for name in states:
+                    detail[f'term_{channel}_{name}']=0.
+                for name in ('prelimit','lqr_clipped','integral'):
+                    detail[f'u_{channel}_{name}']=0.
+            for name in states:
+                detail[f'error_{name}']=0.
+            if use_lqr and balance_backend in ('firmware_c','candidate_c'):
+                errors=np.asarray(bc.x_err,dtype=float)
+                contributions=-np.asarray(bc.K,dtype=float)*errors[np.newaxis,:]
+                for column,name in enumerate(states):
+                    detail[f'error_{name}']=float(errors[column])
+                for index,channel in enumerate(channels):
+                    for column,name in enumerate(states):
+                        detail[f'term_{channel}_{name}']=float(contributions[index,column])
+                    detail[f'u_{channel}_prelimit']=float(bc.u[index])
+                    detail[f'u_{channel}_lqr_clipped']=float(u_lqr[index])
+                    # Residual includes float summation rounding (<1e-6 Nm).
+                    detail[f'u_{channel}_integral']=float(bc.u[index]-contributions[index].sum())
             trajectory_out.append({
                 't':t, 'phase':phase_name,
+                'task_logic':task_logic,
                 'firmware_phase':(2 if blend_alpha<1. else 3)
                     if firmware_handover and handover.started else phase,
                 'bench_present':bench_present,
@@ -1078,6 +1253,18 @@ def run_bench_standup(K_tab, ud_tab, grid, bench_height=0.160,
                 'integral_on':bool(int_state['on']),
                 'integral_speed':float(int_state['isd']),
                 'integral_pitch':float(int_state['ithb']),
+                'integral_hold_ticks':int(int_state['hold']),
+                'position':st['s'], 'position_ref':float(s_ref0 if s_ref0 is not None else st['s']),
+                'pitch_ref':lqr_pitch_ref,
+                'swing_ref_l':lqr_swing_ref[0], 'swing_ref_r':lqr_swing_ref[1],
+                'pitch_rate':st['pr'], 'swing_rate_l':st['thLd'], 'swing_rate_r':st['thRd'],
+                'contact_detect_l':bool(contact_on[0]), 'contact_detect_r':bool(contact_on[1]),
+                'handover_still_time':float(handover.still_time) if firmware_handover else 0.,
+                **task_debug,
+                'speed_err_limit':(float(native_balance.controller.speed_err_limit)
+                    if balance_backend in ('firmware_c','candidate_c') else
+                    .12 if firmware_handover and handover.started and
+                        (blend_alpha<1. or handover.still_time<1.000) else 1.0),
                 'leg_l':st['lL'], 'leg_r':st['lR'],
                 'swing_l':st['thL'], 'swing_r':st['thR'],
                 'pitch':st['th_b'], 'speed':st['s_d'],
@@ -1086,6 +1273,7 @@ def run_bench_standup(K_tab, ud_tab, grid, bench_height=0.160,
                 'leg_ref_l':leg_ref[0], 'leg_ref_r':leg_ref[1],
                 'force_l':force[0], 'force_r':force[1],
                 'wheel_l':float(u[0]), 'wheel_r':float(u[1]),
+                'hip_l':float(u[2]), 'hip_r':float(u[3]),
                 'wheel_floor_contacts':wheel_floor,
                 'wheel_ground_count':wheel_ground_count,
                 'normal_load_l':normal_load[0], 'normal_load_r':normal_load[1],
@@ -1096,7 +1284,12 @@ def run_bench_standup(K_tab, ud_tab, grid, bench_height=0.160,
                 'blend':blend_alpha,
                 'height_ref_l':float(handover.height_ref[0]) if firmware_handover and handover.started else h_ref[0],
                 'height_ref_r':float(handover.height_ref[1]) if firmware_handover and handover.started else h_ref[1],
+                **detail,
             })
+
+        if native_task is not None and not standup_active and native_task.debug()['swing_recover_required']:
+            fail_reason=f'firmware_swing_recovery_boundary_at_t={t:.3f}s'
+            break
 
         settling.append(bool(use_lqr and wheel_ground_count==2 and bench_normal<1.
             and abs(st['th_b'])<.15 and abs(st['thL'])<.15 and abs(st['thR'])<.15
@@ -1104,21 +1297,11 @@ def run_bench_standup(K_tab, ud_tab, grid, bench_height=0.160,
             and abs(st['lL']*np.cos(st['thL'])-.190)<.005
             and abs(st['lR']*np.cos(st['thR'])-.190)<.005))
 
-        # Apply the same virtual-to-joint Jacobian and coupling correction as OutputMap_Apply.
+        # Execute OutputMap_Apply itself; no simulation-specific compensation.
         actual_u=(u+actuator_bias if use_lqr else u).copy()
         actual_u[:2]=np.clip(actual_u[:2],-3.,3.)
         actual_u[2:]=np.clip(actual_u[2:],-20.,20.)
-        tau_r=actual_u[3]-couple_k(st['lR'])*force[1]
-        tau_l=actual_u[2]-couple_k(st['lL'])*force[0]
-        tR=np.array([st['alR'],st['blR']])*force[1]+np.array([st['atR'],st['btR']])*tau_r
-        tL=np.array([st['alL'],st['blL']])*force[0]+np.array([st['atL'],st['btL']])*tau_l
-        bd.ctrl[:]=0.0
-        bd.ctrl[aid_b('thigh_R_motor')]=np.clip(tR[0],-40,40)
-        bd.ctrl[aid_b('rocker_R1_joint_motor')]=np.clip(tR[1],-40,40)
-        bd.ctrl[aid_b('thigh_L_motor')]=np.clip(tL[0],-40,40)
-        bd.ctrl[aid_b('rocker_L1_joint _motor')]=np.clip(tL[1],-40,40)
-        bd.ctrl[aid_b('wheel_L_motor')]=actual_u[0]
-        bd.ctrl[aid_b('wheel_R_motor')]=actual_u[1]
+        apply_firmware_output(bm,bd,force,actual_u)
         bd.xfrc_applied[base_body,1]=push_force_y
         step_control_period(bm,bd)
         if viewer is not None:

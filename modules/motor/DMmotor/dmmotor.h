@@ -133,6 +133,7 @@ typedef struct
     float pid_ref;
     volatile Motor_Working_Type_e stop_flag; // Requested state, independent of feedback.
     volatile uint8_t feedback_online;
+    volatile uint8_t reonline_pending; /* 反馈重新上线沿, 等电机任务重新握手 */
     CANInstance *motor_can_instace;
     DaemonInstance *motor_daemon;
     DM_Motor_Type_e dm_motor_type;

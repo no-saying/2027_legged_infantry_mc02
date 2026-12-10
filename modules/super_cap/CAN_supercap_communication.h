@@ -103,8 +103,11 @@ typedef struct
     uint32_t LastCapTick;       // 最近一次有效状态帧时间戳
     uint32_t NowCapTick;
     uint32_t DeltaCapTick;
+    uint32_t EnergyUpdateTick;  // 上次累计底盘能量的时刻
     uint32_t chassis_energy_in_gamming; // 累计底盘能量, J
+    float chassis_energy_fraction_j;    // 保留不足 1 J 的累计量
     uint32_t ErrorCount;
+    volatile uint8_t StatusReceived;    // 至少收到过一帧有效 0x2C7
 } SuperCap_s;
 
 /* 读取接口 */

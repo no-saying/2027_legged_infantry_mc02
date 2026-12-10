@@ -4,6 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 import subprocess
 import tempfile
+import shutil
 
 Pair=ct.c_float*2
 Quad=ct.c_float*4
@@ -26,25 +27,48 @@ class Reference(ct.Structure):
 class Controller(ct.Structure):
     _fields_=[('K',Ten*4),('x_err',Ten),('u_d',Quad),('u',Quad),
         ('i_sd',ct.c_float),('i_thb',ct.c_float),('int_hold',ct.c_uint16),
-        ('int_on',ct.c_uint8),('valid',ct.c_uint8),('int_inhibit',ct.c_uint8)]
+        ('int_on',ct.c_uint8),('valid',ct.c_uint8),('int_inhibit',ct.c_uint8),
+        ('speed_err_limit',ct.c_float)]
 
 
-@lru_cache(maxsize=1)
-def load_balance():
+@lru_cache(maxsize=None)
+def load_balance(gain_table_c=None,gain_table_h=None,include_task=False,position_error_limit=None):
     root=Path(__file__).resolve().parents[2]
     chassis=root/'application/chassis'
-    sources=[chassis/'balance_task/balance_control.c']+[
-        chassis/'model'/n for n in ('lqr_gain.c','lqr_ident_table.c',
-                                    'chassis_model.c','leg_geometry.c','model_generated.c')]
     directory=Path(tempfile.mkdtemp(prefix='balance_host_'))
     library=directory/'balance.so'
+    sources=[chassis/'balance_task/balance_control.c']
+    if gain_table_c is not None or gain_table_h is not None:
+        if gain_table_c is None or gain_table_h is None:
+            raise ValueError('both candidate gain table C and header are required')
+        candidate_c=Path(gain_table_c).resolve()
+        candidate_h=Path(gain_table_h).resolve()
+        if not candidate_c.is_file() or not candidate_h.is_file():
+            raise FileNotFoundError('candidate gain table is incomplete')
+        shutil.copy2(candidate_c,directory/'lqr_ident_table.c')
+        shutil.copy2(candidate_h,directory/'lqr_ident_table.h')
+        shutil.copy2(chassis/'model/lqr_gain.c',directory/'lqr_gain.c')
+        sources += [directory/'lqr_gain.c',directory/'lqr_ident_table.c']
+    else:
+        sources += [chassis/'model/lqr_gain.c',chassis/'model/lqr_ident_table.c']
+    sources += [chassis/'model'/n for n in
+                ('chassis_model.c','leg_geometry.c','model_generated.c')]
+    if include_task:
+        from task_host import write_task_adapter
+        sources.append(write_task_adapter(directory,chassis))
+        sources.append(chassis/'balance_task/standup_handover.c')
     layout=directory/'layout.c'
     layout.write_text('#include "balance_control.h"\n#include <stddef.h>\n'
         'size_t host_controller_size(void) { return sizeof(BalanceControl_t); }\n'
         'size_t host_state_size(void) { return sizeof(ChassisState_t); }\n'
         'size_t host_reference_size(void) { return sizeof(ChassisRef_t); }\n')
     command=['cc','-std=c99','-Wall','-Wextra','-Werror','-shared','-fPIC']
-    for path in (chassis,chassis/'model',chassis/'balance_task'):
+    if position_error_limit is not None:
+        import math
+        if not math.isfinite(position_error_limit) or position_error_limit <= 0.:
+            raise ValueError('position_error_limit must be finite and positive')
+        command.append(f'-DLQR_POSITION_ERROR_LIMIT={float(position_error_limit)}f')
+    for path in (directory,chassis,chassis/'model',chassis/'balance_task'):
         command+=['-I',str(path)]
     subprocess.run(command+[str(p) for p in sources]+[str(layout),'-o',str(library),'-lm'],check=True)
     lib=ct.CDLL(str(library))
@@ -64,20 +88,26 @@ def load_balance():
 
 
 class FirmwareBalance:
-    def __init__(self):
-        self.lib=load_balance()
+    def __init__(self,gain_table_c=None,gain_table_h=None,include_task=False):
+        self.lib=load_balance(gain_table_c,gain_table_h,include_task)
         self.controller=Controller()
         self.lib.BalanceControl_Init(ct.byref(self.controller))
 
-    def command(self,st,position_ref,pitch_ref,swing_ref,integral_enabled=True):
-        state=State(st['s'],st['s_d'],st['phi'],st['phi_d'],
-            Pair(st['thL'],st['thR']),Pair(st['thLd'],st['thRd']),st['th_b'],st['pr'])
+    def command(self,st,position_ref,pitch_ref,swing_ref,integral_enabled=True,
+                speed_err_limit=1.0,speed_ref=0.0):
         ref=Reference()
         ref.position_ref=position_ref
         ref.pitch=pitch_ref
+        ref.speed_ref=speed_ref
         ref.leg_swing=Pair(*swing_ref)
         ref.gain_mask=0x3ff
+        return self.command_reference(st,ref,integral_enabled,speed_err_limit)
+
+    def command_reference(self,st,ref,integral_enabled=True,speed_err_limit=1.0):
+        state=State(st['s'],st['s_d'],st['phi'],st['phi_d'],
+            Pair(st['thL'],st['thR']),Pair(st['thLd'],st['thRd']),st['th_b'],st['pr'])
         output=Quad()
+        self.controller.speed_err_limit=speed_err_limit
         self.lib.BalanceControl_SetIntegralEnabled(ct.byref(self.controller),integral_enabled)
         ret=self.lib.BalanceControl_Update(ct.byref(self.controller),ct.byref(state),
                                           ct.byref(ref),Pair(st['lL'],st['lR']),output)

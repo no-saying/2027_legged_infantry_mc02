@@ -24,4 +24,10 @@ int OutputMap_Apply(const JointState_t *joints, const LegLengthCtrl_t *leg_ctrl,
                     DJIMotorInstance *wheels[CHASSIS_WHEEL_NUM],
                     DMMotorInstance *legs[4], uint8_t enable);
 
+/* Experimental recovery-only mapping for continuously tracked front joints. */
+int OutputMap_ApplyRotary(const JointState_t *joints, const LegLengthCtrl_t *leg_ctrl,
+                          const ChassisVirtualInput_t *u,
+                          DJIMotorInstance *wheels[CHASSIS_WHEEL_NUM],
+                          DMMotorInstance *legs[4], uint8_t enable);
+
 #endif /* CHASSIS_OUTPUT_MAP_H */

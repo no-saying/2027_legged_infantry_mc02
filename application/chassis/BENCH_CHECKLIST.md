@@ -1,7 +1,7 @@
 # 底盘台架检查清单
 
 > 适用固件：`application/chassis` 新调度（1 kHz 估计/状态机，200 Hz 检测）
-> 当前状态：`CHASSIS_CONTROL_ENABLE = 0`（电机保持停止），功率限制未接入
+> 当前源码默认 `CHASSIS_CONTROL_ENABLE = 1`、`CHASSIS_DEBUG_ENABLE = 1`、`chassis_balance_arm = 0`。进入 MATURE 后，未 arm 时调试驻车保持仍会给腿部输出小力矩；功率限制未接入。
 
 ## 推荐台架测试方式（先看这一节）
 
@@ -40,7 +40,7 @@
 ### 安全功能现状
 - [x] USB `E,1` 急停：已接入 `chassis.host_cmd->estop`，锁存并让 FSM 进入 `DEAD`
 - [ ] 直接力矩命令看门狗：USB 断线/停止发送后 100~200 ms 内自动 0 力矩（尚未实现；
-      当前依靠 `CHASSIS_CONTROL_ENABLE=0` 与 `MotorSafeHold`）
+      只在未启用输出、未进入其它调试输出时才由 `MotorSafeHold` 兜底）
 
 ### 不建议的方式
 - 一上来就用 `vx,az` 跑整机 LQR
@@ -124,8 +124,7 @@ CAN 已加 **bus-off 自动恢复**：总线无人应答时控制器会自行恢
 > `vx/az` -> `ctx.ref.speed_ref` / `ctx.ref.yaw_rate_ref`
 > -> `BalanceControl` LQR -> `OutputMap`
 >
-> 默认 `CHASSIS_CONTROL_ENABLE = 0`，只解析不驱动；要实际驱动需在
-> [chassis.c](chassis.c) 把它改为 1。
+> 当前源码默认 `CHASSIS_CONTROL_ENABLE = 1`。起身/LQR 仍需 `B,1` arm；未 arm 时调试驻车保持可能输出腿部保持力矩。只读检查应显式把控制开关设为 0。
 >
 > 示例：
 
@@ -250,10 +249,9 @@ E,0        # 解除急停
 
 ## 8. Mature 控制（确认以上全部通过后再做）
 
-### 8.1 打开控制
-- [ ] 把 `application/chassis/chassis.c` 的
-      `#define CHASSIS_CONTROL_ENABLE 0` 改为 `1`
-- [ ] 或者编译时加 `-DCHASSIS_CONTROL_ENABLE=1`
+### 8.1 确认控制配置
+- [ ] 核对实际编译使用的 `CHASSIS_CONTROL_ENABLE`。当前源码默认值为 `1`
+- [ ] 起身/LQR 需通过 `B,1` arm；未 arm 时调试驻车保持仍可能输出腿部保持力矩
 - [ ] 建议先把 `JOINT_TORQUE_MAX`、轮 ±6 N·m 临时调小（如关节 ±5 N·m），限流电源
 
 ### 8.2 中性点检查（l = 0.25 m，姿态水平）

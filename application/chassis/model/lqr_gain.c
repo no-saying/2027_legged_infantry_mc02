@@ -158,3 +158,57 @@ void LQRTrim_Get(float leg_len_left, float leg_len_right,
     *swing_ref = lqr_ident_trim_swing[index]
                + t * (lqr_ident_trim_swing[index + 1] - lqr_ident_trim_swing[index]);
 }
+
+void LQRSupport_Get(float leg_len_left, float leg_len_right, float force[2])
+{
+    (void)leg_len_left;
+    (void)leg_len_right;
+    if (!force) return;
+    force[0] = force[1] = 0.0f;
+#if defined(LQR_IDENT_HAS_SUPPORT_TRIM) && LQR_IDENT_HAS_SUPPORT_TRIM
+    const float length[2] = {leg_len_left, leg_len_right};
+    for (int side = 0; side < 2; ++side) {
+        int index = 0;
+        float t = 0.0f;
+        if (LQR_IDENT_GRID_N > 1) {
+            while (index < LQR_IDENT_GRID_N - 2 && length[side] > lqr_ident_grid[index+1]) index++;
+            t = (length[side] - lqr_ident_grid[index]) /
+                (lqr_ident_grid[index+1] - lqr_ident_grid[index]);
+            t = fmaxf(0.0f, fminf(1.0f, t));
+        }
+        force[side] = lqr_ident_support_force[index][side];
+        if (LQR_IDENT_GRID_N > 1)
+            force[side] += t * (lqr_ident_support_force[index+1][side] - force[side]);
+    }
+#endif
+}
+
+void LQRTrimLegs_Get(float leg_len_left, float leg_len_right, float swing_ref[2])
+{
+    if (swing_ref == NULL)
+        return;
+#if defined(LQR_IDENT_HAS_LEG_TRIMS) && LQR_IDENT_HAS_LEG_TRIMS
+    float length = 0.5f * (leg_len_left + leg_len_right);
+    float t = 0.0f;
+    int index = 0, side;
+    if (LQR_IDENT_GRID_N > 1)
+    {
+        while (index < LQR_IDENT_GRID_N - 2 && length > lqr_ident_grid[index + 1])
+            index++;
+        t = (length - lqr_ident_grid[index]) /
+            (lqr_ident_grid[index + 1] - lqr_ident_grid[index]);
+        t = fmaxf(0.0f, fminf(1.0f, t));
+    }
+    for (side = 0; side < 2; side++)
+    {
+        swing_ref[side] = lqr_ident_trim_swing_lr[index][side];
+        if (LQR_IDENT_GRID_N > 1)
+            swing_ref[side] += t * (lqr_ident_trim_swing_lr[index + 1][side] -
+                                  lqr_ident_trim_swing_lr[index][side]);
+    }
+#else
+    float pitch, swing;
+    LQRTrim_Get(leg_len_left, leg_len_right, &pitch, &swing);
+    swing_ref[0] = swing_ref[1] = swing;
+#endif
+}

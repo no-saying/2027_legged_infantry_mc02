@@ -15,8 +15,8 @@
 #include "master_process.h"
 #include "stdint.h"
 
-/* 开发板类型定义,烧录时注意不要弄错对应功能;修改定义后需要重新编译,只能存在一个定义! */
-//#define ONE_BOARD // 单板控制整车
+/* 开发板类型定义,烧录时注意不要弄错对应功能;修改定义后需要重新编译,只能存在一个定义!
+ * 双板架构: 底盘板 + 云台板 (不再支持单板 ONE_BOARD). */
 #define CHASSIS_BOARD //底盘板
 //#define GIMBAL_BOARD // 云台板
 //ENABLE_ROLL_90_ROTATION
@@ -49,9 +49,7 @@
 
 
 // 检查是否出现主控板定义冲突,只允许一个开发板定义存在,否则编译会自动报错
-#if (defined(ONE_BOARD) && defined(CHASSIS_BOARD)) || \
-    (defined(ONE_BOARD) && defined(GIMBAL_BOARD)) ||  \
-    (defined(CHASSIS_BOARD) && defined(GIMBAL_BOARD))
+#if defined(CHASSIS_BOARD) && defined(GIMBAL_BOARD)
 #error Conflict board definition! You can only define one board type.
 #endif
 
@@ -173,81 +171,119 @@ typedef struct
  *
  */
 // cmd发布的底盘控制数据,由chassis订阅
-
 typedef struct
 {
-    // 控制部分
-    float vx;           // 前进方向速度 Vx
-    float vy;           // 横移方向速度 Vy
-    float wz;           // 旋转速度     w
-    float offset_angle; // 底盘和归中位置的夹角
+    float vx;            // 前进方向速度 m/s
+    float vy;            // 横移方向速度 m/s
+    float wz;            // 旋转速度 rad/s
+    float offset_angle;  // 底盘和归中位置的夹角 rad
     chassis_mode_e chassis_mode;
-    uint16_t chassis_power_limit; // 底盘功率限制,单位W
-    // UI部分
-    //  ...
+    uint16_t chassis_power_limit; // W
     int friction_mode;
     int bullet_speed;
     uint16_t cap_power;
+    uint8_t estop;        // 云台板急停位
+    uint8_t jump_request; // 手动跳跃请求 (13.8)
+    uint8_t jump_enable;  // 跳跃功能开关
+    uint8_t work_mode;    // ChassisWorkMode_e 请求
 } Chassis_Ctrl_Cmd_s;
 
-typedef struct
-{
-    // 控制部分
-    float vx;           // 前进方向速度 Vx
-    float vy;           // 横移方向速度 Vy
-    // float wz;           // 旋转速度     w
-    // float offset_angle; // 底盘和归中位置的夹角
-    // chassis_mode_e chassis_mode;
-    // uint16_t chassis_power_limit; // 底盘功率限制,单位W
-    // // UI部分
-    // //  ...
-    // int friction_mode;
-    // int bullet_speed;
-    // uint16_t cap_power;
-} Chassis_Ctrl_Cmd_1s;
 
-typedef struct
-{
-    // 控制部分
-    // float vx;           // 前进方向速度 Vx
-    // float vy;           // 横移方向速度 Vy
-    float wz;           // 旋转速度     w
-    float offset_angle; // 底盘和归中位置的夹角
-    // chassis_mode_e chassis_mode;
-    // uint16_t chassis_power_limit; // 底盘功率限制,单位W
-    // // UI部分
-    // //  ...
-    // int friction_mode;
-    // int bullet_speed;
-    // uint16_t cap_power;
-} Chassis_Ctrl_Cmd_2s;
+/* ---------------- 上下板 CAN 协议 (双板) ----------------
+ * CAN 标准帧 8 字节; 所有包 pack(1) 精确 8 字节, little-endian。
+ * 方向: 云台板 -> 底盘板 (命令) / 底盘板 -> 云台板 (反馈)。
+ * 详见 doc/上下板CAN协议.md。
+ */
+#define CHASSIS_CAN_ID_G2C_MOTION   0x312U
+#define CHASSIS_CAN_ID_G2C_HEADING  0x313U
+#define CHASSIS_CAN_ID_G2C_AUX      0x314U
+#define CHASSIS_CAN_ID_C2G_STATE    0x311U
+#define CHASSIS_CAN_ID_C2G_LEG      0x315U
+#define CHASSIS_CAN_ID_C2G_STATUS   0x316U
 
+/* MOTION.flags */
+#define CHASSIS_MOTION_ESTOP       0x01U
+#define CHASSIS_MOTION_ZERO_FORCE  0x02U
+#define CHASSIS_MOTION_JUMP_REQ    0x04U
+#define CHASSIS_MOTION_JUMP_EN     0x08U
+
+/* HEADING.flags */
+#define CHASSIS_HEADING_SUPERCAP   0x01U
+#define CHASSIS_HEADING_UI_INIT    0x02U
+#define CHASSIS_HEADING_LEG_SWITCH 0x04U
+#define CHASSIS_HEADING_REVERSE    0x08U
+
+/* STATUS.flags */
+#define CHASSIS_STATUS_ARMED       0x01U
+#define CHASSIS_STATUS_GROUND_L    0x02U
+#define CHASSIS_STATUS_GROUND_R    0x04U
+#define CHASSIS_STATUS_VALID       0x08U
+#define CHASSIS_STATUS_READY       0x10U
+#define CHASSIS_STATUS_HANDOVER    0x20U
+
+/* 0x312 云台板->底盘板: 运动指令 (200 Hz) */
 typedef struct
 {
-    // 控制部分
-    // float vx;           // 前进方向速度 Vx
-    // float vy;           // 横移方向速度 Vy
-    // float wz;           // 旋转速度     w
-    // float offset_angle; // 底盘和归中位置的夹角
-    chassis_mode_e chassis_mode;
-    uint8_t supercap_enable;
-    uint8_t ui_init_enable;
-    friction_mode_e friction_mode;
-    chassis_peek_mode peek_mode;
-    // uint16_t chassis_power_limit; // 底盘功率限制,单位W
-    // // UI部分
-    // //  ...
-    // int friction_mode;
-    // int bullet_speed;
-    // uint16_t cap_power;
-} Chassis_Ctrl_Cmd_3s;
+    int16_t vx_mmps;   /* 前进速度, mm/s (线上沿用云台板遥控符号, 底盘接收后取反) */
+    int16_t vy_mmps;   /* 横移速度, mm/s */
+    int16_t wz_mrads;  /* 旋转角速度, 0.001 rad/s */
+    uint8_t flags;     /* CHASSIS_MOTION_* */
+    uint8_t seq;       /* 递增序号, 仅诊断 */
+} Chassis_Ctrl_Motion_s;
+
+/* 0x313 云台板->底盘板: 航向基准/工作模式/底盘模式 (100 Hz) */
 typedef struct
 {
-    uint8_t reverse_flag;
-    chassis_mode_leg chassis_mode_leg;
-    uint8_t leg_switch;
-    float hang_height;
-} Chassis_Ctrl_Cmd_4s;
+    int16_t yaw_rel_cdeg; /* 云台 yaw 相对角, 0.01 deg (Follow 的航向基准) */
+    uint8_t work_mode;    /* ChassisWorkMode_e: 0 Depart / 1 Follow / 2 Gyro */
+    uint8_t chassis_mode; /* chassis_mode_e 0..3 */
+    uint8_t leg_mode;     /* chassis_mode_leg 0..2 */
+    uint8_t flags;        /* CHASSIS_HEADING_* */
+    uint16_t reserved;
+} Chassis_Ctrl_Heading_s;
+
+/* 0x314 云台板->底盘板: 辅助设置 (50 Hz) */
+typedef struct
+{
+    uint8_t friction_mode;  /* friction_mode_e */
+    uint8_t peek_mode;      /* chassis_peek_mode */
+    uint8_t bullet_speed;   /* Bullet_Speed_e */
+    uint8_t reserved;
+    uint16_t power_limit_w; /* W */
+    uint16_t hang_height_mm;
+} Chassis_Ctrl_Aux_s;
+
+/* ---------------- 底盘板 -> 云台板 反馈 ---------------- */
+
+/* 0x311 STATE (100 Hz): 底盘运动/姿态, 供云台杆臂补偿 */
+typedef struct
+{
+    int16_t vx_mmps;
+    int16_t wz_mrads;
+    int16_t pitch_cdeg; /* 0.01 deg, 抬头为正 */
+    int16_t roll_cdeg;
+} Chassis_Fb_State_s;
+
+/* 0x315 LEG (100 Hz) */
+typedef struct
+{
+    uint16_t len_l_mm;
+    uint16_t len_r_mm;
+    int16_t support_l_n;
+    int16_t support_r_n;
+} Chassis_Fb_Leg_s;
+
+/* 0x316 STATUS (50~100 Hz) */
+typedef struct
+{
+    uint16_t power_w;
+    uint16_t limit_w;
+    uint8_t mode; /* ChassisMode_e */
+    uint8_t fault; /* FaultLevel_e */
+    uint8_t flags; /* CHASSIS_STATUS_* */
+    uint8_t supercap_pct;
+} Chassis_Fb_Status_s;
+
 // cmd发布的云台控制数据,由gimbal订阅
 typedef struct
 { // 云台角度控制

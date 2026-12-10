@@ -14,9 +14,11 @@
  *   INS.Pitch = -3.230°   (旧板)
  *   换板后重标定(2026-12-06): Roll +0.705°, Pitch -4.388°
  * 扣除后车体水平时输出 pitch/roll 均为 0, 控制器的 level 参考才与物理水平面一致。
- * 重新标定: 车体水平静止, 读 INS.Roll/INS.Pitch 的均值, 替换下面两个常数。 */
-#define IMU_ROLL_ZERO_DEG  (0.705f)
-#define IMU_PITCH_ZERO_DEG (-4.388f)
+ * 重新标定: 车体水平静止, 读 INS.Roll/INS.Pitch 的均值, 替换下面两个常数。
+ * 2026-12-08 台架重标定: 当前姿态下 out roll=0.434°, out pitch=1.640°;
+ * 新零位 = out + 旧零位: roll 0.434+0.705=1.138°, pitch 1.640-4.388=-2.748°。 */
+#define IMU_ROLL_ZERO_DEG  (1.138f)
+#define IMU_PITCH_ZERO_DEG (-2.748f)
 #define IMU_ROLL_ZERO_RAD  (IMU_ROLL_ZERO_DEG * DEGTO_RAD)
 #define IMU_PITCH_ZERO_RAD (IMU_PITCH_ZERO_DEG * DEGTO_RAD)
 
@@ -60,6 +62,16 @@ int IMUAttitude_Update(IMUState_t *out)
     out->roll = roll;
     out->pitch = pitch;
     out->yaw = ins->Yaw * DEGTO_RAD;
+    {
+        const float *q = INS_GetQuaternion();
+        float norm = q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3];
+        float gx = 2.0f*(q[1]*q[3]-q[0]*q[2]);
+        float gy = 2.0f*(q[0]*q[1]+q[2]*q[3]);
+        float gz = q[0]*q[0]-q[1]*q[1]-q[2]*q[2]+q[3]*q[3];
+        out->tilt_valid = isfinite(norm) && norm > 0.5f && norm < 1.5f &&
+            isfinite(gx) && isfinite(gy) && isfinite(gz) &&
+            gx*gx+gz*gz > 0.01f*norm*norm && gy*gy+gz*gz > 0.01f*norm*norm;
+    }
 
     for (i = 0; i < 3; i++)
     {

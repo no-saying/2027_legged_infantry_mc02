@@ -58,6 +58,36 @@ class StandupHandoverTest(unittest.TestCase):
         self.lib.StandupHandover_Blend(ct.byref(self.h), u)
         self.assertEqual(list(u), [-2., 2., -3., 3.])
 
+    def test_raw_feedback_changes_pass_through_before_saturation(self):
+        self.start()
+        self.update()
+        self.update()
+        first = Quad(1., -1., 23., -23.)
+        self.lib.StandupHandover_Blend(ct.byref(self.h), first)
+        changed = Quad(1., -1., 26., -26.)
+        self.lib.StandupHandover_Blend(ct.byref(self.h), changed)
+        # Hold time fixed to isolate the feedback increment from bias decay.
+        self.assertAlmostEqual(changed[2] - first[2], 3., places=4)
+        self.assertAlmostEqual(changed[3] - first[3], -3., places=4)
+
+    def test_opposing_startup_torque_disappears_within_50ms_both_directions(self):
+        for sign in (-1., 1.):
+            with self.subTest(sign=sign):
+                self.lib.StandupHandover_Start(ct.byref(self.h), ct.byref(self.o),
+                                               Quad(3.*sign, 3.*sign, -11.*sign, -14.*sign))
+                self.update()
+                u = Quad(-8.*sign, -8.*sign, 23.*sign, 26.*sign)
+                self.lib.StandupHandover_Blend(ct.byref(self.h), u)
+                self.assertEqual(list(u), [3.*sign, 3.*sign, -11.*sign, -14.*sign])
+                for _ in range(51):
+                    self.update()
+                    u = Quad(-8.*sign, -8.*sign, 23.*sign, 26.*sign)
+                    self.lib.StandupHandover_Blend(ct.byref(self.h), u)
+                    self.assertLessEqual(max(abs(u[0]), abs(u[1])), 3.)
+                    self.assertLessEqual(max(abs(u[2]), abs(u[3])), 14.)
+                self.assertEqual(list(u), [-3.*sign, -3.*sign, 12.*sign, 12.*sign])
+                self.assertLess(self.h.alpha, .1)
+
     def test_height_starts_without_a_step_reaches_190_and_pauses_on_load_loss(self):
         self.start()
         initial = list(self.h.height_ref)

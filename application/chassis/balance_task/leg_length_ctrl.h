@@ -14,8 +14,9 @@ typedef struct
     PIDInstance pid[CHASSIS_LEG_NUM];
     float force[CHASSIS_LEG_NUM];
     float gravity_scale; /* 1=正常落地支撑; 0=架空测试(无体重压在腿上) */
+    float support_trim[CHASSIS_LEG_NUM]; /* >0: 加载配平轴向力；0: 质量模型前馈 */
     /* 车体俯仰角 (模型约定, 抬头为正, rad), 由调用方每拍更新。
-     * 重力沿腿的分量取决于腿相对世界系的夹角 = 摆角 + 车体俯仰;
+     * 重力沿腿的分量取决于腿相对世界系的夹角 = 摆角 - 车体俯仰;
      * 只用机体系摆角会在车体俯仰时把补偿相位算错。 */
     float body_pitch;
     /* 突破推力 (N): 折叠段(130~148mm)需要远大于 90N 的力才能越过。

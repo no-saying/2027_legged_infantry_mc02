@@ -195,6 +195,8 @@ static void DMMotorDecode(CANInstance *motor_can)
     }
 
     DaemonReload(motor->motor_daemon);
+    if (!motor->feedback_online)
+        motor->reonline_pending = 1U; /* 重新上线: 由电机任务重新确认控制模式 */
 
     measure->id = (uint8_t)(rxbuff[0] & 0x0fu);
     measure->state = (uint8_t)(rxbuff[0] >> 4);
@@ -823,6 +825,21 @@ uint32_t DMMotorControlStep(DMMotorInstance *motor)
     if (motor == NULL || motor->motor_can_instace == NULL)
         return 20U;
     DMMotorApplyTuning(motor);
+
+    /* 反馈重新上线后不能直接写寄存器 10 切换到 MIT。驱动可能仍在以旧
+     * 模式使能，先让 PrepareControlMode 读回当前模式，并在需要时先停止
+     * 旧模式，再切换并确认目标模式。握手期间禁止发送控制帧。 */
+    if (motor->reonline_pending)
+    {
+        motor->reonline_pending = 0U;
+        motor->control_mode_confirmed = 0U;
+        motor->reported_control_mode = 0U;
+        motor->mode_request_sent = 0U;
+        motor->mode_confirmed_ms = 0U;
+        DMMotorSetRef(motor, 0.0f);
+        DMMotorResetControl(motor);
+    }
+
     if (!DMMotorPrepareControlMode(motor))
     {
         /* 只有电机确实已在 MIT 模式 (已确认或上报 MIT) 时才发零力矩帧。

@@ -2,15 +2,15 @@
 #ifndef MODEL_GENERATED_H
 #define MODEL_GENERATED_H
 
-/* source: /home/yeht/ZZU_LEG_CODE/model/mjcf/urdf总装_mujoco.xml */
+/* source: /home/yeht/Code/2027_zzu_lnfantry-balance/tools/chassis_model/assets/model/mjcf/urdf总装_mujoco.xml */
 #define MODEL_LEG_GRID_N 9
 #define MODEL_LQR_PERIOD_S 0.001f
 #define MODEL_MASS_SCALE 0.98018039f
 
 /* body / wheel / leg parameters (SI) */
 #define MODEL_M_BODY 13.2138118f
-#define MODEL_I_BODY_PITCH 0.0394493207f
-#define MODEL_I_BODY_YAW 0.0222716538f
+#define MODEL_I_BODY_PITCH 0.0328223205f
+#define MODEL_I_BODY_YAW 0.0394493201f
 #define MODEL_M_WHEEL 0.733947697f
 #define MODEL_I_WHEEL_AXIS 0.001898438f
 #define MODEL_M_LEG_L 0.709146207f
@@ -26,14 +26,14 @@ extern const float model_kin_l_right[21];
 extern const float model_kin_theta_right[21];
 extern const float model_kin_l_left[21];
 extern const float model_kin_theta_left[21];
-#define MODEL_KIN_FRONT_NOM_RIGHT 5.79804358f
-#define MODEL_KIN_REAR_NOM_RIGHT 1.92774946f
-#define MODEL_KIN_L_NOM_RIGHT 0.216111111f
-#define MODEL_KIN_THETA_NOM_RIGHT 4.10982302e-15f
-#define MODEL_KIN_FRONT_NOM_LEFT -0.485144317f
-#define MODEL_KIN_REAR_NOM_LEFT 1.88405147f
-#define MODEL_KIN_L_NOM_LEFT 0.216111111f
-#define MODEL_KIN_THETA_NOM_LEFT 5.13727878e-16f
+#define MODEL_KIN_FRONT_NOM_RIGHT 5.75760065f
+#define MODEL_KIN_REAR_NOM_RIGHT 1.97436125f
+#define MODEL_KIN_L_NOM_RIGHT 0.227777778f
+#define MODEL_KIN_THETA_NOM_RIGHT 1.15761059e-14f
+#define MODEL_KIN_FRONT_NOM_LEFT -0.436062051f
+#define MODEL_KIN_REAR_NOM_LEFT 1.82299708f
+#define MODEL_KIN_L_NOM_LEFT 0.202222222f
+#define MODEL_KIN_THETA_NOM_LEFT 1.37252846e-16f
 
 extern const float model_poly3_lb[4];
 extern const float model_poly3_lw[4];

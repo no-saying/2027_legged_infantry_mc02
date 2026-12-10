@@ -9,12 +9,12 @@
 #pragma message "check if you have configured the parameters in robot_def.h, IF NOT, please refer to the comments AND DO IT, otherwise the robot will have FATAL ERRORS!!!"
 #endif // !ROBOT_DEF_PARAM_WARNING
 
-#if defined(ONE_BOARD) || defined(CHASSIS_BOARD)
+#ifdef CHASSIS_BOARD
 #include "chassis.h"
 #include "chassis_power_control.h"
 #endif
 
-#if defined(ONE_BOARD) || defined(GIMBAL_BOARD)
+#ifdef GIMBAL_BOARD
 #include "gimbal.h"
 #include "shoot.h"
 #include "robot_cmd.h"
@@ -30,13 +30,13 @@ void RobotInit()
     
     BSPInit();
 
-#if defined(ONE_BOARD) || defined(GIMBAL_BOARD)
+#ifdef GIMBAL_BOARD
     RobotCMDInit();
     GimbalInit();
     ShootInit();
 #endif
 
-#if defined(ONE_BOARD) || defined(CHASSIS_BOARD)
+#ifdef CHASSIS_BOARD
     ChassisInit();
     chassis_power_control_init();
     //balance_init();
@@ -50,14 +50,14 @@ void RobotInit()
 
 void RobotTask()
 {
-#if defined(ONE_BOARD) || defined(GIMBAL_BOARD)
+#ifdef GIMBAL_BOARD
     VisionProcess();
     RobotCMDTask();
     GimbalTask();
     ShootTask();
 #endif
 
-#if defined(ONE_BOARD) || defined(CHASSIS_BOARD)
+#ifdef CHASSIS_BOARD
     /* ChassisTask 运行在独立 1 kHz 线程 (StartCHASSISTASK) */
     chassis_power_control();
 #endif

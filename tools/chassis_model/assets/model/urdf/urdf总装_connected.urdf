@@ -1,0 +1,422 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- This URDF was automatically created by SolidWorks to URDF Exporter! Originally created by Stephen Brawner (brawner@gmail.com)
+     Commit Version: 1.6.0-1-g15f4949  Build Version: 1.6.7594.29634
+     For more information, please see http://wiki.ros.org/sw_urdf_exporter --><robot name="urdf总装.SLDASM">
+  <mujoco>
+    <compiler meshdir="../meshes" discardvisual="false"/>
+  </mujoco>
+  <link name="base_link">
+    <inertial>
+      <origin xyz="0.0019581 0.012798 -0.031626" rpy="0 0 0"/>
+      <mass value="13.481"/>
+      <inertia ixx="0.033486" ixy="7.0127E-06" ixz="-1.625E-09" iyy="0.022722" iyz="3.0257E-06" izz="0.040247"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="base_link.STL"/>
+      </geometry>
+      <material name="">
+        <color rgba="0.89804 0.91765 0.92941 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="base_link.STL"/>
+      </geometry>
+    </collision>
+  </link>
+  <link name="thigh_L">
+    <inertial>
+      <origin xyz="0.097433 -0.00028697 0.0072372" rpy="0 0 0"/>
+      <mass value="0.13732"/>
+      <inertia ixx="5.8264E-05" ixy="-6.9234E-07" ixz="1.0596E-06" iyy="0.00072648" iyz="-1.5295E-07" izz="0.00077946"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="thigh_L.STL"/>
+      </geometry>
+      <material name="">
+        <color rgba="0.79216 0.81961 0.93333 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="thigh_L.STL"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="thigh_L" type="continuous">
+    <origin xyz="0.1897 0 0" rpy="1.5708 -0.16802 -1.5708"/>
+    <parent link="base_link"/>
+    <child link="thigh_L"/>
+    <axis xyz="0 0 1"/>
+  </joint>
+  <link name="shin_L">
+    <inertial>
+      <origin xyz="0.084358 -0.0026776 0.009421" rpy="0 0 0"/>
+      <mass value="0.34579"/>
+      <inertia ixx="0.00011262" ixy="-0.00011843" ixz="-1.7421E-06" iyy="0.0028625" iyz="3.9285E-07" izz="0.0029561"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="shin_L.STL"/>
+      </geometry>
+      <material name="">
+        <color rgba="1 1 1 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="shin_L.STL"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="knee_L" type="continuous">
+    <origin xyz="0.21 0 -0.017" rpy="0 0 -2.7147"/>
+    <parent link="thigh_L"/>
+    <child link="shin_L"/>
+    <axis xyz="0 0 1"/>
+  </joint>
+  <link name="wheel_L">
+    <inertial>
+      <origin xyz="-7.63278329429795E-17 0 0.0140878836196146" rpy="0 0 0"/>
+      <mass value="0.748788390983331"/>
+      <inertia ixx="0.00102056467531351" ixy="-1.02999206386123E-18" ixz="2.54363860536015E-19" iyy="0.00102056467531351" iyz="1.93885703163364E-19" izz="0.00193682511872065"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="wheel_L.STL"/>
+      </geometry>
+      <material name="">
+        <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="wheel_L.STL"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="wheel_L" type="continuous">
+    <origin xyz="0.25 0 0" rpy="3.1416 0 -3.1416"/>
+    <parent link="shin_L"/>
+    <child link="wheel_L"/>
+    <axis xyz="0 0 1"/>
+  </joint>
+  <link name="rocker_L1">
+    <inertial>
+      <origin xyz="0.0355336693871982 -2.60208521396521E-16 0.00513424805756687" rpy="0 0 0"/>
+      <mass value="0.0683908851440408"/>
+      <inertia ixx="1.30735658336679E-05" ixy="4.3537493488871E-19" ixz="3.26246823957007E-07" iyy="9.66592609378545E-05" iyz="-3.14990377260193E-21" izz="0.000108743357706807"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="rocker_L1.STL"/>
+      </geometry>
+      <material name="">
+        <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="rocker_L1.STL"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="rocker_L1_joint" type="continuous">
+    <origin xyz="0 0 -0.012" rpy="0 0 -2.6753"/>
+    <parent link="thigh_L"/>
+    <child link="rocker_L1"/>
+    <axis xyz="0 0 1"/>
+  </joint>
+  <link name="coupler_L1  ">
+    <inertial>
+      <origin xyz="0.032 2.22044604925031E-16 0.0198118323915569" rpy="0 0 0"/>
+      <mass value="0.0398131695306767"/>
+      <inertia ixx="3.66802110910709E-06" ixy="-3.81694221856469E-19" ixz="-4.31083502585837E-21" iyy="3.31227888991811E-05" iyz="-4.5067251615326E-22" izz="3.20412183876612E-05"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="coupler_L1  .STL"/>
+      </geometry>
+      <material name="">
+        <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="coupler_L1  .STL"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="coupler_L1_join" type="fixed">
+    <origin xyz="0.1 0 0" rpy="0 0 2.6753"/>
+    <parent link="rocker_L1"/>
+    <child link="coupler_L1  "/>
+    <axis xyz="0 0 0"/>
+  </joint>
+  <link name="rocker_L2">
+    <inertial>
+      <origin xyz="-0.00851218537876525 0.00291736649808884 0.00610182739556253" rpy="0 0 0"/>
+      <mass value="0.0816265728145266"/>
+      <inertia ixx="2.68418803158661E-05" ixy="-5.41350127668773E-05" ixz="-3.17992459531967E-06" iyy="0.000222923597235894" iyz="-8.36176591019716E-07" izz="0.000244685696150999"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="rocker_L2.STL"/>
+      </geometry>
+      <material name="">
+        <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="rocker_L2.STL"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="rocker_L2_joint" type="continuous">
+    <origin xyz="0.064 0 -0.012" rpy="0 0 0.466307324375141"/>
+    <parent link="thigh_L"/>
+    <child link="rocker_L2"/>
+    <axis xyz="0 0 1"/>
+  </joint>
+  <link name="coupler_L2 ">
+    <inertial>
+      <origin xyz="0.0568785423704714 0.0457584027016951 0.0229999999999999" rpy="0 0 0"/>
+      <mass value="0.0505451449728334"/>
+      <inertia ixx="5.58143528204434E-05" ixy="-6.52761364718356E-05" ixz="-1.18296626499573E-21" iyy="8.44395895236494E-05" iyz="-1.04612872001587E-21" izz="0.000139597164083028"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="coupler_L2 .STL"/>
+      </geometry>
+      <material name="">
+        <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="coupler_L2 .STL"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="coupler_L2_joint" type="fixed">
+    <origin xyz="0.0649315977037445 0.0295446715947071 0" rpy="0 0 -1.14378204683592"/>
+    <parent link="rocker_L2"/>
+    <child link="coupler_L2 "/>
+    <axis xyz="0 0 0"/>
+  </joint>
+  <link name="thigh_R">
+    <inertial>
+      <origin xyz="0.097433 -0.00028697 0.0072372" rpy="0 0 0"/>
+      <mass value="0.13732"/>
+      <inertia ixx="5.8264E-05" ixy="-6.9234E-07" ixz="1.0596E-06" iyy="0.00072648" iyz="-1.5295E-07" izz="0.00077946"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="thigh_R.STL"/>
+      </geometry>
+      <material name="">
+        <color rgba="1 1 1 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="thigh_R.STL"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="thigh_R" type="continuous">
+    <origin xyz="-0.2017 0 0" rpy="1.5707963267949 -0.16802304205783 -1.5707963267949"/>
+    <parent link="base_link"/>
+    <child link="thigh_R"/>
+    <axis xyz="0 0 1"/>
+  </joint>
+  <link name="shin_R">
+    <inertial>
+      <origin xyz="0.0843579479506774 -0.00267759585030507 -0.00442103520964082" rpy="0 0 0"/>
+      <mass value="0.345789633731863"/>
+      <inertia ixx="0.000112617200078555" ixy="-0.00011843193095033" ixz="1.74214600429396E-06" iyy="0.00286245750362611" iyz="-3.92847932919129E-07" izz="0.00295609228103229"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="shin_R.STL"/>
+      </geometry>
+      <material name="">
+        <color rgba="1 1 1 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="shin_R.STL"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="knee_R" type="continuous">
+    <origin xyz="0.21 0 0" rpy="0 0 -2.71465501660189"/>
+    <parent link="thigh_R"/>
+    <child link="shin_R"/>
+    <axis xyz="0 0 1"/>
+  </joint>
+  <link name="wheel_R">
+    <inertial>
+      <origin xyz="-3.46944695195361E-17 0 -0.0190878836196147" rpy="0 0 0"/>
+      <mass value="0.748788390983332"/>
+      <inertia ixx="0.00102056467531351" ixy="-5.42101086242752E-19" ixz="-2.97079188497946E-19" iyy="0.00102056467531351" iyz="-1.76619849240854E-19" izz="0.00193682511872066"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="wheel_R.STL"/>
+      </geometry>
+      <material name="">
+        <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="wheel_R.STL"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="wheel_R" type="continuous">
+    <origin xyz="0.25 0 0" rpy="3.14159265358979 0 -3.14159265358979"/>
+    <parent link="shin_R"/>
+    <child link="wheel_R"/>
+    <axis xyz="0 0 1"/>
+  </joint>
+  <link name="rocker_R1">
+    <inertial>
+      <origin xyz="0.0355336693871982 -2.60208521396521E-16 -0.0051342480575669" rpy="0 0 0"/>
+      <mass value="0.0683908851440409"/>
+      <inertia ixx="1.30735658336677E-05" ixy="4.61632956253594E-19" ixz="-3.26246823957033E-07" iyy="9.66592609378545E-05" iyz="4.44692297308508E-21" izz="0.000108743357706807"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="rocker_R1.STL"/>
+      </geometry>
+      <material name="">
+        <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="rocker_R1.STL"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="rocker_R1_joint " type="continuous">
+    <origin xyz="0 0 0" rpy="0 0 -2.67528532921465"/>
+    <parent link="thigh_R"/>
+    <child link="rocker_R1"/>
+    <axis xyz="0 0 1"/>
+  </joint>
+  <link name="coupler_R1">
+    <inertial>
+      <origin xyz="-2.28983498828939E-16 0.0320000000000001 -0.0198118323915568" rpy="0 0 0"/>
+      <mass value="0.0398131695306767"/>
+      <inertia ixx="3.31227888991811E-05" ixy="3.87464633809639E-19" ixz="-7.71604525651007E-22" iyy="3.66802110910708E-06" iyz="2.34530385811865E-21" izz="3.20412183876612E-05"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="coupler_R1.STL"/>
+      </geometry>
+      <material name="">
+        <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="coupler_R1.STL"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="coupler_R1_joint" type="fixed">
+    <origin xyz="0.1 0 0" rpy="0 0 1.10448900241974"/>
+    <parent link="rocker_R1"/>
+    <child link="coupler_R1"/>
+    <axis xyz="0 0 0"/>
+  </joint>
+  <link name="rocker_R2">
+    <inertial>
+      <origin xyz="0.00291736649808884 0.00851218537876524 -0.00610182739556253" rpy="0 0 0"/>
+      <mass value="0.0816265728145266"/>
+      <inertia ixx="0.000222923597235893" ixy="5.41350127668774E-05" ixz="8.36176591019708E-07" iyy="2.68418803158659E-05" iyz="-3.17992459531971E-06" izz="0.000244685696150999"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="rocker_R2.STL"/>
+      </geometry>
+      <material name="">
+        <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="rocker_R2.STL"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="rocker_R2_joint" type="continuous">
+    <origin xyz="0.064 0 0" rpy="0 0 2.03710365117004"/>
+    <parent link="thigh_R"/>
+    <child link="rocker_R2"/>
+    <axis xyz="0 0 1"/>
+  </joint>
+  <link name="coupler_R2">
+    <inertial>
+      <origin xyz="0.056878542370471 0.0457584027016948 -0.023" rpy="0 0 0"/>
+      <mass value="0.0505451449728334"/>
+      <inertia ixx="5.58143528204435E-05" ixy="-6.52761364718356E-05" ixz="-8.37565592675148E-22" iyy="8.44395895236494E-05" iyz="-6.60302666533912E-22" izz="0.000139597164083028"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="coupler_R2.STL"/>
+      </geometry>
+      <material name="">
+        <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="coupler_R2.STL"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="coupler_R2_joint" type="fixed">
+    <origin xyz="0.0295446715947072 -0.0649315977037445 0" rpy="0 0 -2.71457837363081"/>
+    <parent link="rocker_R2"/>
+    <child link="coupler_R2"/>
+    <axis xyz="0 0 0"/>
+  </joint>
+</robot>

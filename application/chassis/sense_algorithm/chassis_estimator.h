@@ -24,6 +24,8 @@ typedef struct
     SupportForce_t support;
     float position;       /* s, m */
     float trust;          /* 当前轮速信任 */
+    JointRotationTracker rotary_tracker;
+    uint8_t rotary_active;
     uint8_t valid;
     uint8_t initialized;
 } ChassisEstimator_t;
@@ -36,7 +38,7 @@ void ChassisEstimator_Reset(ChassisEstimator_t *est);
  * @return 0 成功, -1 数据非法
  */
 int ChassisEstimator_Update(ChassisEstimator_t *est, const SensorRaw_t *raw,
-                            uint8_t airborne, float dt, ChassisState_t *state);
+                            uint8_t airborne, uint8_t rotary, float dt, ChassisState_t *state);
 
 /* 最近一次滑移信任 (给 KF/控制使用) */
 float ChassisEstimator_Trust(const ChassisEstimator_t *est);

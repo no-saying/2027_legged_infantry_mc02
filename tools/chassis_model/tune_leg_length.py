@@ -12,7 +12,8 @@ active, passive, wheels, aq, pq, forward, close = build_kinematics(model, data)
 q_ref = np.array([3.83288538, 2.28721236, -2.45030296, 2.24642859])
 q0 = close(q_ref.copy(), np.zeros(len(pq)))
 
-# 左腿 = MJCF R: active[2]=thigh_R(front), active[3]=rocker_R1(rear)
+# 本脚本按 generate_model.py 当前约定使用 LEFT 对应的 active[2:4]；
+# generate_model.py 与固件文档的物理侧映射尚未统一, 此结果不能作侧别验收。
 def load_coeff(name):
     source = open('application/chassis/model/model_generated.c', encoding='utf-8').read()
     match = re.search(rf'const float {name}\[21\] = \{{([^}}]+)\}};', source)
@@ -20,7 +21,7 @@ def load_coeff(name):
         raise RuntimeError(f'cannot find generated coefficients: {name}')
     return np.fromstring(match.group(1), sep=',')
 
-# 使用当前生成器的物理左腿拟合系数及其解析雅可比。
+# 使用当前生成器标作 LEFT 的关节组拟合系数及其解析雅可比；实体侧别待验证。
 cl = load_coeff('model_kin_l_left')
 ct = load_coeff('model_kin_theta_left')
 def poly2d_jac(c, a, b):

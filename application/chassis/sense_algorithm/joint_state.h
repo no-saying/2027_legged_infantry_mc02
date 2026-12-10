@@ -13,6 +13,7 @@
 #define CHASSIS_JOINT_STATE_H
 
 #include "chassis_def.h"
+#include "joint_calibration.h"
 
 typedef struct
 {
@@ -29,8 +30,8 @@ typedef struct
 
 typedef struct
 {
-    LegState_t leg[CHASSIS_LEG_NUM]; /* [0]=LEFT, [1]=RIGHT */
-    float q_active[4];               /* [thigh_L, rocker_L1, thigh_R, rocker_R1] */
+    LegState_t leg[CHASSIS_LEG_NUM]; /* 当前代码分组: [0]=LEFT, [1]=RIGHT; 实体侧映射待独立验证 */
+    float q_active[4];               /* 当前采用的 MJCF 顺序: R 对, L 对 (实体侧映射待验证) */
     float q_rate_active[4];
     float tau_active[4];
 } JointState_t;
@@ -44,5 +45,10 @@ void JointState_Init(void);
  */
 void JointState_Update(const float e_id[4], const float e_rate_id[4],
                        const float tau_id[4], JointState_t *out);
+
+/* Experimental recovery path; returns -1 if continuous feedback is lost. */
+int JointState_UpdateRotary(const float e_id[4], const float e_rate_id[4],
+                            const float tau_id[4], uint8_t fresh,
+                            JointRotationTracker *tracker, JointState_t *out);
 
 #endif /* CHASSIS_JOINT_STATE_H */

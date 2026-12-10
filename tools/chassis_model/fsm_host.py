@@ -1,0 +1,119 @@
+"""Run actual FsmCore + all child FSMs, tracking, leg PID and LQR in C.
+
+This boundary supplies ideal sensors/clock. It does not execute ChassisTask's
+hardware communication, estimator or contact/fault detectors. No control block
+is copied or translated. Use output_host to execute the final hardware map.
+"""
+import ctypes as ct
+from functools import lru_cache
+from pathlib import Path
+import subprocess
+import tempfile
+import weakref
+
+from balance_host import State, Reference, Pair, Quad, load_balance
+from output_host import load_output
+
+MODES = dict(dead=0, mature=2, recovery=3, flight=5, step=6)
+WORK_MODES = dict(depart=0, follow=1, gyro=2)
+
+
+class Result(ct.Structure):
+    _fields_ = [('reference', Reference), ('output', Quad), ('force', Pair),
+                ('raw_output', Quad), ('command', Pair), ('recovery_start_length', Pair),
+                ('recovery_time', ct.c_float), ('feedback_authority', ct.c_float),
+                ('handover_alpha', ct.c_float)] + [
+        (name, ct.c_uint32) for name in ('mode', 'recovery_phase', 'recovery_t0',
+                                       'armed_mask', 'output_valid', 'hard_stop', 'overtime')]
+
+
+@lru_cache(maxsize=None)
+def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fall_seq=False):
+    root = Path(__file__).resolve().parents[2]
+    chassis = root/'application/chassis'
+    output = load_output()
+    balance = load_balance(gain_table_c, gain_table_h, position_error_limit=position_error_limit)
+    directory = Path(tempfile.mkdtemp(prefix='fsm_host_'))
+    output_directory = Path(output._name).parent
+    balance_directory = Path(balance._name).parent
+    library = directory/'fsm.so'
+    command = ['cc', '-std=c99', '-Wall', '-Wextra', '-shared', '-fPIC', '-O2',
+               '-DCHASSIS_MATURE_ADVANCED_ENABLE=1', '-DCHASSIS_STANDUP_IN_RECOVERY=1',
+               '-DCHASSIS_FSM_SPECIAL_ACTIONS=1']
+    if fall_seq:
+        # These roll gains are simulation candidates, not hardware defaults.
+        command += ['-DCHASSIS_RECOVERY_FALL_SEQ=1', '-DMATURE_ROLL_KP=0.04f',
+                    '-DMATURE_ROLL_KI=0.003f', '-DMATURE_ROLL_KD=0.004f',
+                    '-DMATURE_ROLL_MAX=0.025f']
+    for path in (balance_directory, output_directory, chassis, chassis/'balance_task', chassis/'model',
+                 chassis/'sense_algorithm', chassis/'state_machine', root/'modules/algorithm'):
+        command += ['-I', str(path)]
+    sources = [Path(__file__).with_suffix('.c')]
+    sources += sorted((chassis/'state_machine').glob('*.c'))
+    sources += [chassis/'balance_task'/name for name in
+                ('swing_feedforward.c', 'anti_flip.c', 'standup_handover.c')]
+    sources += [chassis/'sense_algorithm/fault_detect.c']
+    subprocess.run(command + [str(p) for p in sources] + [output._name, balance._name,
+        '-Wl,-rpath,'+str(output_directory), '-Wl,-rpath,'+str(balance_directory),
+        '-lm', '-o', str(library)], check=True)
+    lib = ct.CDLL(str(library))
+    lib.HostFsmResultSize.restype = ct.c_size_t
+    lib.HostFsmBalanceDebug.argtypes = [ct.c_void_p,ct.POINTER(ct.c_float),ct.POINTER(ct.c_float),ct.POINTER(ct.c_float),ct.POINTER(ct.c_float)]
+    assert lib.HostFsmResultSize() == ct.sizeof(Result)
+    lib.HostFsmCreate.argtypes = [ct.c_int]
+    lib.HostFsmCreate.restype = ct.c_void_p
+    lib.HostFsmDestroy.argtypes = [ct.c_void_p]
+    lib.HostFsmObserve.argtypes = [ct.c_void_p, ct.POINTER(State), Pair, Quad, Quad]
+    lib.HostFsmStartHandover.argtypes = [ct.c_void_p, Quad]
+    lib.HostFsmHeight.argtypes = [ct.c_void_p, ct.c_float, ct.c_int]
+    lib.HostFsmSupport.argtypes = [ct.c_void_p, Pair]
+    lib.HostFsmAttitude.argtypes = [ct.c_void_p,ct.c_float*7,Pair]
+    lib.HostFsmTiltValid.argtypes = [ct.c_void_p,ct.c_int]
+    lib.HostFsmUseFaultDetect.argtypes = [ct.c_void_p,ct.c_int]
+    lib.HostFsmEvents.argtypes = [ct.c_void_p] + [ct.c_int]*6
+    lib.HostFsmStep.argtypes = [ct.c_void_p, ct.c_float, ct.c_float, ct.c_int,
+                              ct.c_int, ct.c_float, ct.POINTER(Result)]
+    return lib
+
+
+class FirmwareFsm:
+    def use_fault_detect(self, enabled=True):
+        self.lib.HostFsmUseFaultDetect(self.pointer, enabled)
+
+    def attitude(self, roll, gyro, accel, wheel):
+        self.lib.HostFsmAttitude(self.pointer,(ct.c_float*7)(roll,*gyro,*accel),Pair(*wheel))
+
+    def __init__(self, mode='mature', gain_table=None, position_error_limit=None, fall_seq=False):
+        table = Path(gain_table).resolve() if gain_table is not None else None
+        self.lib = load_fsm(str(table/'lqr_ident_table.c') if table else None,
+                            str(table/'lqr_ident_table.h') if table else None,
+                            position_error_limit, fall_seq)
+        self.pointer = self.lib.HostFsmCreate(MODES[mode])
+        if not self.pointer:
+            raise MemoryError('cannot allocate host FSM')
+        self._finalizer = weakref.finalize(self, self.lib.HostFsmDestroy, self.pointer)
+
+    def observe(self, st, q, qd=(0.,)*4):
+        state = State(st['s'], st['s_d'], st['phi'], st['phi_d'],
+                      Pair(st['thL'], st['thR']), Pair(st['thLd'], st['thRd']),
+                      st['th_b'], st['pr'])
+        self.lib.HostFsmObserve(self.pointer, ct.byref(state), Pair(st['lL'], st['lR']),
+                               Quad(*q), Quad(*qd))
+
+    def start_handover(self, startup):
+        self.lib.HostFsmStartHandover(self.pointer, Quad(*startup))
+
+    def height(self, height, initialize=False):
+        self.lib.HostFsmHeight(self.pointer, height, initialize)
+
+    def support(self, force):
+        self.lib.HostFsmSupport(self.pointer, Pair(*force))
+
+    def events(self, ground=(True, True), flight=False, step=False, recovery=False, estop=False):
+        self.lib.HostFsmEvents(self.pointer, *ground, flight, step, recovery, estop)
+
+    def step(self, speed=0., yaw_rate=0., work_mode='depart', enabled=True, dt=.001):
+        result = Result()
+        self.lib.HostFsmStep(self.pointer, speed, yaw_rate, WORK_MODES[work_mode],
+                            enabled, dt, ct.byref(result))
+        return result

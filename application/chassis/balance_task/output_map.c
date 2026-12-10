@@ -70,10 +70,10 @@ void OutputMap_Init(void)
     /* 无状态 */
 }
 
-int OutputMap_Apply(const JointState_t *joints, const LegLengthCtrl_t *leg_ctrl,
+static int output_apply(const JointState_t *joints, const LegLengthCtrl_t *leg_ctrl,
                     const ChassisVirtualInput_t *u,
                     DJIMotorInstance *wheels[CHASSIS_WHEEL_NUM],
-                    DMMotorInstance *legs[4], uint8_t enable)
+                    DMMotorInstance *legs[4], uint8_t enable, uint8_t rotary)
 {
     float tau_front_l, tau_rear_l, tau_front_r, tau_rear_r;
     float tau_active[4], tau_id[4];
@@ -82,6 +82,16 @@ int OutputMap_Apply(const JointState_t *joints, const LegLengthCtrl_t *leg_ctrl,
     if (!enable || joints == 0 || leg_ctrl == 0 || u == 0 ||
         wheels == 0 || legs == 0)
         return -1;
+    if (rotary)
+    {
+        for (i = 0; i < CHASSIS_LEG_NUM; ++i)
+            if (!isfinite(leg_ctrl->force[i]) || !isfinite(u->leg_torque[i]) ||
+                !isfinite(u->wheel_torque[i]))
+                return -1;
+        for (i = 0; i < 4; ++i)
+            if (!isfinite(joints->q_active[i]) || !isfinite(joints->q_rate_active[i]))
+                return -1;
+    }
 
     /* 腿长/摆角动态解耦 (已拟合的 k(l)):
      * 机构质量矩阵非对角, 给腿长力 F 会同时产生 θ̈。按 k(l) 同时施加
@@ -102,18 +112,31 @@ int OutputMap_Apply(const JointState_t *joints, const LegLengthCtrl_t *leg_ctrl,
         if (isfinite(l_l))
             m_l -= couple_k(l_l) * leg_ctrl->force[LEG_SIDE_LEFT];
 
-        /* 物理右: active[0]=thigh_L, active[1]=rocker_L1 */
+        /* 当前右侧组映射假设: MJCF active[0]=thigh_R, active[1]=rocker_R1_joint */
+        if (rotary)
+        {
+            LegVirtual_t kr, kl;
+            LegKinematics_ForwardRotary(LEG_SIDE_RIGHT, joints->q_active[0], joints->q_active[1], &kr);
+            LegKinematics_ForwardRotary(LEG_SIDE_LEFT, joints->q_active[2], joints->q_active[3], &kl);
+            tau_front_r = kr.jacobian[0][0]*leg_ctrl->force[LEG_SIDE_RIGHT] + kr.jacobian[1][0]*m_r;
+            tau_rear_r = kr.jacobian[0][1]*leg_ctrl->force[LEG_SIDE_RIGHT] + kr.jacobian[1][1]*m_r;
+            tau_front_l = kl.jacobian[0][0]*leg_ctrl->force[LEG_SIDE_LEFT] + kl.jacobian[1][0]*m_l;
+            tau_rear_l = kl.jacobian[0][1]*leg_ctrl->force[LEG_SIDE_LEFT] + kl.jacobian[1][1]*m_l;
+        }
+        else
+        {
         LegKinematics_VirtualToJoint(LEG_SIDE_RIGHT,
                                      joints->q_active[0], joints->q_active[1],
                                      leg_ctrl->force[LEG_SIDE_RIGHT],
                                      m_r,
                                      &tau_front_r, &tau_rear_r);
-        /* 物理左: active[2]=thigh_R, active[3]=rocker_R1 */
+        /* 当前左侧组映射假设: MJCF active[2]=thigh_L, active[3]=rocker_L1_joint */
         LegKinematics_VirtualToJoint(LEG_SIDE_LEFT,
                                      joints->q_active[2], joints->q_active[3],
                                      leg_ctrl->force[LEG_SIDE_LEFT],
                                      m_l,
                                      &tau_front_l, &tau_rear_l);
+        }
     }
 
     tau_front_r = clampf(tau_front_r, -JOINT_TORQUE_MAX, JOINT_TORQUE_MAX);
@@ -141,8 +164,13 @@ int OutputMap_Apply(const JointState_t *joints, const LegLengthCtrl_t *leg_ctrl,
             float *tf = (s == LEG_SIDE_RIGHT) ? &tau_front_r : &tau_front_l;
             float *tr = (s == LEG_SIDE_RIGHT) ? &tau_rear_r : &tau_rear_l;
 
-            if (fabsf(joints->q_active[f] - qref[f]) > 3.0f ||
+            if ((!rotary && fabsf(joints->q_active[f] - qref[f]) > 3.0f) ||
                 fabsf(joints->q_active[r] - qref[r]) > 3.0f)
+                bad = 1;
+            if (rotary && (!lg->valid || !isfinite(joints->q_active[f]) ||
+                !isfinite(joints->q_active[r]) || joints->q_active[r] < 0.85f ||
+                joints->q_active[r] > 2.65f || !isfinite(lg->length) ||
+                lg->length < 0.075f || lg->length > LEG_KIN_LEN_MAX + 0.080f))
                 bad = 1;
             if ((fabsf(joints->q_rate_active[f]) > 8.0f ||
                  fabsf(joints->q_rate_active[r]) > 8.0f) &&
@@ -156,7 +184,7 @@ int OutputMap_Apply(const JointState_t *joints, const LegLengthCtrl_t *leg_ctrl,
         }
     }
 
-    /* 主动关节顺序 [thigh_L, rocker_L1, thigh_R, rocker_R1] */
+    /* 当前采用的 MJCF 主动关节顺序 [thigh_R, rocker_R1_joint, thigh_L, rocker_L1_joint ] */
     tau_active[0] = tau_front_r;
     tau_active[1] = tau_rear_r;
     tau_active[2] = tau_front_l;
@@ -185,4 +213,18 @@ int OutputMap_Apply(const JointState_t *joints, const LegLengthCtrl_t *leg_ctrl,
             DJIMotorSetTorque(wheels[i], u->wheel_torque[i] * sign);
     }
     return 0;
+}
+
+int OutputMap_Apply(const JointState_t *joints, const LegLengthCtrl_t *leg_ctrl,
+                    const ChassisVirtualInput_t *u, DJIMotorInstance *wheels[CHASSIS_WHEEL_NUM],
+                    DMMotorInstance *legs[4], uint8_t enable)
+{
+    return output_apply(joints, leg_ctrl, u, wheels, legs, enable, 0U);
+}
+
+int OutputMap_ApplyRotary(const JointState_t *joints, const LegLengthCtrl_t *leg_ctrl,
+                          const ChassisVirtualInput_t *u, DJIMotorInstance *wheels[CHASSIS_WHEEL_NUM],
+                          DMMotorInstance *legs[4], uint8_t enable)
+{
+    return output_apply(joints, leg_ctrl, u, wheels, legs, enable, 1U);
 }

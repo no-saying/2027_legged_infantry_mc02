@@ -18,16 +18,19 @@
 #ifndef LEG_GRAVITY_FF_SCALE
 #define LEG_GRAVITY_FF_SCALE 1.0f
 #endif
-/* 机械安全上限: 超过后禁止向外推力 (拟合上限 0.330, 留 10mm 余量) */
-#define LEG_HARD_MAX (0.320f)
+/* 工作参考上限为 LEG_KIN_LEN_MAX (0.330 m)。越程 10 mm 后撤销向外力；
+ * 旧 0.320 m 切力点位于工作区内，导致长腿配平时支撑力直接归零。
+ * 参考仍钳在工作区内，伸展速度/过冲保护继续独立生效。 */
+#define LEG_HARD_MAX (LEG_KIN_LEN_MAX + 0.010f)
 
 /* ---- 快速保护 (速度级) ----
  * 顶飞是速度事件: 腿一旦开始快速外伸, 等位置越过 LEG_HARD_MAX 再限力已经
  * 来不及(实测 1s 内可冲 100mm+)。这里在力输出处直接按速度/超调切断向外的
  * 推力, 不依赖参考斜坡或前馈衰减。
  * 抬升需要约 80N/腿(整车 16.1kg), 推力上限留 1.5 倍余量。 */
-#define LEG_EXT_RATE_MAX   (0.50f)  /* m/s, 抬升时实测可到 0.25; 跑飞是 0.6+ */
-#define LEG_EXT_RATE_HARD  (0.60f)  /* m/s, 到这个速率才认为是失控, 清积分 */
+#define LEG_EXT_RATE_MAX   (0.50f)  /* m/s, 超过后直接撤销向外力 */
+#define LEG_EXT_RATE_HARD  (0.60f)  /* m/s, 超过后除撤力外还清位置 PID 积分 */
+#define LEG_EXT_RATE_SOFT  (0.30f)  /* m/s, 预留阈值；当前逻辑未使用连续衰减 */
 /* N, 单腿向外推力上限。折叠位(127mm)腿长力臂只有 0.11 m/rad, 220N 仅对应
  * 24 N·m, 而关节上限是 40 N·m; 放到 400N 让力矩用满, 由关节 40 N·m 限幅
  * 兜底。速度/超调/左右差保护仍在, 防止过死点后弹飞。 */
@@ -103,9 +106,14 @@ float LegLengthCtrl_Update(LegLengthCtrl_t *ll, int side,
     }
 
     /* 注意: 这里不再因 leg->valid==0 而放弃控制。
-     * 腿长超出 0.125~0.330 时动力学拟合无效, 但正是要靠 PID 把腿拉回范围内,
+     * 腿长超出 0.100~0.330 时动力学拟合无效, 但正是要靠 PID 把腿拉回范围内,
      * 否则真机一旦越界就永久失去控制能力。 */
     pid_out = PIDCalculateWithDt(&ll->pid[side], leg->length, length_ref, dt);
+    /* 通用 PID 在死区内返回 0，但仍保留 Iout。承重时该积分补偿前馈与
+     * 实际支撑力的差值，进入死区后仍需输出，否则腿会离开目标再次积分。
+     * 死区内停止积分和比例调节，保留已经学到的静态支撑补偿。 */
+    if (fabsf(ll->pid[side].Err) <= ll->pid[side].DeadBand)
+        pid_out = ll->pid[side].Iout;
 
     /* 重力前馈: 把机体重量分摊到两条腿。
      * 支撑力沿腿方向, 重力沿腿的分量取决于腿相对世界系的夹角。
@@ -117,6 +125,9 @@ float LegLengthCtrl_Update(LegLengthCtrl_t *ll, int side,
     mass = 0.5f * MODEL_M_BODY + MODEL_M_LEG_L + MODEL_M_WHEEL;
     gravity_ff = LEG_GRAVITY_FF_SCALE * mass * 9.81f
                 / fmaxf(cosf(leg->swing - ll->body_pitch), 0.5f);
+    if (isfinite(ll->support_trim[side]) && ll->support_trim[side] > 0.0f)
+        gravity_ff = ll->support_trim[side] /
+            fmaxf(cosf(leg->swing - ll->body_pitch), 0.5f);
 
     /* 腿长阻尼 (滤波后): Kp=400 配 ~1.4kg 的腿, 固有频率 ~2.7Hz 且 Kd=0,
      * 保持阶段会以这个频率来回晃 (实测 135~174mm)。这里用 40ms 一阶低通
@@ -164,16 +175,14 @@ float LegLengthCtrl_Update(LegLengthCtrl_t *ll, int side,
         ll->vel_integ[side] = 0.0f;
     }
 
-    /* 硬保护: 腿长超过机械安全上限时禁止任何向外的推力, 只允许收腿。
-     * 实测短腿长下腿长环会失去稳定, 一路满推力把腿伸到 380mm 把车体顶飞;
-     * 这条保护保证接近机械限位时绝不会再往外顶。 */
+    /* 工作区外的越程保护: 340 mm 后禁止向外推力，只允许收腿。
+     * 该软件阈值不代表已经验证实车的机械限位；速度/过冲保护独立生效。 */
     if (leg->length > LEG_HARD_MAX && force > 0.0f)
         force = 0.0f;
 
-    /* 速度级保护: 位置上限要等冲过去才起作用, 这里在腿刚开始快速外伸时
-     * 就撤掉向外的推力。阈值必须高于正常抬升速率(实测可到 0.25m/s), 否则
-     * 会反复切断力+清积分, 表现为整个车体一顿一顿的震荡、左右腿还甩得不一致。
-     * 只有接近跑飞(0.6m/s)才清积分, 防止积分把腿卡在过冲位置。 */
+    /* 速度级保护 (沿用 dbbe13e 基线): 外伸速率超过 0.50m/s 时直接撤销
+     * 向外力，超过 0.60m/s 时同时清位置 PID 积分。0.30~0.50m/s 连续衰减
+     * 尚未实现。 */
     if (force > 0.0f)
     {
         if (isfinite(leg->length_dot) && leg->length_dot > LEG_EXT_RATE_MAX)
@@ -185,8 +194,7 @@ float LegLengthCtrl_Update(LegLengthCtrl_t *ll, int side,
         else if (leg->length - length_ref >
                  ((ll->extend_assist > 0.5f) ? 0.012f : LEG_OVERSHOOT_CUT))
         {
-            /* 起身阶段超参考 12mm 就切断 (平时 20mm): 实测前馈在参考
-             * 187mm 处还把腿顶到 196mm, 而机构 190mm 以上摆角会发散。 */
+            /* 起身阶段超参考 12mm 就切断 (平时 20mm) */
             force = 0.0f;
             PIDReset(&ll->pid[side]);
         }

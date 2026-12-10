@@ -10,10 +10,12 @@
  *   ID1 = 左前(LF) front, ID2 = 右前(RF) front,
  *   ID3 = 左后(LR) rear,  ID4 = 右后(RR) rear
  *
- * 主动关节顺序(MJCF/ZZU):
- *   [thigh_L, rocker_L1, thigh_R, rocker_R1]
- *   = [RF front, RF rear, LF front, LF rear]
- *   = [ID2, ID4, ID1, ID3]
+ * 主动坐标顺序 q_active (当前映射假设: 右侧组一对, 左侧组一对):
+ *   当前 MJCF: [thigh_R, rocker_R1_joint, thigh_L, rocker_L1_joint ]
+ *   旧 ZZU 名: [thigh_L, rocker_L1, thigh_R, rocker_R1]
+ *   当前代码分组: ID2/ID4 与 ID1/ID3；实体左右对应尚未独立验证。
+ *   注意: 主动坐标不是电机编码器逐项重排, 两者由 A 矩阵耦合。
+ *   当前 MJCF body/joint 与 STL 文件后缀相反；命名本身不能证明实体侧别。
  *
  * 映射关系(ZZU motor_to_active_position):
  *   q = q_ref + A * (e_motor_order - e_ref_motor_order)
@@ -34,9 +36,26 @@ void JointCalibration_Init(void);
 /**
  * @brief 编码器 -> 主动关节角
  * @param e_id       [ID1, ID2, ID3, ID4] 原始编码器角 (rad)
- * @param q_active   [thigh_L, rocker_L1, thigh_R, rocker_R1] (rad)
+ * @param q_active   当前采用的 MJCF 顺序 [thigh_R, rocker_R1_joint, thigh_L, rocker_L1_joint ] (rad)
  */
 void JointCalibration_MotorToActive(const float e_id[4], float q_active[4]);
+
+/* Experimental continuous active-angle tracker. The caller must guarantee
+ * uninterrupted, fresh feedback and select a max_step < pi for its sampling
+ * interval. Offline/jumps invalidate the tracker until explicit reset; it
+ * cannot recover absolute turn count after power loss. Not wired to chassis. */
+typedef struct
+{
+    float previous[4];
+    float continuous[4];
+    uint8_t initialized;
+    uint8_t invalid;
+} JointRotationTracker;
+
+void JointRotationTracker_Reset(JointRotationTracker *tracker);
+int JointRotationTracker_Update(JointRotationTracker *tracker,
+                                const float wrapped[4], uint8_t feedback_fresh,
+                                float max_step, float continuous[4]);
 
 /**
  * @brief 主动关节角 -> 编码器
@@ -65,7 +84,7 @@ void JointCalibration_GetLegJoints(const float e_id[4], LegSide_e side,
                                    float *front, float *rear);
 
 /**
- * @brief 取标定参考姿态的主动关节角 [thigh_L, rocker_L1, thigh_R, rocker_R1]
+ * @brief 取标定参考姿态的主动关节角, 顺序同 q_active (右侧一对, 左侧一对)
  *        供输出层做过死点/关节硬限位判断。
  */
 void JointCalibration_GetActiveRef(float q_ref[4]);

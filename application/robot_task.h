@@ -8,6 +8,7 @@
 #include "gimbal.h"
 #include "chassis.h"
 #include "robot.h"
+#include "robot_cmd.h"
 #include "ins_task.h"
 #include "motor_task.h"
 #include "referee_task.h"
@@ -52,7 +53,7 @@ void OSTaskInit()
 
     osThreadDef(robottask, StartROBOTTASK, osPriorityNormal, 0, 1024);
     robotTaskHandle = osThreadCreate(osThread(robottask), NULL);
-#if defined(ONE_BOARD) || defined(CHASSIS_BOARD)
+#ifdef CHASSIS_BOARD
     osThreadDef(uitask, StartUITASK, osPriorityNormal, 0, 512);
     uiTaskHandle = osThreadCreate(osThread(uitask), NULL);
     //PowerSwitchControlInit();

@@ -146,6 +146,14 @@ modules/buffer/buffer.c \
 modules/alarm/buzzer.c \
 application/gimbal/gimbal.c \
 application/chassis/chassis.c \
+application/chassis/chassis_comm.c \
+application/chassis/chassis_estimate.c \
+application/chassis/chassis_detect.c \
+application/chassis/chassis_guard.c \
+application/chassis/chassis_feedback.c \
+application/chassis/chassis_debug/chassis_debug.c \
+application/chassis/chassis_debug/chassis_debug_usb.c \
+application/chassis/state_machine/work_mode.c \
 application/chassis/balance_task/standup_handover.c \
 application/shoot/shoot.c \
 application/cmd/robot_cmd.c \

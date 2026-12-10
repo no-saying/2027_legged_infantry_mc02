@@ -22,6 +22,8 @@
 #include "arm_math.h"
 
 static INS_t INS;
+
+const float *INS_GetQuaternion(void) { return INS.q; }
 static IMU_Param_t IMU_Param;
 static PIDInstance TempCtrl = {0};
 
@@ -227,7 +229,7 @@ void INS_Task(void)
             float roll_x = atan2f(2.0f * (q0 * q1 + q2 * q3),
                                   1.0f - 2.0f * (q1 * q1 + q2 * q2)) * 57.295779513f;
             float pitch_y = atan2f(2.0f * (q0 * q2 - q1 * q3),
-                                   1.0f - 2.0f * (q2 * q2 + q3 * q3)) * 57.295779513f;
+                                   1.0f - 2.0f * (q1 * q1 + q2 * q2)) * 57.295779513f;
             /* 实测约定: 车头下压 pitch 为正(低头正), 供显示/调试使用。
              * 注意: 控制模型(PDF)内部是抬头为正, 估计层会给模型取反。 */
             INS.Pitch = pitch_y;

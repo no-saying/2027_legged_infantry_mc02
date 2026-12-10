@@ -37,7 +37,7 @@ float ChassisEstimator_Trust(const ChassisEstimator_t *est)
 }
 
 int ChassisEstimator_Update(ChassisEstimator_t *est, const SensorRaw_t *raw,
-                            uint8_t airborne, float dt, ChassisState_t *state)
+                            uint8_t airborne, uint8_t rotary, float dt, ChassisState_t *state)
 {
     float trust;
     float v;
@@ -51,7 +51,25 @@ int ChassisEstimator_Update(ChassisEstimator_t *est, const SensorRaw_t *raw,
         dt = 0.001f;
 
     /* 1. 关节 -> 虚拟腿 */
-    JointState_Update(raw->e_id, raw->e_rate_id, raw->tau_id, &est->joints);
+    if (rotary)
+    {
+        uint8_t fresh = raw->leg_online[0] && raw->leg_online[1] &&
+                        raw->leg_online[2] && raw->leg_online[3];
+        if (!est->rotary_active)
+            JointRotationTracker_Reset(&est->rotary_tracker);
+        est->rotary_active = 1U;
+        if (JointState_UpdateRotary(raw->e_id, raw->e_rate_id, raw->tau_id,
+                                    fresh, &est->rotary_tracker, &est->joints) != 0)
+        {
+            est->valid = 0U;
+            return -1;
+        }
+    }
+    else
+    {
+        est->rotary_active = 0U;
+        JointState_Update(raw->e_id, raw->e_rate_id, raw->tau_id, &est->joints);
+    }
 
     /* 2. 轮速补偿 */
     WheelOdometry_Update(&est->joints, raw->wheel_omega, &raw->imu, dt, &est->odom);

@@ -3,15 +3,18 @@
  * @brief 零点/耦合标定实现, 常数来自 2026-12-02 实测标定
  */
 #include "joint_calibration.h"
+#include <math.h>
+#include <string.h>
 
-/* 实测姿态对应的主动关节角, 顺序 [thigh_L, rocker_L1, thigh_R, rocker_R1]
- * = [RF front, RF rear, LF front, LF rear] = [ID2, ID4, ID1, ID3]。
+/* 标定姿态对应的主动关节角, 当前采用的 MJCF 顺序:
+ * [thigh_R, rocker_R1_joint, thigh_L, rocker_L1_joint ]。
+ * 前两项归右侧组、后两项归左侧组 (实体侧对应待独立验证); 与电机编码器的关系见 A 矩阵。
  * 由 MJCF 反解 l=0.330 m, theta=-90deg 得到。 */
 static const float q_ref_active[4] = {
-    3.83288538f,   /* thigh_L  (RF front, ID2) */
-    2.28721236f,   /* rocker_L1 (RF rear, ID4) */
-    -2.45030296f,  /* thigh_R  (LF front, ID1) */
-    2.24642859f    /* rocker_R1 (LR rear, ID3) */
+    3.83288538f,   /* 当前 thigh_R, 右侧 front 主动坐标 */
+    2.28721236f,   /* 当前 rocker_R1_joint, 右侧 rear 主动坐标 */
+    -2.45030296f,  /* 当前 thigh_L, 左侧 front 主动坐标 */
+    2.24642859f    /* 当前 rocker_L1_joint , 左侧 rear 主动坐标 */
 };
 
 /* 电机顺序 [ID2, ID4, ID1, ID3] 下的参考编码器 */
@@ -41,6 +44,52 @@ static const float A_inv[4][4] = {
 void JointCalibration_Init(void)
 {
     /* 常数标定, 无需初始化 */
+}
+
+void JointRotationTracker_Reset(JointRotationTracker *tracker)
+{
+    if (tracker != 0)
+        memset(tracker, 0, sizeof(*tracker));
+}
+
+int JointRotationTracker_Update(JointRotationTracker *tracker,
+                                const float wrapped[4], uint8_t feedback_fresh,
+                                float max_step, float continuous[4])
+{
+    float step[4];
+    int i;
+    if (tracker == 0 || wrapped == 0 || continuous == 0)
+        return -1;
+    if (tracker->invalid || !feedback_fresh || !isfinite(max_step) ||
+        max_step <= 0.0f || max_step >= 3.14159265f)
+    {
+        tracker->invalid = 1U;
+        return -1;
+    }
+    for (i = 0; i < 4; ++i)
+    {
+        if (!isfinite(wrapped[i]))
+        {
+            tracker->invalid = 1U;
+            return -1;
+        }
+        step[i] = tracker->initialized ?
+            remainderf(wrapped[i] - tracker->previous[i], 6.28318531f) : 0.0f;
+        if (fabsf(step[i]) > max_step)
+        {
+            tracker->invalid = 1U;
+            return -1;
+        }
+    }
+    for (i = 0; i < 4; ++i)
+    {
+        tracker->continuous[i] = tracker->initialized ?
+            tracker->continuous[i] + step[i] : wrapped[i];
+        tracker->previous[i] = wrapped[i];
+        continuous[i] = tracker->continuous[i];
+    }
+    tracker->initialized = 1U;
+    return 0;
 }
 
 void JointCalibration_MotorToActive(const float e_id[4], float q_active[4])
@@ -172,13 +221,13 @@ void JointCalibration_GetLegJoints(const float e_id[4], LegSide_e side,
     JointCalibration_MotorToActive(e_id, q);
     if (side == LEG_SIDE_RIGHT)
     {
-        /* 物理右 = MJCF L: active[0]=thigh_L, active[1]=rocker_L1 */
+        /* 当前右侧组映射假设: active[0]=thigh_R, active[1]=rocker_R1_joint */
         if (front) *front = q[0];
         if (rear) *rear = q[1];
     }
     else
     {
-        /* 物理左 = MJCF R: active[2]=thigh_R, active[3]=rocker_R1 */
+        /* 当前左侧组映射假设: active[2]=thigh_L, active[3]=rocker_L1_joint */
         if (front) *front = q[2];
         if (rear) *rear = q[3];
     }

@@ -1,0 +1,154 @@
+"""Six-DOF CAD recovery fixture; control is linked firmware C, never Python PD.
+
+CAD axes X right, Y forward, Z up. Initial rotations use Rz Rx Ry. Sensors
+apply the firmware's atan2 attitude formulas after the CAD-to-IMU axis mapping.
+"""
+from pathlib import Path
+import tempfile
+import ctypes as ct
+import weakref
+
+import mujoco
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+import sim_balance as sim
+from output_host import FirmwareOutput, active_state, Quad
+
+
+class RecoveryScene:
+    def __init__(self, pitch=0., roll=0., yaw=0., lengths=(.115, .115),
+                 swings=(0., 0.)):
+        with tempfile.TemporaryDirectory(prefix='recovery_scene_') as temp:
+            path = str(Path(temp)/'scene.xml')
+            sim.build_xml(0., xml_path=path, free_base=True, rotary_front=True)
+            self.model = mujoco.MjModel.from_xml_path(path)
+        self.data = mujoco.MjData(self.model)
+        self.output = FirmwareOutput()
+        self.tracker = self.output.lib.HostRotaryCreate()
+        if not self.tracker:
+            raise MemoryError('rotary tracker')
+        self._cleanup = weakref.finalize(self, self.output.lib.HostLegDestroy, self.tracker)
+        self.base = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, 'base_link')
+        self.s = 0.
+        q = sim.Q_STAND.copy()
+        for side, length, swing in zip(('L', 'R'), lengths, swings):
+            names = ('thigh_L','rocker_L1_joint ') if side == 'L' else ('thigh_R','rocker_R1_joint')
+            q[[sim.jq(n) for n in names]] = sim.ik(side, length, swing,
+                                                 q[[sim.jq(n) for n in names]])
+        q = sim.close(q)
+        for j in range(self.model.njnt):
+            if self.model.jnt_type[j] != mujoco.mjtJoint.mjJNT_HINGE:
+                continue
+            name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, j)
+            self.data.qpos[self.model.jnt_qposadr[j]] = q[sim.jq(name)]
+        rotation = (Rotation.from_rotvec([0.,0.,yaw]) *
+                    Rotation.from_rotvec([pitch,0.,0.]) *
+                    Rotation.from_rotvec([0.,roll,0.]))
+        self.data.qpos[3:7] = rotation.as_quat()[[3,0,1,2]]
+        mujoco.mj_forward(self.model, self.data)
+        # Place every physical collider above the floor (mesh vertices are in
+        # MuJoCo's recentered geom frame). No body or leg starts inside ground.
+        bottoms = []
+        for g in range(self.model.ngeom):
+            if not self.model.geom_contype[g] or self.model.geom_bodyid[g] == 0:
+                continue
+            R = self.data.geom_xmat[g].reshape(3,3)
+            z = self.data.geom_xpos[g,2]
+            if self.model.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH:
+                mesh = self.model.geom_dataid[g]
+                a, n = self.model.mesh_vertadr[mesh], self.model.mesh_vertnum[mesh]
+                bottoms.append(z + np.min(self.model.mesh_vert[a:a+n] @ R[2]))
+            elif self.model.geom_type[g] == mujoco.mjtGeom.mjGEOM_CYLINDER:
+                r, h = self.model.geom_size[g,:2]
+                bottoms.append(z-r*np.sqrt(max(0.,1.-R[2,2]**2))-h*abs(R[2,2]))
+            else:
+                raise ValueError('unhandled recovery contact geometry')
+        self.data.qpos[2] += .0005-min(bottoms)
+        mujoco.mj_forward(self.model, self.data)
+        self.wheels = [self.joint('wheel_'+s) for s in ('L','R')]
+        self.wheel_geoms = [next(g for g in range(self.model.ngeom)
+            if self.model.geom_bodyid[g] == mujoco.mj_name2id(
+                self.model, mujoco.mjtObj.mjOBJ_BODY, 'wheel_'+s)
+            and self.model.geom_contype[g]) for s in ('L','R')]
+
+    def joint(self, name):
+        j = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, name)
+        if j < 0:
+            raise ValueError(name)
+        return j
+
+    def sensors(self, rotary=False):
+        m, d = self.model, self.data
+        R = d.xmat[self.base].reshape(3,3)
+        # INS uses atan2 (ins_task.c). IMU X = CAD Y, IMU Y = -CAD X;
+        # the chassis estimator negates INS.Pitch. asin folds over on inversion.
+        pitch = np.arctan2(R[2,1], R[2,2])
+        roll = np.arctan2(-R[2,0],R[2,2])
+        yaw = np.arctan2(-R[0,1], R[1,1])
+        local = np.zeros(6)
+        mujoco.mj_objectVelocity(m,d,mujoco.mjtObj.mjOBJ_BODY,self.base,local,1)
+        st = dict(s=self.s, s_d=float(d.qvel[:3] @ np.array([-np.sin(yaw),np.cos(yaw),0.])),
+                  th_b=pitch, pr=local[0], phi=yaw, phi_d=local[2])
+        q_actual, qd = active_state(m,d)
+        if rotary:
+            sensed, continuous = (ct.c_float*8)(), Quad()
+            if self.output.lib.HostRotaryObserve(self.tracker, Quad(*q_actual), Quad(*qd),
+                                                 sensed, continuous) != 0:
+                raise RuntimeError('rotary feedback invalid or outside shape domain')
+            q = np.asarray(continuous, dtype=float)
+            for i,side in enumerate(('L','R')):
+                l,th,ld,thd = sensed[4*i:4*i+4]
+                st.update({'l'+side:l,'th'+side:th,'l'+side+'d':ld,'th'+side+'d':thd})
+        else:
+            encoder, wrapped = Quad(), Quad()
+            self.output.lib.JointCalibration_ActiveToMotor(Quad(*q_actual), encoder)
+            self.output.lib.JointCalibration_MotorToActive(encoder, wrapped)
+            q = np.asarray(wrapped, dtype=float)
+            for side, f, cl, coef in (('L',2,sim.KLL,sim.KTL),('R',0,sim.KLR,sim.KTR)):
+                l,a,b = sim.p2(cl,*q[f:f+2])
+                th,c,e = sim.p2(coef,*q[f:f+2])
+                st.update({'l'+side:l,'th'+side:th,'l'+side+'d':a*qd[f]+b*qd[f+1],
+                           'th'+side+'d':c*qd[f]+e*qd[f+1]})
+        touching = {g for c in d.contact for g in (c.geom1,c.geom2)
+                    if m.geom_bodyid[c.geom1] == 0 or m.geom_bodyid[c.geom2] == 0}
+        ground = [g in touching for g in self.wheel_geoms]
+        # Ideal vertical contact forces, not the commanded axial force. Using
+        # commands would falsely declare load bearing while lying on the body.
+        support = [0.,0.]
+        for c in range(d.ncon):
+            contact = d.contact[c]
+            for i,g in enumerate(self.wheel_geoms):
+                if g not in (contact.geom1,contact.geom2):
+                    continue
+                f = np.zeros(6)
+                mujoco.mj_contactForce(m,d,c,f)
+                support[i] += abs(float(contact.frame.reshape(3,3).T[2] @ f[:3]))
+        wheel = d.qvel[m.jnt_dofadr[self.wheels]] * [-1.,1.]
+        # Specific acceleration at IMU: a - gravity, transformed to body.
+        acc = np.zeros(6)
+        mujoco.mj_objectAcceleration(m,d,mujoco.mjtObj.mjOBJ_BODY,self.base,acc,0)
+        specific = R.T @ (acc[3:]-m.opt.gravity)
+        return st, q, qd, roll, [local[1],-local[0],local[2]], specific, wheel, ground, support
+
+    def step(self, fsm=None):
+        values = self.sensors(rotary=fsm is not None and getattr(self, 'rotary_mode', True))
+        st,q,qd,roll,gyro,acc,wheel,ground,support = values
+        result = None
+        if fsm is not None:
+            fsm.events(ground=ground)
+            fsm.observe(st,q,qd)
+            fsm.attitude(roll,gyro,acc,wheel)
+            gravity_row = self.data.xmat[self.base].reshape(3,3)[2]
+            fsm.lib.HostFsmTiltValid(fsm.pointer, int(gravity_row[0]**2+gravity_row[2]**2 > .01 and
+                                                      gravity_row[1]**2+gravity_row[2]**2 > .01))
+            fsm.support(support)
+            result = fsm.step()
+            self.rotary_mode = result.mode == 3
+            self.output.apply(self.model,self.data,result.force,result.output,
+                              rotary=(result.mode == 3), q=q, qd=qd)
+        else:
+            self.data.ctrl[:] = 0.
+        sim.step_control_period(self.model,self.data)
+        self.s += st['s_d']*sim.CONTROL_DT
+        return values, result

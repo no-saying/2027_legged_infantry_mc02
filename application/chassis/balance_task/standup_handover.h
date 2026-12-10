@@ -14,14 +14,19 @@ typedef struct
 typedef struct
 {
     float support_filtered[2], loaded_time;
-    float still_time; /* |speed|<0.10 m/s 持续时长, 交接要求 100 ms */
-    float elapsed, alpha, height_ref[2], height_rate[2];
+    float still_time; /* |speed|<0.10 m/s 持续时长 (仅统计, 不作交接判据) */
+    float elapsed, alpha, torque_elapsed, height_ref[2], height_rate[2];
+    float height_target; /* 默认 0.190 m，可由控制层设置工作高度 */
     float last_startup[4], offset[4]; /* wheel L/R, hip L/R */
     uint8_t started, offset_valid;
 } StandupHandover;
 
 #ifndef STANDUP_HANDOVER_DURATION_S
 #define STANDUP_HANDOVER_DURATION_S 0.300f
+#endif
+/* 初始力矩差值按此时间消退，姿态反馈使用当前完整 LQR 输出。 */
+#ifndef STANDUP_HANDOVER_TORQUE_DURATION_S
+#define STANDUP_HANDOVER_TORQUE_DURATION_S 0.050f
 #endif
 #define STANDUP_HANDOVER_HEIGHT_M   0.190f
 #ifndef STANDUP_HANDOVER_RISE_MPS
@@ -30,6 +35,7 @@ typedef struct
 #define STANDUP_HANDOVER_MIN_LEG_M  0.178f
 
 void StandupHandover_Reset(StandupHandover *h);
+void StandupHandover_SetHeightTarget(StandupHandover *h, float height);
 void StandupHandover_Observe(StandupHandover *h,
                             const StandupHandoverObservation *o,
                             float static_leg_load, float dt);
@@ -40,6 +46,10 @@ void StandupHandover_Start(StandupHandover *h,
                            const float startup_input[4]);
 void StandupHandover_Update(StandupHandover *h,
                             const StandupHandoverObservation *o, float dt);
+/* input 为限幅前的四路 LQR 输出；函数消退初始差值后执行输出限幅。 */
 void StandupHandover_Blend(StandupHandover *h, float input[4]);
+/* 附加修正从首拍 0 权限平滑接入；最终总输出使用同一交接包络。 */
+float StandupHandover_FeedbackAuthority(const StandupHandover *h);
+void StandupHandover_Clamp(const StandupHandover *h, float input[4]);
 
 #endif

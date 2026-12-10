@@ -6,7 +6,6 @@
  *   - 只保留 USB 接收/发送，去掉 RFID、语音、BMI 诊断等依赖；
  *   - CHASSIS_BOARD: 接收 "vx,az\n"，发送 S/L/D/IMU 遥测行；
  *   - GIMBAL_BOARD: 接收 "yaw,pitch[,fire]\n"，发送 GIM/ VIS 行；
- *   - ONE_BOARD 按底盘格式处理。
  */
 #include "master_process.h"
 #include "robot_def.h"

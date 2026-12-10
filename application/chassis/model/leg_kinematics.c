@@ -118,6 +118,23 @@ void LegKinematics_Forward(LegSide_e side, float front, float rear,
     out->jacobian[1][1] = dth_dr;
 }
 
+void LegKinematics_ForwardRotary(LegSide_e side, float front, float rear,
+                                 LegVirtual_t *out)
+{
+    float anchor;
+    if (out == NULL)
+        return;
+    /* On this CAD linkage the front coordinate rigidly rotates the complete
+     * leg, while the rear coordinate controls its shape. Evaluate the fitted
+     * map at a fixed front angle inside its training domain; extend only the
+     * exact rigid rotation, not the high-order polynomial. */
+    anchor = kin_front_nom(side);
+    LegKinematics_Forward(side, anchor, rear, out);
+    out->swing += front - anchor;
+    out->jacobian[0][0] = 0.0f;
+    out->jacobian[1][0] = 1.0f;
+}
+
 void LegKinematics_Inverse(LegSide_e side, float length, float swing,
                            float *front, float *rear)
 {
