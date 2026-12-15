@@ -14,6 +14,7 @@
 typedef struct
 {
     ChassisWorkMode_e mode;    /* 当前工作模式 */
+    ChassisWorkMode_e last_mode; /* 上一工作模式，Recovery Return 同步置 Depart */
     ChassisWorkMode_e request; /* Ozone/USB 可写的请求 (非 const 全局) */
     float yaw_ref;             /* 绝对航向参考 (仅 Follow/Gyro 维护) */
     uint8_t initialized;
@@ -23,6 +24,7 @@ typedef struct
 extern ChassisWorkMode_t chassis_work_mode;
 
 void WorkMode_Init(void);
+void WorkMode_ResetDepart(ChassisCtx_t *ctx);
 
 /* 每拍调用 (1 kHz): 处理切换并按模式维护 yaw_ref / yaw_rate_ref。
  * offset_angle: 底盘相对云台归中位置的夹角 (cmd.offset_angle);

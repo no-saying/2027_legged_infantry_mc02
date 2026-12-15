@@ -44,4 +44,8 @@ typedef struct
 void SensorSnapshot_Init(const SensorSnapshotConfig_t *config);
 void SensorSnapshot_Update(SensorRaw_t *out);
 
+/* Power FSM readiness: six motor Daemon snapshots plus existing IMU validity.
+ * No extra offline debounce; INS has no additional Daemon. */
+uint8_t SensorSnapshot_PowerReady(const SensorRaw_t *snapshot);
+
 #endif /* CHASSIS_SENSOR_SNAPSHOT_H */

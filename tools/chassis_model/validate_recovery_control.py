@@ -16,6 +16,8 @@ import numpy as np
 
 from fsm_host import FirmwareFsm, MODES, load_fsm
 from recovery_scene import RecoveryScene
+from output_host import ACTIVE_MOTORS, WHEEL_MOTORS
+import mujoco
 
 
 SCENARIOS = [dict(name='crouched'), dict(name='standing', lengths=[.19,.19]),
@@ -34,6 +36,13 @@ SCENARIOS += [dict(name='immediate_'+name, settle_ms=0, **pose) for name,pose in
 SCENARIOS += [dict(name=f'clear_roll_{angle:+04d}', settle_ms=0,
                    roll=float(np.radians(angle)), lengths=[.25,.25])
               for angle in (-90,90,180)]
+SCENARIOS += [dict(name=f'ground_perturbed_{i}', roll=float(np.radians(roll)),
+                   pitch=pitch, yaw=yaw, lengths=lengths, swings=swings)
+              for i, (roll,pitch,yaw,lengths,swings) in enumerate((
+                  (180, .08, .8, [.24,.26], [.04,-.04]),
+                  (180,-.08,-.8, [.26,.24], [-.04,.04]),
+                  (90, .08,1.4, [.24,.26], [.04,-.04]),
+                  (-90,-.08,-1.4,[.26,.24],[-.04,.04])))]
 
 
 def fingerprints():
@@ -44,19 +53,20 @@ def fingerprints():
     paths += [root/'modules/imu/ins_task.c', root/'modules/imu/ins_task.h']
     paths += [root/'tools/chassis_model'/n for n in
               ('recovery_scene.py','validate_recovery_control.py','fsm_host.c','fsm_host.py',
-               'output_host.py','balance_host.py','sim_balance.py')]
+               'output_host.py','balance_host.py','sim_balance.py','collision_geometry.py')]
     return {str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sorted(paths) if p.is_file()}
 
 
 def run_case(args):
-    case, duration, trajectory_dir, gain_table = args
+    case, duration, trajectory_dir, gain_table, settle_floor, boot, recovery_length = args
     scene = RecoveryScene(**{k:v for k,v in case.items() if k not in ('name','settle_ms')})
-    fsm = FirmwareFsm('recovery', gain_table=gain_table, fall_seq=True)
+    fsm = FirmwareFsm('dead' if boot else 'recovery', gain_table=gain_table, fall_seq=True,
+                      recovery_length=recovery_length)
     fsm.use_fault_detect()
     # A fallen mechanism is first allowed to settle under its own weight.
-    # Keep those 200 ms in the report: the requested pose may be unstable.
-    settle_ms = case.get('settle_ms', 200)
+    # Record the settled pose as well: the requested pose may be unstable.
+    settle_ms = round(settle_floor*1000) if settle_floor is not None else case.get('settle_ms', 200)
     try:
         for _ in range(settle_ms):
             scene.step()
@@ -71,8 +81,17 @@ def run_case(args):
     rows, qposes = [], []
     tail = []
     takeover = None
+    takeover_state = None
+    draw_start = draw_zero = None
+    draw_zero_lengths = None
+    draw_min_lengths = None
+    draw_length_wait = 0.
     failure = None
     peak_speed = peak_wheel_rate = 0.
+    motor_names = ACTIVE_MOTORS + WHEEL_MOTORS
+    actuator_ids = [mujoco.mj_name2id(scene.model, mujoco.mjtObj.mjOBJ_ACTUATOR, n)
+                    for n in motor_names]
+    torque_stats = {}
     for tick in range(round(duration/.001)):
         try:
             values, r = scene.step(fsm)
@@ -82,12 +101,42 @@ def run_case(args):
         st,q,qd,roll,gyro,acc,wheel,ground,support = values
         peak_speed = max(peak_speed, abs(st['s_d']))
         peak_wheel_rate = max(peak_wheel_rate,float(max(abs(wheel))))
+        if r.mode == MODES['recovery'] and r.recovery_phase == 11 and draw_start is None:
+            draw_start = tick*.001
+        if draw_start is not None and takeover is None:
+            lengths = [float(st[n]) for n in ('lL','lR')]
+            draw_min_lengths = (lengths if draw_min_lengths is None else
+                                [min(a,b) for a,b in zip(draw_min_lengths,lengths)])
+            if max(abs(st[n]) for n in ('thL','thR')) < .06:
+                if draw_zero is None:
+                    draw_zero, draw_zero_lengths = tick*.001, lengths
+                # Diagnostic only: observe the existing length admission, never
+                # change the firmware controller or bypass its Ready check.
+                min_avg = min(.178, max(.100, fsm.recovery_handover_length-.012))
+                if min(lengths) < max(.100,min_avg-.002) or sum(lengths)*.5 < min_avg:
+                    draw_length_wait += .001
         if r.mode == MODES['mature'] and takeover is None:
             takeover = tick*.001
+            takeover_state = dict(pitch_rad=float(st['th_b']),
+                pitch_rate_rad_s=float(st['pr']), speed_mps=float(st['s_d']),
+                lengths_m=[float(st[n]) for n in ('lL','lR')],
+                swings_rad=[float(st[n]) for n in ('thL','thR')])
+        # Six physical commands after the real C output map and torque clamps.
+        section = ('drawback' if r.mode == MODES['recovery'] and r.recovery_phase == 11 else
+                   'first_lqr_second' if r.mode == MODES['mature'] and takeover is not None and tick*.001 < takeover+1. else
+                   'mature' if r.mode == MODES['mature'] else None)
+        if section is not None:
+            stat = torque_stats.setdefault(section, dict(count=0, peak=np.zeros(6),
+                square_sum=np.zeros(6), wheel_saturated=0))
+            torque = scene.data.ctrl[actuator_ids]
+            stat['count'] += 1
+            stat['peak'] = np.maximum(stat['peak'], np.abs(torque))
+            stat['square_sum'] += torque**2
+            stat['wheel_saturated'] += int(np.max(np.abs(torque[4:])) >= 2.999)
         stable = (r.mode == MODES['mature'] and r.handover_alpha > .999 and
                   abs(st['th_b']) < .12 and abs(roll) < .10 and abs(st['s_d']) < .10 and
                   abs(st['pr']) < .4 and all(ground) and
-                  max(abs(st[n]-.19) for n in ('lL','lR')) < .015 and
+                  max(abs(st[n]-fsm.recovery_handover_length) for n in ('lL','lR')) < .015 and
                   max(abs(st[n]) for n in ('thL','thR')) < .15 and
                   max(abs(st[n]) for n in ('thLd','thRd')) < .5)
         if tick >= round((duration-1.)/.001):
@@ -111,11 +160,24 @@ def run_case(args):
                             'force_l','force_r','wheel_l','wheel_r','hip_l','hip_r','support_l',
                             'support_r','ground_l','ground_r','mode','phase','alpha']))
     passed = failure is None and len(tail) == 1000 and all(tail)
-    return dict(scenario=case,settled_start=start,passed=passed,failure=failure,
+    torque_report = {name:dict(samples=s['count'], motor_names=motor_names,
+        peak_nm=s['peak'].tolist(), rms_nm=np.sqrt(s['square_sum']/s['count']).tolist(),
+        wheel_saturation_fraction=s['wheel_saturated']/s['count'])
+        for name,s in torque_stats.items()}
+    stop_reason = fsm.lib.HostFsmFallStopReason(fsm.pointer)
+    if failure and stop_reason:
+        failure += f' (reason {stop_reason})'
+    return dict(scenario=case,settled_start=start,passed=passed,failure=failure,stop_reason=stop_reason,
+        recovery_length_m=fsm.recovery_handover_length, torque=torque_report,
         completed_time_s=takeover,simulated_time_s=(tick+1)*.001,
         final_pitch_rad=float(st['th_b']),final_roll_rad=float(roll),
         final_speed_mps=float(st['s_d']),final_lengths_m=[float(st[n]) for n in ('lL','lR')],
         peak_speed_mps=float(peak_speed),peak_wheel_rate_rad_s=peak_wheel_rate,
+        takeover_state=takeover_state,
+        drawback=dict(start_time_s=draw_start,
+            duration_to_takeover_s=takeover-draw_start if takeover is not None and draw_start is not None else None,
+            first_zero_angle_time_s=draw_zero, lengths_at_first_zero_m=draw_zero_lengths,
+            minimum_lengths_m=draw_min_lengths, length_blocked_at_zero_s=draw_length_wait),
         stable_tail_fraction=float(np.mean(tail)) if tail else 0.)
 
 
@@ -126,6 +188,10 @@ def main():
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--case',action='append',help='scenario name; repeatable')
     parser.add_argument('--gain-table',type=Path,help='host-only candidate table directory')
+    parser.add_argument('--settle-floor',type=float,
+                        help='seconds to settle under gravity before enabling control')
+    parser.add_argument('--boot',action='store_true',help='start from Dead through the power FSM')
+    parser.add_argument('--recovery-length',type=float,help='compile the C recovery length override in metres')
     args = parser.parse_args()
     if args.duration < 5 or args.jobs < 1:
         parser.error('duration >= 5 and jobs >= 1 required')
@@ -141,7 +207,8 @@ def main():
         for name in ('lqr_ident_table.c','lqr_ident_table.h'):
             path = args.gain_table/name
             hashes[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
-    tasks = [(c,args.duration,str(trajectory_dir),args.gain_table) for c in cases]
+    tasks = [(c,args.duration,str(trajectory_dir),args.gain_table,args.settle_floor,args.boot,args.recovery_length)
+             for c in cases]
     with ProcessPoolExecutor(max_workers=args.jobs) as pool:
         results = list(pool.map(run_case,tasks))
     if any(hashlib.sha256((Path(__file__).resolve().parents[2]/p).read_bytes()).hexdigest() != h
@@ -150,6 +217,7 @@ def main():
     passed = sum(r['passed'] for r in results)
     report = dict(scope=__doc__,control_dt_s=.001,physics_dt_s=.0001,default_settle_time_s=.2,
                   duration_s=args.duration,source_sha256=hashes,passed=passed,
+                  settle_floor_s=args.settle_floor,boot_from_dead=args.boot,
                   gain_table=str(args.gain_table) if args.gain_table else 'firmware current',
                   total=len(results),results=results)
     args.output.write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')

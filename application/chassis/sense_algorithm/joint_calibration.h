@@ -40,6 +40,11 @@ void JointCalibration_Init(void);
  */
 void JointCalibration_MotorToActive(const float e_id[4], float q_active[4]);
 
+/* Recovery/rotary-only: same mapping but WITHOUT wrapping the delta into
+ * [-pi, pi] or the fit domain. Keeps q_ref + A*(e - e_ref) continuous over
+ * the DM protocol range (+-12.5 rad), so TurnOver can sweep past +-pi. */
+void JointCalibration_RawToContinuous(const float e_id[4], float q_cont[4]);
+
 /* Experimental continuous active-angle tracker. The caller must guarantee
  * uninterrupted, fresh feedback and select a max_step < pi for its sampling
  * interval. Offline/jumps invalidate the tracker until explicit reset; it

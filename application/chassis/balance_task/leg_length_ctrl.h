@@ -13,6 +13,7 @@ typedef struct
 {
     PIDInstance pid[CHASSIS_LEG_NUM];
     float force[CHASSIS_LEG_NUM];
+    float output_scale; /* 输出力平滑缩放 (DrawBack 起始软启动), 默认 1 */
     float gravity_scale; /* 1=正常落地支撑; 0=架空测试(无体重压在腿上) */
     float support_trim[CHASSIS_LEG_NUM]; /* >0: 加载配平轴向力；0: 质量模型前馈 */
     /* 车体俯仰角 (模型约定, 抬头为正, rad), 由调用方每拍更新。
@@ -42,6 +43,26 @@ typedef struct
      * 下产生 36~156N 的反向力, 把推进力抵消掉 → 33Hz 粘滑抖动。
      * 由调用方按阶段设置: 起身 40, 平衡 120。 */
     float damp;
+    /* 重力前馈摆矩 M_theta (N·m), 由 LegGravityFeedforward 输出, 已乘
+     * gravity_scale。调用方按需叠加到 leg_torque: 恢复/起身阶段没有 LQR
+     * 配平前馈 u_d, 应叠加; MATURE 的 u_d 已含 theta=0 附近的自重摆矩,
+     * 那里不要重复加。 */
+    float moment[CHASSIS_LEG_NUM];
+    /* 气弹簧补偿 (台架辨识前全 0):
+     * gas_moment = -M_spring, 由 OutputMap 叠加到腿摆矩 (所有模式);
+     * dbg_gas_force = 弹簧等效外撑力 (已从腿长力里减掉)。 */
+    float gas_moment[CHASSIS_LEG_NUM];
+    float gas_force[CHASSIS_LEG_NUM]; /* N, 气弹簧等效外撑力 F_spring (已从 force 扣掉) */
+    float gas_front_torque[CHASSIS_LEG_NUM]; /* N·m, 电机空间, 直加在前关节 */
+    float dbg_gas_force[CHASSIS_LEG_NUM];
+    /* 调试: 上一次 Update 的力分解 (N), [0]=左 [1]=右 */
+    float dbg_force[CHASSIS_LEG_NUM];
+    float dbg_pid[CHASSIS_LEG_NUM];
+    float dbg_ff[CHASSIS_LEG_NUM];
+    float dbg_brk[CHASSIS_LEG_NUM];
+    float dbg_assist[CHASSIS_LEG_NUM];
+    float dbg_damp[CHASSIS_LEG_NUM];
+    float dbg_moment[CHASSIS_LEG_NUM];
 } LegLengthCtrl_t;
 
 void LegLengthCtrl_Init(LegLengthCtrl_t *ll);

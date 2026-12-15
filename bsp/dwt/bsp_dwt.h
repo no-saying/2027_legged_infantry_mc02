@@ -54,6 +54,10 @@ void DWT_Init(uint32_t CPU_Freq_mHz);
  */
 float DWT_GetDeltaT(uint32_t *cnt_last);
 
+/* 调试器 attach/detach 可能清掉 DEMCR.TRCENA / CYCCNTENA, 导致 CYCCNT
+ * 冻死 (dt=0, DWT 时间线不动, CAN 超时永不触发)。每拍检查并重新使能。 */
+void DWT_Ensure(void);
+
 /**
  * @brief 获取两次调用之间的时间间隔,单位为秒/s,高精度
  *

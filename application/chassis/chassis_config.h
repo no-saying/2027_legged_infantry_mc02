@@ -30,7 +30,7 @@
 
 /* 虚拟腿长工作范围，与 LEG_KIN_LEN_MIN/MAX 和调度表端点一致。 */
 #define CFG_LEG_LEN_MIN          0.100f
-#define CFG_LEG_LEN_MAX          0.330f  /* 正常运动范围上限 */
+#define CFG_LEG_LEN_MAX          0.340f  /* 正常运动范围上限 */
 
 /* ======================== 质量与惯量 (TODO) ======================== */
 #define CFG_MASS_BODY_MB         0.0f     /* 机体质量 */
@@ -46,7 +46,7 @@
 
 /* ======================== 执行器限幅 ======================== */
 #define CFG_WHEEL_TORQUE_MAX     6.0f     /* 新减速箱 6 N·m (旧箱 5 N·m) */
-#define CFG_LEG_JOINT_TORQUE_MAX 40.0f    /* 关节力矩硬限 ±40 N·m (文档 13.14) */
+#define CFG_LEG_JOINT_TORQUE_MAX 30.0f    /* 关节力矩硬限 ±30 N·m (OutputMap 限幅, 留腿长环余量) */
 #define CFG_LEG_PUSH_MAX         0.0f     /* 腿推力限幅 TODO */
 
 /* ======================== LQR / 腿长控制 ======================== */
@@ -70,7 +70,7 @@
 #define CFG_LEGLEN_KP_BANK       3000.0f
 #define CFG_LEGLEN_KI_BANK       0.0f
 #define CFG_LEGLEN_KD_BANK       80000.0f
-#define CFG_LEGLEN_OUT_MIN       -100.0f
+#define CFG_LEGLEN_OUT_MIN       -400.0f
 #define CFG_LEGLEN_OUT_MAX       400.0f
 
 /* ======================== 检测阈值 (文档 11/14) ======================== */

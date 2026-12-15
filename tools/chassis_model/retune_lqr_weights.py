@@ -19,7 +19,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('design', type=Path)
     parser.add_argument('--speed-weight', type=float, required=True)
+    parser.add_argument('--position-weight', type=float)
     parser.add_argument('--swing-weight', type=float)
+    parser.add_argument('--swing-rate-weight', type=float)
+    parser.add_argument('--pitch-rate-weight', type=float)
     parser.add_argument('--wheel-r-weight', type=float)
     parser.add_argument('--hip-r-weight', type=float)
     parser.add_argument('--long-leg-start', type=float)
@@ -31,6 +34,7 @@ def main():
     parser.add_argument('--short-leg-hold', type=float)
     parser.add_argument('--short-leg-end', type=float)
     parser.add_argument('--short-wheel-r-weight', type=float)
+    parser.add_argument('--short-hip-r-weight', type=float)
     parser.add_argument('--short-swing-rate-weight', type=float)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
@@ -48,6 +52,16 @@ def main():
             or np.any(q < 0.) or np.any(r <= 0.)):
         raise ValueError('invalid design matrices or weights')
     q[1] = args.speed_weight
+    for value, index, option in ((args.position_weight, 0, '--position-weight'),
+                                 (args.swing_rate_weight, None, '--swing-rate-weight'),
+                                 (args.pitch_rate_weight, 9, '--pitch-rate-weight')):
+        if value is not None:
+            if not np.isfinite(value) or value <= 0.:
+                parser.error(option + ' must be finite and positive')
+            if index is None:
+                q[[5, 7]] = value
+            else:
+                q[index] = value
     for value, indices, option in ((args.wheel_r_weight, slice(0, 2), '--wheel-r-weight'),
                                    (args.hip_r_weight, slice(2, 4), '--hip-r-weight')):
         if value is not None:
@@ -67,6 +81,11 @@ def main():
     short = (args.short_leg_hold, args.short_leg_end,
              args.short_wheel_r_weight, args.short_swing_rate_weight)
     use_short = any(x is not None for x in short)
+    if args.short_hip_r_weight is not None and not use_short:
+        parser.error('--short-hip-r-weight requires the short-leg schedule')
+    if args.short_hip_r_weight is not None and (
+            not np.isfinite(args.short_hip_r_weight) or args.short_hip_r_weight <= 0.):
+        parser.error('--short-hip-r-weight must be finite and positive')
     long = (args.long_leg_start, args.long_leg_end, args.long_hip_r_weight)
     use_long = any(x is not None for x in long)
     if use_long and (any(x is None or not np.isfinite(x) for x in long) or
@@ -86,6 +105,8 @@ def main():
             blend = np.clip((short[1]-length)/(short[1]-short[0]), 0., 1.)
             q_node[[5,7]] += blend * (short[3]-q_node[[5,7]])
             r_node[:2] += blend * (short[2]-r_node[:2])
+            if args.short_hip_r_weight is not None:
+                r_node[2:] += blend * (args.short_hip_r_weight-r_node[2:])
         if use_long:
             blend = np.clip((length-long[0])/(long[1]-long[0]), 0., 1.)
             r_node[2:] += blend * (long[2]-r_node[2:])
@@ -108,7 +129,8 @@ def main():
                   Q_matrix=Q.tolist(), swing_difference_weight=args.swing_difference_weight,
                   Q_by_node=qs, R_by_node=rs,
                   short_leg_weights=(dict(hold_until_m=short[0], end_m=short[1],
-                                         wheel_r=short[2], swing_rate_q=short[3]) if use_short else None),
+                                         wheel_r=short[2], swing_rate_q=short[3],
+                                         hip_r=args.short_hip_r_weight) if use_short else None),
                   long_leg_weights=(dict(start_m=long[0], end_m=long[1], hip_r=long[2],
                                          wheel_r=args.long_wheel_r_weight, speed_q=args.long_speed_weight) if use_long else None),
                   gain_postprocessing='none',

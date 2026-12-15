@@ -302,10 +302,9 @@ DMMotorInstance *DMMotorInit(Motor_Init_Config_s *config)
     Daemon_Init_Config_s conf = {
         .callback = DMMotorLostCallback,
         .owner_id = motor,
-        /* DM feedback is normally much faster than the chassis task, but a
-         * short CAN/RTOS service delay must not immediately gate velocity
-         * frames.  ChassisTask still applies the paired-wheel interlock. */
-        .reload_count = 50,
+        /* DaemonTask 为 100 Hz。与原反馈新鲜度的 200 ms 门限对齐，
+         * 底盘电源判据统一读取该 Daemon，不再另设掉线计时器。 */
+        .reload_count = DM_MOTOR_FEEDBACK_TIMEOUT_MS / 10U,
     };
     motor->motor_daemon = DaemonRegister(&conf);
 

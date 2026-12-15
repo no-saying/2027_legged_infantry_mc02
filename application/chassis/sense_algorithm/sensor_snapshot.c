@@ -29,9 +29,7 @@ void SensorSnapshot_Init(const SensorSnapshotConfig_t *config)
 
 void SensorSnapshot_Update(SensorRaw_t *out)
 {
-    /* 注意: DM 驱动用 HAL_GetTick() 打时间戳。初始化阶段中断关闭了十几秒
-     * (BMI088 标定), HAL tick 会落后 DWT 时间几秒, 这里必须用同一个时基,
-     * 否则反馈永远被判超时, leg_online 恒为 0, 估计层永远不会有效。 */
+    /* 采样时间戳用 HAL 时基；六电机在线状态统一由各自 Daemon 判定。 */
     uint32_t now_ms = HAL_GetTick();
     int i;
 
@@ -58,8 +56,7 @@ void SensorSnapshot_Update(SensorRaw_t *out)
             out->e_rate_id[i] = motor->measure.velocity;
             out->tau_id[i] = motor->measure.torque;
             out->leg_online[i] =
-                (motor->feedback_online &&
-                 (now_ms - motor->last_feedback_ms) <= DM_MOTOR_FEEDBACK_TIMEOUT_MS)
+                (motor->motor_daemon != 0 && DaemonIsOnline(motor->motor_daemon))
                     ? 1U : 0U;
         }
     }
@@ -87,4 +84,16 @@ void SensorSnapshot_Update(SensorRaw_t *out)
     out->bus_voltage = get_battery_voltage_from_supercap();
     out->supercap_energy_pct = (float)get_supercap_energy();
     out->supercap_ready = get_supercap_online_state();
+}
+
+uint8_t SensorSnapshot_PowerReady(const SensorRaw_t *snapshot)
+{
+    int i;
+    if (snapshot == 0 || !snapshot->imu.valid)
+        return 0U;
+    for (i = 0; i < CHASSIS_LEG_NUM * 2; ++i)
+        if (!snapshot->leg_online[i]) return 0U;
+    for (i = 0; i < CHASSIS_WHEEL_NUM; ++i)
+        if (!snapshot->wheel_online[i]) return 0U;
+    return 1U;
 }

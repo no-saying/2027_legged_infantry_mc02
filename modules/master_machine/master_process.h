@@ -136,6 +136,40 @@ typedef struct
     float wheel_ripple[2];   /* 最近 100ms 轮速峰峰值 rad/s (1kHz 采样) */
     float lqr_u[4];          /* LQR 输出 [Twl,Twr,Tbl,Tbr], 台架方向测试用 */
 
+    /* 状态机/健康诊断 (2026-12-12, 追加在 VOFA 末尾) */
+    uint8_t fsm_estop;       /* 仲裁层 forced 来源 */
+    uint8_t fsm_abnormal;    /* 异常锁定 */
+    uint8_t hard_stop;       /* 起身安全硬停锁存 */
+    uint8_t power_state;     /* FsmPower: DEAD/RESURRECTION/MATURE */
+    uint8_t power_ready;     /* SensorSnapshot_PowerReady */
+    uint8_t imu_valid;
+    uint8_t leg_online_mask;
+    uint8_t wheel_online_mask;
+    uint8_t mode_rx_seen;    /* 收到过云台板 0x313 */
+    uint8_t cmd_chassis_mode;/* 0 = CHASSIS_ZERO_FORCE */
+    uint32_t cmd_age_ms;     /* now - cmd_last_ms */
+    float power_timer_ms;    /* Resurrection 计时 */
+    uint8_t recovery_phase;  /* FsmRecoveryPhase_e */
+    uint8_t fall_stop_reason;/* 倒地恢复硬停原因 1..8, 0=无 */
+    float chassis_dt_ms;     /* ChassisTask 原始 DWT 周期 (钳位前) */
+    uint32_t chassis_loops;  /* ChassisTask 调用计数 */
+    uint32_t osc_period_us[2]; /* 倒地恢复 swing_dot 过零全周期 (左/右), µs */
+    uint32_t cyccnt;         /* DWT->CYCCNT 快照 */
+    uint32_t dwt_us;         /* DWT 时间线 µs 低 32 位 */
+    uint32_t body_us;        /* 本次 ChassisTask 任务体耗时 µs */
+    uint32_t tick_ms;        /* HAL_GetTick 快照 */
+    float joint_tau[4];      /* 恢复关节位置环输出 (active 顺序) */
+    float motor_angle[4];    /* 四个 DM 实际电机角 (rad, ID 顺序) */
+    float motor_torque[4];   /* 四个 DM 回报电机力矩 (Nm, ID 顺序) */
+    uint32_t recovery_exit_bits; /* DrawBack 交接门位图 */
+    /* 腿长环力分解调试 (N), [0]=左 [1]=右 */
+    float leg_dbg_force[2], leg_dbg_pid[2], leg_dbg_ff[2];
+    float leg_dbg_brk[2], leg_dbg_assist[2], leg_dbg_damp[2];
+    /* OutputMap 力矩分配调试: m_len(解耦/气弹簧), m_des=m_len+u, m_lim(限幅后),
+     * tau_front/rear(限幅/保护后的主动关节力矩, [0]=左 [1]=右) */
+    float leg_dbg_m_len[2], leg_dbg_m_des[2], leg_dbg_m_lim[2];
+    float leg_dbg_tau_front[2], leg_dbg_tau_rear[2];
+
     /* DM-IMU 通信状态 */
     uint8_t dmimu_online;
     uint8_t dmimu_ack_code;

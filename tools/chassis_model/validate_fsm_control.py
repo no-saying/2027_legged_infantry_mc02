@@ -189,7 +189,7 @@ def run_case(case, trim_qpos, duration, rows, gain_table=None, position_error_li
         # records mapped, clamped commands, not measured motor torque.
         motor_commands = np.r_[mapped['motor'], r.output[:2]]
         motor_peak = np.maximum(motor_peak, np.abs(motor_commands))
-        motor_near_limit_ticks += np.abs(motor_commands) >= np.array([39.9]*4+[2.999]*2)
+        motor_near_limit_ticks += np.abs(motor_commands) >= np.array([29.9]*4+[2.999]*2)
         ident.step_control_period(ident.m, data)
         peak_speed = max(peak_speed, abs(st['s_d']))
         peak_pitch = max(peak_pitch, abs(st['th_b']))

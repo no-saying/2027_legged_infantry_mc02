@@ -3,6 +3,8 @@
  * @brief 反馈/UI/轮速统计/USB 遥测 (从 chassis.c 拆出)
  */
 #include "chassis_feedback.h"
+#include "joint_calibration.h"
+#include "output_map.h"
 
 typedef struct
 {
@@ -151,10 +153,14 @@ void ChassisFeedback_Publish(Chassis_t *c, uint32_t tick)
 void ChassisFeedback_GetHost(Chassis_t *c, Chassis_Host_Feedback_s *out)
 {
     int i;
+    /* RECOVERY 的虚拟输入写在 ctx.input (fsm_recovery), 其余模式写
+     * virtual_input; 遥测跟随当前实际下发源, 否则恢复期间看到的是旧值。 */
+    const ChassisVirtualInput_t *u;
 
     if (c == 0 || out == 0)
         return;
     memset(out, 0, sizeof(*out));
+    u = (c->ctx.mode == CHASSIS_MODE_RECOVERY) ? &c->ctx.input : &c->virtual_input;
     out->now_ms = (uint32_t)DWT_GetTimeline_ms();
     out->mode = (uint8_t)c->ctx.mode;
     out->valid = c->estimator.valid;
@@ -174,7 +180,7 @@ void ChassisFeedback_GetHost(Chassis_t *c, Chassis_Host_Feedback_s *out)
         out->leg_len_dot[i] = c->estimator.joints.leg[i].length_dot;
         out->leg_swing_dot[i] = c->estimator.joints.leg[i].swing_dot;
         out->support[i] = c->estimator.support.force[i];
-        out->wheel_torque[i] = c->virtual_input.wheel_torque[i];
+        out->wheel_torque[i] = u->wheel_torque[i];
     }
     out->trust = c->estimator.trust;
     out->ltr = c->estimator.support.ltr;
@@ -190,8 +196,70 @@ void ChassisFeedback_GetHost(Chassis_t *c, Chassis_Host_Feedback_s *out)
         }
         out->wheel_ripple[i] = wheel_stat.ripple[i];
     }
-    out->lqr_u[0] = c->virtual_input.wheel_torque[0];
-    out->lqr_u[1] = c->virtual_input.wheel_torque[1];
-    out->lqr_u[2] = c->virtual_input.leg_torque[0];
-    out->lqr_u[3] = c->virtual_input.leg_torque[1];
+    out->lqr_u[0] = u->wheel_torque[0];
+    out->lqr_u[1] = u->wheel_torque[1];
+    out->lqr_u[2] = u->leg_torque[0];
+    out->lqr_u[3] = u->leg_torque[1];
+
+    /* 状态机/健康诊断: 区分"电源层不健康"与"仲裁层强制急停" */
+    out->fsm_estop = c->fsm.estop;
+    out->fsm_abnormal = c->fsm.events.abnormal;
+    out->hard_stop = ChassisHardStopActive();
+    out->power_state = (uint8_t)c->fsm.power.state;
+    out->power_ready = SensorSnapshot_PowerReady(&c->raw);
+    out->imu_valid = c->raw.imu.valid;
+    out->leg_online_mask = (uint8_t)((c->raw.leg_online[0] ? 1U : 0U) |
+                                     (c->raw.leg_online[1] ? 2U : 0U) |
+                                     (c->raw.leg_online[2] ? 4U : 0U) |
+                                     (c->raw.leg_online[3] ? 8U : 0U));
+    out->wheel_online_mask = (uint8_t)((c->raw.wheel_online[0] ? 1U : 0U) |
+                                       (c->raw.wheel_online[1] ? 2U : 0U));
+    out->mode_rx_seen = c->mode_rx_seen;
+    out->cmd_chassis_mode = (uint8_t)c->cmd.chassis_mode;
+    out->cmd_age_ms = (uint32_t)HAL_GetTick() - c->cmd_last_ms;
+    out->power_timer_ms = c->fsm.power.timer;
+    out->recovery_phase = (uint8_t)c->fsm.recovery.phase;
+    out->fall_stop_reason = c->fsm.recovery.fall_stop_reason;
+    out->recovery_exit_bits = c->fsm.recovery.exit_bits;
+    for (int j = 0; j < 2; ++j)
+    {
+        out->leg_dbg_force[j] = c->leg_ctrl.dbg_force[j];
+        out->leg_dbg_pid[j] = c->leg_ctrl.dbg_pid[j];
+        out->leg_dbg_ff[j] = c->leg_ctrl.dbg_ff[j];
+        out->leg_dbg_brk[j] = c->leg_ctrl.dbg_brk[j];
+        out->leg_dbg_assist[j] = c->leg_ctrl.dbg_assist[j];
+        out->leg_dbg_damp[j] = c->leg_ctrl.dbg_damp[j];
+    }
+    {
+        OutputMapDebug_t om;
+        OutputMap_GetDebug(&om);
+        for (int j = 0; j < 2; ++j)
+        {
+            out->leg_dbg_m_len[j] = om.m_len[j];
+            out->leg_dbg_m_des[j] = om.m_des[j];
+            out->leg_dbg_m_lim[j] = om.m_lim[j];
+            out->leg_dbg_tau_front[j] = om.tau_front[j];
+            out->leg_dbg_tau_rear[j] = om.tau_rear[j];
+        }
+    }
+    out->chassis_dt_ms = ChassisLoopDtMs();
+    out->chassis_loops = ChassisLoopCount();
+    out->osc_period_us[0] = c->fsm.recovery.osc_period_us[0];
+    out->osc_period_us[1] = c->fsm.recovery.osc_period_us[1];
+    out->cyccnt = ChassisCyccntSnap();
+    out->dwt_us = ChassisDwtUsSnap();
+    out->body_us = ChassisBodyUs();
+    out->tick_ms = ChassisTickSnap();
+    /* 遥测 48~51: 直接上报 4 个腿部 DM 电机的实际力矩指令 (pid_ref,
+     * 输出轴 N·m), ID 顺序。虚拟力路径下 recovery.joint_tau 恒为 0,
+     * 看不到电机出力, 所以这里改读电机实例。 */
+    for (int j = 0; j < 4; ++j)
+    {
+        out->joint_tau[j] = (c->leg_motors[j] != 0) ?
+                            c->leg_motors[j]->pid_ref : 0.0f;
+        out->motor_angle[j] = (c->leg_motors[j] != 0) ?
+                              c->leg_motors[j]->measure.position : 0.0f;
+        out->motor_torque[j] = (c->leg_motors[j] != 0) ?
+                               c->leg_motors[j]->measure.torque : 0.0f;
+    }
 }

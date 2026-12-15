@@ -30,7 +30,7 @@ ChassisMode_e FsmPower_Step(FsmPower_t *p, uint8_t healthy, uint8_t forced,
         p->last_ms = now_ms;
         p->timing_init = 1U;
     }
-    /* 用真实毫秒差累加: 控制任务变慢时 1 s 仍是 1 s。 */
+    /* 用真实毫秒差累加；每拍立即返回，不等待稳定期结束。 */
     elapsed = now_ms - p->last_ms;
     p->last_ms = now_ms;
 
@@ -44,7 +44,7 @@ ChassisMode_e FsmPower_Step(FsmPower_t *p, uint8_t healthy, uint8_t forced,
     if (p->state == CHASSIS_MODE_DEAD)
     {
         /* 失能期间只要重新检测到 healthy 就进入 Resurrection,
-         * 1 s 稳定期在 Resurrection 里连续计时。 */
+         * 100 ms 稳定期在 Resurrection 里跨拍连续计时。 */
         p->state = CHASSIS_MODE_RESURRECTION;
         p->timer = 0.0f;
     }

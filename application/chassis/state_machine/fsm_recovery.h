@@ -2,14 +2,15 @@
  * @file fsm_recovery.h
  * @brief 第三层: Recovery (倒地恢复 / 起身) 子状态机 (PDF 13.6)
  *
- * 默认使用台架起身序列。可选地面恢复仍在仿真开发中，尚不支持任意倒姿。
+ * 起身路径由 CHASSIS_RECOVERY_FALL_SEQ 选择，地面恢复尚不支持任意倒姿。
  * 顶层 FSM 在 CHASSIS_MODE_RECOVERY 下调度本模块。
  *
  * 阶段:
  *   ALIGN  : 两腿摆角/腿长拉对称, 保持入口竖直高度, 摆角 PD + 轻力
  *   RAISE  : 竖直高度斜坡到 0.190 m, 重力前馈 + 突破推力 + 伸展助力
  *   HOLD   : CHASSIS_LQR_ENABLE=0 的调试保持 (LEG_NOMINAL)
- *   DONE   : 交接已启动, 下一拍 FsmCore 切回 MATURE, LQR 缓交接管
+ *   RETURN : 当拍复位纵向状态/KF、同步平均腿长和姿态参考，完成后切 MATURE
+ *   DONE   : 交接已启动, FsmCore 同拍切回 MATURE, LQR 缓交接管
  */
 #ifndef CHASSIS_FSM_RECOVERY_H
 #define CHASSIS_FSM_RECOVERY_H
@@ -33,9 +34,9 @@ typedef enum
     FSM_RECOVERY_FALL_INIT,
     FSM_RECOVERY_FALL_TURN_OVER,
     FSM_RECOVERY_FALL_YAW_FRONT,
-    FSM_RECOVERY_FALL_SWING,
-    FSM_RECOVERY_FALL_LQR_CAPTURE, /* 原 DRAW_BACK 编号，保持调试值兼容 */
-    FSM_RECOVERY_FALL_RETURN,
+    FSM_RECOVERY_FALL_SWING,       /* 保留历史录波编号 8，当前无执行路径 */
+    FSM_RECOVERY_FALL_LQR_CAPTURE, /* 保留历史录波编号 9，当前无执行路径 */
+    FSM_RECOVERY_FALL_RETURN,      /* 当拍执行交接复位，不插入额外等待 */
     FSM_RECOVERY_FALL_DRAW_BACK
 } FsmRecoveryPhase_e;
 
@@ -43,10 +44,10 @@ typedef enum
 typedef struct
 {
     const SensorRaw_t *raw;                 /* IMU roll/gyro、轮速 */
-    const ChassisEstimator_t *estimator;    /* 关节/支撑力 */
+    ChassisEstimator_t *estimator;          /* 关节/支撑力；Return 复位纵向估计 */
     ChassisCtx_t *ctx;                      /* state/ref/input */
     const ChassisDetect_t *detect;          /* 触地/故障 */
-    const StandupHandoverObservation *observation; /* 交接观测量 */
+    StandupHandoverObservation *observation; /* Return 同步速度/位姿观测 */
     StandupHandover *handover;              /* 交接状态 (LQR 继续使用) */
     LegLengthCtrl_t *leg_ctrl;              /* 腿长环 */
     BalanceControl_t *balance;              /* LQR (清积分用) */
@@ -70,13 +71,31 @@ typedef struct
     uint8_t seq_fall;     /* 使用实验性地面恢复 */
 
     /* 倒地翻身状态 */
-    float fall_swing[CHASSIS_LEG_NUM];  /* 本阶段摆角目标 */
+    float fall_swing[CHASSIS_LEG_NUM];  /* 翻身时共用同一相位；回摆时各自限速 */
     int8_t sweep_dir;                   /* 翻身扫掠方向 */
-    uint16_t over_cnt;                  /* a_z 惩罚计数 (式 122) */
+    float sweep_accum;                  /* 当前方向累计扫过的角度 (rad) */
+    uint8_t draw_stage;                 /* DrawBack 0=摆到位 1=转pitch 2=收短腿 */
     float stuck_timer[CHASSIS_LEG_NUM]; /* 卡死计时 */
-    uint8_t stuck[CHASSIS_LEG_NUM];
-    uint8_t swing_escape[CHASSIS_LEG_NUM]; /* 摆腿卡死两段脱困 */
+    float no_contact_timer;             /* 翻身时腿未接触地面的计时 */
     float phase_timer;
+    float draw_time; /* DrawBack 进入后的时间, 用于输出软启动 */
+    volatile uint8_t fall_stop_reason;  /* 1..10 硬停原因 (USB/RTOS 诊断), 0=无 */
+    /* TURN_OVER 关节位置环输出 (active 顺序 [thigh_R, rocker_R, thigh_L, rocker_L]) */
+    volatile float joint_tau[4];
+    volatile uint8_t joint_tau_valid;
+    volatile uint32_t exit_bits; /* DrawBack 交接门位图 (USB 诊断) */
+    float joint_integ[4]; /* 关节位置环积分, 消除承重下的稳态误差 */
+    float joint_rate_f[4]; /* 关节速率 20ms 低通 (D 项用, DM 反馈 500Hz) */
+    uint8_t support_latched; /* 进入正立承重时锁存腿摆参考 */
+    /* 倒地恢复专用的 40 ms 一阶低通速率 (与 leg_length_ctrl 同一滤波常数):
+     * DM 力矩环 + CAN 延迟下, 直接用原始编码器速率做阻尼会形成高频极限环。 */
+    float fall_len_rate_f[CHASSIS_LEG_NUM];
+    float fall_swing_rate_f[CHASSIS_LEG_NUM];
+
+    /* 高频振荡周期测量 (USB 上报): swing_rate 过零 → 全周期 µs */
+    uint64_t osc_last_us[CHASSIS_LEG_NUM];
+    volatile uint32_t osc_period_us[CHASSIS_LEG_NUM];
+    int8_t osc_state[CHASSIS_LEG_NUM];
 
     /* 入口姿态快照与抬升参考 */
     float start_len[CHASSIS_LEG_NUM];
@@ -85,13 +104,20 @@ typedef struct
     float h_ref[CHASSIS_LEG_NUM];
     float len_ref[CHASSIS_LEG_NUM];
     float ff_scale;
+    float roll_off; /* DrawBack 横滚差动腿长偏置 m */
     uint32_t t0;
     uint16_t stable_cnt;
+    uint16_t over_cnt;   /* 文档式(122) 翻身惩罚计数 */
     uint8_t swing_ok;
     float break_scale;
     uint8_t break_moving;
     float len_rate_f[CHASSIS_LEG_NUM];
     float m_theta[CHASSIS_LEG_NUM];
+
+    /* 恢复速度保护滤波状态 (2026-12-15): 长腿大摆角时腿运动学微分
+     * 会污染 WheelOdometry 的 s_dot; 保护用 30ms 低通的轮速地速和
+     * 限幅后的 s_dot, 避免瞬时假速度触发硬停。 */
+    float guard_wheel_f, guard_sdot_f;
 
     /* 观测量 (chassis.c 每拍发布到 chassis_dbg, Ozone 可读) */
     volatile float v_ground, v_body, w_l, w_r, len_max;

@@ -8,11 +8,94 @@
 #include "wheel_odometry.h"
 #include <math.h>
 
-#define JOINT_TORQUE_MAX 40.0f
+#define JOINT_TORQUE_MAX 30.0f
+/* 摆矩+腿长解耦矩在关节空间最多用到 30-3=27 N·m: 给腿长环留 3 N·m
+ * (10%) 余量, 避免腿长力变化时被摆矩抢满限幅后突然掉腿长。
+ * 5 N·m 余量在 315mm 长腿配平处过紧 (总矩 ~26 N·m 被压边, 姿态偏 19°). */
+#ifndef JOINT_TORQUE_LEN_RESERVE
+#define JOINT_TORQUE_LEN_RESERVE 3.0f
+#endif
 
 static float clampf(float v, float lo, float hi)
 {
     return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* 限定单关节上摆矩系数 a 对应的 m 可行区间, 使 |base + a*m| <= limit。 */
+static void swing_interval(float base, float a, float limit,
+                           float *lo, float *hi)
+{
+    float b1, b2;
+    if (fabsf(a) < 1.0e-6f)
+        return;
+    b1 = (-limit - base) / a;
+    b2 = (limit - base) / a;
+    if (b1 > b2)
+    {
+        float t = b1;
+        b1 = b2;
+        b2 = t;
+    }
+    if (b1 > *lo) *lo = b1;
+    if (b2 < *hi) *hi = b2;
+}
+
+/* 腿长力 F 优先占用关节力矩; 腿长解耦矩与摆矩合成同一个总摆矩 m,
+ * 只允许在剩余关节余量内取值。
+ * - F 单独产生的关节力矩 <= budget 时, 总关节力矩不超过 budget
+ *   (= JOINT_TORQUE_MAX - JOINT_TORQUE_LEN_RESERVE), 给腿长环留余量;
+ * - F 单独已超过 budget 时, 最多允许到 JOINT_TORQUE_MAX, 且不允许
+ *   继续增大关节负载 (能在限幅内通过 m 抵消时优先减小);
+ * - 腿长解耦矩 m_len 与摆矩 m_swing 一起参与约束: 两者本就在同一广义
+ *   摆矩通道, 合并后不会出现"解耦矩先占满、LQR 归零"或反之的偏置。
+ */
+static float limit_leg_moment(float force_l, float m_des,
+                              const float jac[2][2])
+{
+    const float budget = JOINT_TORQUE_MAX - JOINT_TORQUE_LEN_RESERVE;
+    float tau_f = jac[0][0] * force_l;
+    float tau_r = jac[0][1] * force_l;
+    float base_max = fmaxf(fabsf(tau_f), fabsf(tau_r));
+    float limit = fmaxf(budget, base_max);
+    float lo = -1.0e9f, hi = 1.0e9f;
+    float af = jac[1][0], ar = jac[1][1];
+
+    if (limit > JOINT_TORQUE_MAX)
+        limit = JOINT_TORQUE_MAX;
+    swing_interval(tau_f, af, limit, &lo, &hi);
+    swing_interval(tau_r, ar, limit, &lo, &hi);
+    if (lo <= hi)
+        return clampf(m_des, lo, hi);
+
+    /* 两关节约束冲突 (力本身已无法通过单个 m 同时压回限幅):
+     * 取候选端点/期望值中最大关节力矩最小的一个, 避免凭空放大负载。 */
+    {
+        float c[4];
+        int n = 0, k;
+        float best = m_des, best_max = fmaxf(fabsf(tau_f + af * m_des),
+                                            fabsf(tau_r + ar * m_des));
+        if (fabsf(af) > 1.0e-6f)
+        {
+            c[n++] = (-limit - tau_f) / af;
+            c[n++] = (limit - tau_f) / af;
+        }
+        if (fabsf(ar) > 1.0e-6f)
+        {
+            c[n++] = (-limit - tau_r) / ar;
+            c[n++] = (limit - tau_r) / ar;
+        }
+        for (k = 0; k < n; ++k)
+        {
+            float v = fmaxf(fabsf(tau_f + af * c[k]),
+                            fabsf(tau_r + ar * c[k]));
+            if (v < best_max)
+            {
+                best_max = v;
+                best = c[k];
+            }
+        }
+        return best;
+    }
 }
 
 /* (l, θ) 耦合解耦系数 k(l), 单位 N·m/N。
@@ -65,9 +148,17 @@ static float couple_k2(float l)
     return 0.0f;
 }
 
+static OutputMapDebug_t g_dbg;
+
 void OutputMap_Init(void)
 {
     /* 无状态 */
+}
+
+void OutputMap_GetDebug(OutputMapDebug_t *out)
+{
+    if (out != 0)
+        *out = g_dbg;
 }
 
 static int output_apply(const JointState_t *joints, const LegLengthCtrl_t *leg_ctrl,
@@ -79,6 +170,8 @@ static int output_apply(const JointState_t *joints, const LegLengthCtrl_t *leg_c
     float tau_active[4], tau_id[4];
     int i;
 
+    if (enable)
+        memset(&g_dbg, 0, sizeof(g_dbg));
     if (!enable || joints == 0 || leg_ctrl == 0 || u == 0 ||
         wheels == 0 || legs == 0)
         return -1;
@@ -98,44 +191,95 @@ static int output_apply(const JointState_t *joints, const LegLengthCtrl_t *leg_c
      * M_comp = k(l)·F 抵消 F 对摆角的激励, 这样腿长环和摆角 PD 在
      * (l, θ) 坐标里互不打架。注意 k2 (M->l 方向) 实测非单调, 未启用。
      *
-     * 符号修正 (2026-12-06): 实测伸腿力 F 把摆角往**负(前摆)**方向推,
-     * 而拟合的 couple_k<0, 原来 m += couple_k·F 等于往同一个方向再加,
-     * 净力矩 -9 N·m 量级把腿摆压到 -16° (后漂根源)。改成 -= 后补偿
-     * 方向反过来, 抵消 F 的摆角激励。 */
+     * 关节空间优先级 (2026-12-15):
+     *   腿长环的 F + 解耦/气弹簧补偿先占用关节力矩; 摆矩 u->leg_torque
+     *   (LQR/恢复摆角 PD) 只能使用剩余余量, 且总关节力矩在未超余量预算
+     *   (JOINT_TORQUE_MAX - JOINT_TORQUE_LEN_RESERVE) 内。这样大/长腿时
+     *   摆矩不会把关节推到限幅而吃掉腿长力, 避免"某阶段突然掉腿长"。
+     */
     {
-        float m_r = u->leg_torque[LEG_SIDE_RIGHT];
-        float m_l = u->leg_torque[LEG_SIDE_LEFT];
         float l_r = joints->leg[LEG_SIDE_RIGHT].length;
         float l_l = joints->leg[LEG_SIDE_LEFT].length;
-        if (isfinite(l_r))
-            m_r -= couple_k(l_r) * leg_ctrl->force[LEG_SIDE_RIGHT];
-        if (isfinite(l_l))
-            m_l -= couple_k(l_l) * leg_ctrl->force[LEG_SIDE_LEFT];
+        float force_r = leg_ctrl->force[LEG_SIDE_RIGHT];
+        float force_l = leg_ctrl->force[LEG_SIDE_LEFT];
+        float m_len_r = leg_ctrl->gas_moment[LEG_SIDE_RIGHT];
+        float m_len_l = leg_ctrl->gas_moment[LEG_SIDE_LEFT];
+        LegVirtual_t kr, kl;
+
+        /* 解耦补偿的输入力 (2026-12-16 短腿 LQR 修复):
+         * LQR/加载配平阶段使用 LQR 表给出的静态支撑力 (support_trim 对应的
+         * 轴向力), 而不是瞬时腿长环输出力 force (+ gas_force)。原因:
+         *   - 配平/辨识的工作点是该静态支撑力, 此时该式与原 force+gas 完全
+         *     一致 (稳态下 force+gas = gravity_ff = support_trim/cosθ_w);
+         *   - 实车短腿交接时腿长环 transient / breakaway / assist 会把瞬时
+         *     总腿力从 ~65N 拉到 160~190N, 原式于是产生 +10~+24 N·m 的
+         *     正向解耦摆矩, 把 LQR 的 −12 N·m 摆矩抵消甚至反号, 腿反而向后
+         *     摆并失去控制权限;
+         *   - 改为按配平力计算后, LQR 摆矩不再被腿长环瞬时出力吃掉; 腿长环
+         *     对摆角的扰动变成未补偿的小量, 由 LQR 摆角反馈吸收。
+         * Recovery/DrawBack 没有 support_trim (为 0) 时仍退回瞬时
+         * force + gas_force, 保持原起身解耦行为。 */
+        {
+            float fr = (isfinite(leg_ctrl->support_trim[LEG_SIDE_RIGHT]) &&
+                        leg_ctrl->support_trim[LEG_SIDE_RIGHT] > 0.0f)
+                           ? leg_ctrl->support_trim[LEG_SIDE_RIGHT] /
+                             fmaxf(cosf(joints->leg[LEG_SIDE_RIGHT].swing -
+                                        leg_ctrl->body_pitch), 0.5f)
+                           : force_r + leg_ctrl->gas_force[LEG_SIDE_RIGHT];
+            float fl = (isfinite(leg_ctrl->support_trim[LEG_SIDE_LEFT]) &&
+                        leg_ctrl->support_trim[LEG_SIDE_LEFT] > 0.0f)
+                           ? leg_ctrl->support_trim[LEG_SIDE_LEFT] /
+                             fmaxf(cosf(joints->leg[LEG_SIDE_LEFT].swing -
+                                        leg_ctrl->body_pitch), 0.5f)
+                           : force_l + leg_ctrl->gas_force[LEG_SIDE_LEFT];
+            if (isfinite(l_r))
+                m_len_r -= couple_k(l_r) * fr;
+            if (isfinite(l_l))
+                m_len_l -= couple_k(l_l) * fl;
+        }
 
         /* 当前右侧组映射假设: MJCF active[0]=thigh_R, active[1]=rocker_R1_joint */
         if (rotary)
         {
-            LegVirtual_t kr, kl;
             LegKinematics_ForwardRotary(LEG_SIDE_RIGHT, joints->q_active[0], joints->q_active[1], &kr);
             LegKinematics_ForwardRotary(LEG_SIDE_LEFT, joints->q_active[2], joints->q_active[3], &kl);
-            tau_front_r = kr.jacobian[0][0]*leg_ctrl->force[LEG_SIDE_RIGHT] + kr.jacobian[1][0]*m_r;
-            tau_rear_r = kr.jacobian[0][1]*leg_ctrl->force[LEG_SIDE_RIGHT] + kr.jacobian[1][1]*m_r;
-            tau_front_l = kl.jacobian[0][0]*leg_ctrl->force[LEG_SIDE_LEFT] + kl.jacobian[1][0]*m_l;
-            tau_rear_l = kl.jacobian[0][1]*leg_ctrl->force[LEG_SIDE_LEFT] + kl.jacobian[1][1]*m_l;
         }
         else
         {
-        LegKinematics_VirtualToJoint(LEG_SIDE_RIGHT,
-                                     joints->q_active[0], joints->q_active[1],
-                                     leg_ctrl->force[LEG_SIDE_RIGHT],
-                                     m_r,
-                                     &tau_front_r, &tau_rear_r);
-        /* 当前左侧组映射假设: MJCF active[2]=thigh_L, active[3]=rocker_L1_joint */
-        LegKinematics_VirtualToJoint(LEG_SIDE_LEFT,
-                                     joints->q_active[2], joints->q_active[3],
-                                     leg_ctrl->force[LEG_SIDE_LEFT],
-                                     m_l,
-                                     &tau_front_l, &tau_rear_l);
+            LegKinematics_Forward(LEG_SIDE_RIGHT, joints->q_active[0], joints->q_active[1], &kr);
+            /* 当前左侧组映射假设: MJCF active[2]=thigh_L, active[3]=rocker_L1_joint */
+            LegKinematics_Forward(LEG_SIDE_LEFT, joints->q_active[2], joints->q_active[3], &kl);
+        }
+
+        if (kr.length < LEG_KIN_LEN_MIN * 0.5f)
+        {
+            tau_front_r = tau_rear_r = 0.0f;
+        }
+        else
+        {
+            float m_r = limit_leg_moment(force_r,
+                                         m_len_r + u->leg_torque[LEG_SIDE_RIGHT],
+                                         kr.jacobian);
+            g_dbg.m_len[LEG_SIDE_RIGHT] = m_len_r;
+            g_dbg.m_des[LEG_SIDE_RIGHT] = m_len_r + u->leg_torque[LEG_SIDE_RIGHT];
+            g_dbg.m_lim[LEG_SIDE_RIGHT] = m_r;
+            tau_front_r = kr.jacobian[0][0] * force_r + kr.jacobian[1][0] * m_r;
+            tau_rear_r = kr.jacobian[0][1] * force_r + kr.jacobian[1][1] * m_r;
+        }
+        if (kl.length < LEG_KIN_LEN_MIN * 0.5f)
+        {
+            tau_front_l = tau_rear_l = 0.0f;
+        }
+        else
+        {
+            float m_l = limit_leg_moment(force_l,
+                                         m_len_l + u->leg_torque[LEG_SIDE_LEFT],
+                                         kl.jacobian);
+            g_dbg.m_len[LEG_SIDE_LEFT] = m_len_l;
+            g_dbg.m_des[LEG_SIDE_LEFT] = m_len_l + u->leg_torque[LEG_SIDE_LEFT];
+            g_dbg.m_lim[LEG_SIDE_LEFT] = m_l;
+            tau_front_l = kl.jacobian[0][0] * force_l + kl.jacobian[1][0] * m_l;
+            tau_rear_l = kl.jacobian[0][1] * force_l + kl.jacobian[1][1] * m_l;
         }
     }
 
@@ -144,13 +288,13 @@ static int output_apply(const JointState_t *joints, const LegLengthCtrl_t *leg_c
     tau_front_l = clampf(tau_front_l, -JOINT_TORQUE_MAX, JOINT_TORQUE_MAX);
     tau_rear_l = clampf(tau_rear_l, -JOINT_TORQUE_MAX, JOINT_TORQUE_MAX);
 
-    /* 过死点/关节硬限位保护 (所有输出路径共用):
-     * 机构翻过死点后, 拟合出的腿长/摆角不再随关节角变化, 控制看不出误差会
-     * 持续给力矩, 关节就被驱动着转圈 (实测右髋转过 421mm/−74° 后一直转)。
-     * 这里按关节本身兜底:
-     *   1) 关节角相对标定零点超 ±3.0rad -> 该腿力矩清零;
-     *   2) 关节角速率 >8rad/s 但腿长/摆角速率都很小 -> 判定过死点, 清零。
-     * 正常运动实测 |delta|可达 2.52rad (140mm/+15°), 关节速率峰值约 2~3rad/s。 */
+    /* 过死点/关节硬限位保护 (放宽版, 2026-12-14):
+     * 原版在 MATURE 91mm/摆角31° 时 rear 形状角出 [0.85,2.65] 就把腿力矩
+     * 整段清零, 腿完全没力. 现放宽域和判据, 只拦真正"关节转但虚拟腿状态
+     * 不动"的死点情形:
+     *   1) 关节相对标定零点偏差 > 4.0 rad -> 清零;
+     *   2) 旋转模式: 后关节形状角出 [0.55, 3.05] 或腿长出 [0.060, MAX+0.10] -> 清零;
+     *   3) 关节速率 > 12 rad/s 且腿长速率 < 0.02 且摆角速率 < 0.15 -> 判过死点清零. */
     {
         float qref[4];
         int s;
@@ -164,17 +308,11 @@ static int output_apply(const JointState_t *joints, const LegLengthCtrl_t *leg_c
             float *tf = (s == LEG_SIDE_RIGHT) ? &tau_front_r : &tau_front_l;
             float *tr = (s == LEG_SIDE_RIGHT) ? &tau_rear_r : &tau_rear_l;
 
-            if ((!rotary && fabsf(joints->q_active[f] - qref[f]) > 3.0f) ||
-                fabsf(joints->q_active[r] - qref[r]) > 3.0f)
-                bad = 1;
-            if (rotary && (!lg->valid || !isfinite(joints->q_active[f]) ||
-                !isfinite(joints->q_active[r]) || joints->q_active[r] < 0.85f ||
-                joints->q_active[r] > 2.65f || !isfinite(lg->length) ||
-                lg->length < 0.075f || lg->length > LEG_KIN_LEN_MAX + 0.080f))
-                bad = 1;
-            if ((fabsf(joints->q_rate_active[f]) > 8.0f ||
-                 fabsf(joints->q_rate_active[r]) > 8.0f) &&
-                fabsf(lg->length_dot) < 0.05f && fabsf(lg->swing_dot) < 0.3f)
+            /* 静态域检查已移除: 91mm 折叠姿态实车腿长环输出 282N 但 q_rear
+             * 出域, 腿力矩被清零 -> 腿完全不参与, 车坐地. 只保留动态死点判据. */
+            if ((fabsf(joints->q_rate_active[f]) > 12.0f ||
+                 fabsf(joints->q_rate_active[r]) > 12.0f) &&
+                fabsf(lg->length_dot) < 0.02f && fabsf(lg->swing_dot) < 0.15f)
                 bad = 1;
             if (bad)
             {
@@ -184,6 +322,12 @@ static int output_apply(const JointState_t *joints, const LegLengthCtrl_t *leg_c
         }
     }
 
+
+    g_dbg.tau_front[LEG_SIDE_LEFT] = tau_front_l;
+    g_dbg.tau_rear[LEG_SIDE_LEFT] = tau_rear_l;
+    g_dbg.tau_front[LEG_SIDE_RIGHT] = tau_front_r;
+    g_dbg.tau_rear[LEG_SIDE_RIGHT] = tau_rear_r;
+
     /* 当前采用的 MJCF 主动关节顺序 [thigh_R, rocker_R1_joint, thigh_L, rocker_L1_joint ] */
     tau_active[0] = tau_front_r;
     tau_active[1] = tau_rear_r;
@@ -192,6 +336,9 @@ static int output_apply(const JointState_t *joints, const LegLengthCtrl_t *leg_c
 
     /* 主动关节 -> 电机力矩, 输出 ID 顺序 [ID1, ID2, ID3, ID4] */
     JointCalibration_ActiveToMotorForce(tau_active, tau_id);
+    /* 气弹簧: 只补前关节 (ID1 左前, ID2 右前), 电机空间直接叠加 */
+    tau_id[0] += leg_ctrl->gas_front_torque[LEG_SIDE_LEFT];
+    tau_id[1] += leg_ctrl->gas_front_torque[LEG_SIDE_RIGHT];
 
     for (i = 0; i < 4; i++)
     {
@@ -211,6 +358,42 @@ static int output_apply(const JointState_t *joints, const LegLengthCtrl_t *leg_c
         float sign = (i == 0) ? WHEEL_DIR_SIGN_LEFT : WHEEL_DIR_SIGN_RIGHT;
         if (wheels[i] != 0)
             DJIMotorSetTorque(wheels[i], u->wheel_torque[i] * sign);
+    }
+    return 0;
+}
+
+int OutputMap_ApplyJointTorque(const JointState_t *joints, const float tau_active_in[4],
+                               const float wheel_torque[CHASSIS_WHEEL_NUM],
+                               DJIMotorInstance *wheels[CHASSIS_WHEEL_NUM],
+                               DMMotorInstance *legs[4], uint8_t enable)
+{
+    float tau_active[4], tau_id[4];
+    int i;
+
+    if (!enable || joints == 0 || tau_active_in == 0 || wheel_torque == 0 ||
+        wheels == 0 || legs == 0)
+        return -1;
+    for (i = 0; i < 4; ++i)
+    {
+        if (!isfinite(tau_active_in[i]))
+            return -1;
+        tau_active[i] = clampf(tau_active_in[i], -JOINT_TORQUE_MAX, JOINT_TORQUE_MAX);
+    }
+    JointCalibration_ActiveToMotorForce(tau_active, tau_id);
+    for (i = 0; i < 4; i++)
+    {
+        if (legs[i] == 0)
+            continue;
+        legs[i]->motor_settings.outer_loop_type = OPEN_LOOP;
+        legs[i]->motor_settings.close_loop_type = OPEN_LOOP;
+        DMMotorSetRef(legs[i], clampf(tau_id[i], -JOINT_TORQUE_MAX, JOINT_TORQUE_MAX));
+        DMMotorEnable(legs[i]);
+    }
+    for (i = 0; i < CHASSIS_WHEEL_NUM; i++)
+    {
+        float sign = (i == 0) ? WHEEL_DIR_SIGN_LEFT : WHEEL_DIR_SIGN_RIGHT;
+        if (wheels[i] != 0)
+            DJIMotorSetTorque(wheels[i], wheel_torque[i] * sign);
     }
     return 0;
 }

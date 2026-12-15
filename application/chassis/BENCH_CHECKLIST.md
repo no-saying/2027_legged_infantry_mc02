@@ -240,8 +240,8 @@ E,0        # 解除急停
 
 ## 7. 状态机
 
-- [ ] 上电：`DEAD → 1 s → RESURRECTION → 1 s → MATURE`
-- [ ] 4 个 DM 未全部在线时停留在 `DEAD`
+- [ ] 上电：六电机在线且 IMU 有效后 `DEAD → RESURRECTION`；连续健康 100 ms 后恢复工作，默认配置先进入 `RECOVERY`，完成后再到 `MATURE`。跨拍计时，不阻塞等待
+- [ ] 六电机任一个未在线时停留在 `DEAD`
 - [ ] 急停/异常：立即 `DEAD`，电机停止
 - [ ] `need_flight=1`：`MATURE → FLIGHT`
 - [ ] 两腿触地/超时：`FLIGHT → RETURN → MATURE`

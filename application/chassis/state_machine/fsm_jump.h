@@ -25,6 +25,7 @@ typedef struct
 {
     FsmJumpPhase_e phase;
     float time;
+    float ds; /* 返回 Mature 时保留的位置差；起跳力矩仍未实现 */
 } FsmJump_t;
 
 void FsmJump_Enter(FsmJump_t *j, ChassisCtx_t *ctx);

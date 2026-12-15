@@ -21,6 +21,8 @@ typedef struct
     float yaw;       /* rad */
     float gyro[3];   /* rad/s, 机体系 */
     float accel_b[3];/* m/s^2, 机体系(已做杆臂补偿) */
+    float q[4];      /* 单位四元数 (w,x,y,z), 不受欧拉角奇异影响 */
+    float up_b[3];   /* 世界系竖直向上在机体系的投影 = R^T*[0,0,1] */
     float accel_n[3];/* m/s^2, 近世界系(已去重力) */
     uint8_t tilt_valid; /* 两个重力投影角远离其奇异方向 */
     uint8_t valid;

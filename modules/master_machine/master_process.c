@@ -18,7 +18,7 @@
 
 #define HOST_COMMAND_LINE_MAX 128U
 #define HOST_RX_BUFFER_SIZE   256U
-#define HOST_TX_BUFFER_SIZE   768U
+#define HOST_TX_BUFFER_SIZE   1024U
 #define HOST_COMMAND_TIMEOUT_MS 500U
 #define HOST_SEND_PERIOD_MS    20U
 
@@ -153,6 +153,32 @@ static void HostParseCommand(void)
         }
         return;
     }
+    /* 台架四关节力矩: K,<ID1>,<ID2>,<ID3>,<ID4>,<ms> (Nm)
+     * 允许同时锁后关节/加载前关节, 走同一个台架模式与超时缓降. */
+    if ((host_command_line[0] == 'K' || host_command_line[0] == 'k') &&
+        host_command_line[1] == ',')
+    {
+        char *p = host_command_line + 2;
+        float t0 = 0.f, t1 = 0.f, t2 = 0.f, t3 = 0.f, ms = 250.f;
+        if (HostParseFloat(&p, &t0) && HostParseFloat(&p, &t1) &&
+            HostParseFloat(&p, &t2) && HostParseFloat(&p, &t3) &&
+            HostParseFloat(&p, &ms))
+        {
+            chassis_bench.magic = CHASSIS_BENCH_MAGIC;
+            chassis_bench.wheel[0] = chassis_bench.wheel[1] = 0.f;
+            chassis_bench.leg[0] = t0;
+            chassis_bench.leg[1] = t1;
+            chassis_bench.leg[2] = t2;
+            chassis_bench.leg[3] = t3;
+            chassis_bench.timeout_ms = (uint32_t)(ms > 0.0f ? ms : 250.0f);
+            chassis_bench.seq++;
+            host_last_command_ms = HAL_GetTick();
+            host_command_valid = 1U;
+            if (vision_application_callback)
+                vision_application_callback();
+        }
+        return;
+    }
     /* 台架力矩测试: J,<id 0..3=ID1..ID4>,<Nm>,<ms> */
     if ((host_command_line[0] == 'J' || host_command_line[0] == 'j') &&
         host_command_line[1] == ',')
@@ -247,11 +273,81 @@ static void HostParseCommand(void)
         }
         return;
     }
+    /* 台架只开气弹簧补偿: C,1 开 / C,0 关 (不 arm, 不跑任何环) */
+    if ((host_command_line[0] == 'C' || host_command_line[0] == 'c') &&
+        host_command_line[1] == ',')
+    {
+        chassis_gas_comp_only =
+            (strtol(host_command_line + 2, NULL, 10) != 0) ? 1U : 0U;
+        host_last_command_ms = HAL_GetTick();
+        host_command_valid = 1U;
+        if (vision_application_callback)
+            vision_application_callback();
+        return;
+    }
+    /* 台架电机角 PD 保持: P,<id 0..3>,<kp>,<kd>,<ms>,<latch> (固件 1kHz) */
+    if ((host_command_line[0] == 'P' || host_command_line[0] == 'p') &&
+        host_command_line[1] == ',')
+    {
+        char *p = host_command_line + 2;
+        float id = 3.f, kp = 0.f, kd = 0.f, ms = 1000.f, latch = 0.f;
+        float target = 0.f;
+        int has_target = 0;
+        float torque_limit = 0.f, release_target = 0.f, release_rate = 0.f;
+        int has_release_target = 0;
+        if (HostParseFloat(&p, &id) && HostParseFloat(&p, &kp) &&
+            HostParseFloat(&p, &kd) && HostParseFloat(&p, &ms) &&
+            HostParseFloat(&p, &latch))
+        {
+            has_target = HostParseFloat(&p, &target) ? 1 : 0;
+            if (has_target && HostParseFloat(&p, &torque_limit))
+                has_release_target = HostParseFloat(&p, &release_target) &&
+                                     HostParseFloat(&p, &release_rate) &&
+                                     isfinite(release_target) &&
+                                     isfinite(release_rate) && release_rate > 0.f;
+            uint8_t hid = (uint8_t)(id < 0.f ? 0.f : (id > 3.f ? 3.f : id));
+            chassis_hold[hid].magic = CHASSIS_HOLD_MAGIC;
+            chassis_hold[hid].id = hid;
+            chassis_hold[hid].kp = kp;
+            chassis_hold[hid].kd = kd;
+            chassis_hold[hid].timeout_ms = (uint32_t)(ms > 0.f ? ms : 1000.f);
+            chassis_hold[hid].latch = (latch != 0.f) ? 1U : 0U;
+            chassis_hold[hid].target = target;
+            chassis_hold[hid].has_target = (uint8_t)has_target;
+            chassis_hold[hid].torque_limit = torque_limit;
+            chassis_hold[hid].release_target = release_target;
+            chassis_hold[hid].release_rate = release_rate;
+            chassis_hold[hid].has_release_target = (uint8_t)has_release_target;
+            chassis_hold[hid].seq++;
+            host_last_command_ms = HAL_GetTick();
+            host_command_valid = 1U;
+            if (vision_application_callback)
+                vision_application_callback();
+        }
+        return;
+    }
     /* 主控制平衡使能: B,1 使能 / B,0 关闭 (默认关, 台架安全) */
     if ((host_command_line[0] == 'B' || host_command_line[0] == 'b') &&
         host_command_line[1] == ',')
     {
         chassis_balance_arm = (strtol(host_command_line + 2, NULL, 10) != 0) ? 1U : 0U;
+        host_last_command_ms = HAL_GetTick();
+        host_command_valid = 1U;
+        if (vision_application_callback)
+            vision_application_callback();
+        return;
+    }
+    /* 轮毂辨识: WI,<mode>,<side>[,<amp>]
+     * mode 0=停止 1=摩擦扫点(速度环) 2=速度阶跃; side 0=左 1=右 2=双; amp 阶跃幅值 rad/s */
+    if ((host_command_line[0] == 'W' || host_command_line[0] == 'w') &&
+        host_command_line[1] == 'I' && host_command_line[2] == ',')
+    {
+        char *p = host_command_line + 3;
+        float mode = 0.0f, side = 2.0f, amp = 1.0f;
+        HostParseFloat(&p, &mode);
+        HostParseFloat(&p, &side);
+        HostParseFloat(&p, &amp);
+        ChassisWheelIdentCommand((uint8_t)mode, (uint8_t)side, amp);
         host_last_command_ms = HAL_GetTick();
         host_command_valid = 1U;
         if (vision_application_callback)
@@ -482,7 +578,11 @@ void VisionSend(void)
             "%.0f,%.0f,%.0f,%.0f,%.3f,%.2f,%.3f,%.3f,"
             "%.1f,%.1f,%.2f,%.2f,%.1f,%.1f,%.3f,%.1f,%.1f,%.3f,"
             "%.3f,%.3f,%.3f,%.3f,"
-            "%.3f,%.3f,%.3f,%.3f\n",
+            "%.3f,%.3f,%.3f,%.3f,"
+            "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.3f,%.3f,%.3f,%.0f,"
+            "%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,"
+            "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
+            "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
             (double)fb.mode,
             (double)fb.valid,
             (double)fb.fault,
@@ -508,7 +608,47 @@ void VisionSend(void)
             (double)fb.lqr_u[0],
             (double)fb.lqr_u[1],
             (double)fb.lqr_u[2],
-            (double)fb.lqr_u[3]);
+            (double)fb.lqr_u[3],
+            (double)fb.fsm_estop,
+            (double)fb.fsm_abnormal,
+            (double)fb.hard_stop,
+            (double)fb.power_state,
+            (double)fb.power_ready,
+            (double)fb.imu_valid,
+            (double)fb.leg_online_mask,
+            (double)fb.wheel_online_mask,
+            (double)fb.mode_rx_seen,
+            (double)fb.cmd_chassis_mode,
+            (double)fb.cmd_age_ms,
+            (double)fb.power_timer_ms,
+            (double)fb.recovery_phase,
+            (double)fb.fall_stop_reason,
+            (double)(fb.chassis_dt_ms * 1000.0f),
+            (double)fb.chassis_loops,
+            (double)fb.osc_period_us[0],
+            (double)fb.osc_period_us[1],
+            (double)fb.cyccnt,
+            (double)fb.dwt_us,
+            (double)fb.body_us,
+            (double)fb.tick_ms,
+            (double)fb.joint_tau[0], (double)fb.joint_tau[1],
+            (double)fb.joint_tau[2], (double)fb.joint_tau[3],
+            (double)fb.recovery_exit_bits,
+            (double)fb.leg_dbg_force[0], (double)fb.leg_dbg_force[1],
+            (double)fb.leg_dbg_pid[0], (double)fb.leg_dbg_pid[1],
+            (double)fb.leg_dbg_ff[0], (double)fb.leg_dbg_ff[1],
+            (double)fb.leg_dbg_brk[0], (double)fb.leg_dbg_brk[1],
+            (double)fb.leg_dbg_assist[0], (double)fb.leg_dbg_assist[1],
+            (double)fb.leg_dbg_damp[0], (double)fb.leg_dbg_damp[1],
+            (double)fb.motor_angle[0], (double)fb.motor_angle[1],
+            (double)fb.motor_angle[2], (double)fb.motor_angle[3],
+            (double)fb.motor_torque[0], (double)fb.motor_torque[1],
+            (double)fb.motor_torque[2], (double)fb.motor_torque[3],
+            (double)fb.leg_dbg_m_len[0], (double)fb.leg_dbg_m_len[1],
+            (double)fb.leg_dbg_m_des[0], (double)fb.leg_dbg_m_des[1],
+            (double)fb.leg_dbg_m_lim[0], (double)fb.leg_dbg_m_lim[1],
+            (double)fb.leg_dbg_tau_front[0], (double)fb.leg_dbg_tau_front[1],
+            (double)fb.leg_dbg_tau_rear[0], (double)fb.leg_dbg_tau_rear[1]);
     }
     else
     {

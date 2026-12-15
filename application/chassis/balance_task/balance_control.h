@@ -25,6 +25,8 @@ typedef struct
     /* 速度误差钳位 (m/s): 默认 1.0; 交接过渡期调用方设为 0.12,
      * 避免残速 (速度增益 ~19) 把轮矩顶到 3 N·m 上限。 */
     float speed_err_limit;
+    /* 轮矩限幅: 默认 3 N·m; 交接起步阶段由调用方临时放到 4 N·m */
+    float wheel_limit;
 } BalanceControl_t;
 
 void BalanceControl_Init(BalanceControl_t *bc);

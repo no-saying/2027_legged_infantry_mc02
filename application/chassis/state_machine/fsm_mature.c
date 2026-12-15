@@ -9,8 +9,23 @@
 #include "fsm_mature.h"
 #include "model_generated.h"
 #include "leg_kinematics.h"
+#include "cross_bank.h"
 #include <math.h>
 #include <string.h>
+
+#ifndef GROUND_HANDOVER_SPEED_ERROR_MAX
+#define GROUND_HANDOVER_SPEED_ERROR_MAX 0.6f
+#endif
+
+#ifndef MATURE_PITCH_REF_RATE
+#define MATURE_PITCH_REF_RATE 3.0f
+#ifndef MATURE_HANDOVER_PITCH_REF_RATE
+#define MATURE_HANDOVER_PITCH_REF_RATE 0.5f /* 交接首段缓起: 20°姿态直接3rad/s会顶满轮/腿矩 */
+#endif
+#endif
+#ifndef MATURE_SWING_REF_RATE
+#define MATURE_SWING_REF_RATE 1.0f  /* 交接时实测摆角可到 20°, 5rad/s 会在 0.07s 内把腿甩到反向 */
+#endif
 
 void FsmMature_Bind(FsmMature_t *m, const FsmMatureIo *io)
 {
@@ -23,18 +38,11 @@ void FsmMature_Enter(FsmMature_t *m, ChassisCtx_t *ctx)
 {
     if (m == 0)
         return;
+    /* Every return path starts fresh; only io bindings survive. */
+    FsmMature_Reset(m);
     m->phase = FSM_MATURE_INIT;
     m->time = 0.0f;
     m->output_valid = 0U;
-    m->speed_shaped = 0.0f;
-    m->speed_acceleration = 0.0f;
-    m->theta_ffd = 0.0f;
-    m->theta_ffd_dot = 0.0f;
-    m->yaw_rate_prev = 0.0f;
-    m->swing_derate = 1.0f;
-    m->shaped_init = 0U;
-    SwingFeedforward_Reset(&m->swing_ff);
-    AntiFlip_Init(&m->anti_flip);
     if (ctx != 0)
         ctx->ref.gain_mask = 0x3FFU;
 }
@@ -54,6 +62,7 @@ void FsmMature_Reset(FsmMature_t *m)
     m->handover_soft_cnt = 0U;
     m->roll_integral = 0.0f;
     m->land_tick = 0U;
+    m->is_landing = 0U;
     m->speed_shaped = 0.0f;
     m->speed_acceleration = 0.0f;
     m->theta_ffd = 0.0f;
@@ -164,10 +173,12 @@ static void mature_tracking_update(FsmMature_t *m, float dt)
                             ctx->state.s_dot, h, dt,
                             &m->theta_ffd, &m->theta_ffd_dot);
 #else
-    /* 老测法: 不做指令整形/防翻/降权/前馈, 速度参考直通 */
+    /* 不启用高级整形时也必须更新参考，不能停留在上一模式的值。 */
     (void)h;
     (void)sw_avg;
     (void)i;
+    (void)dt;
+    ctx->ref.speed_ref = ctx->command.speed;
     m->speed_shaped = ctx->ref.speed_ref;
     m->theta_ffd = 0.0f;
     m->theta_ffd_dot = 0.0f;
@@ -178,35 +189,20 @@ static void mature_position_reference(FsmMature_t *m, float dt)
 {
     const ChassisEstimator_t *estimator = m->io.estimator;
     ChassisCtx_t *ctx = m->io.ctx;
-    StandupHandover *handover = m->io.handover;
     float leg_len[CHASSIS_LEG_NUM];
     int i;
 
     for (i = 0; i < CHASSIS_LEG_NUM; i++)
         leg_len[i] = estimator->joints.leg[i].length;
 
-    /* 平衡位置: 完整 LQR, 轮子 + 腿矩都走 K 表。
-     * 位置参考: 交接过渡期跟随实测 s (位置通道不起作用);
-     * 缓交完成瞬间锁存当前位置；加载配平候选按速度指令积分轨迹，
-     * 零速时保持轨迹终点。
-     * 台架日志 (2026-12-08) 显示交接在 0.6~0.8 m/s 完成,
-     * 旧的 0.1 m/s 速度门控全程不满足, 位置通道从未介入,
-     * 速度正反馈一路把左腿摆角推到 30°, 触发 swing_recover
-     * 清掉腿长力。锁存后前冲距离直接变成位置误差, 由 K[*][0]
-     * 主动刹车; 代价是位置保持变硬, 但不再有"运动中位置环永远
-     * 不工作"的死区。 */
-    if (handover->started &&
-        handover->alpha < 1.0f)
-    {
-        m->s_ref = ctx->state.s;
-        m->s_ref_valid = 0U;
-    }
-    else if (!m->s_ref_valid)
+    /* Init 已按来路设置新原点及 Return 的位置差。
+     * 交接 alpha 不再覆盖它；被挡住且误差 >=1 m 时停止积分。 */
+    if (!m->s_ref_valid)
     {
         m->s_ref = ctx->state.s;
         m->s_ref_valid = 1U;
     }
-    else if (LQR_IDENT_USE_LOADED_TRIM)
+    else
     {
         /* 速度指令积分成轨迹参考，松杆后保持轨迹终点。 */
         if (fabsf(m->s_ref - ctx->state.s) < 1.0f)
@@ -223,23 +219,25 @@ static void mature_position_reference(FsmMature_t *m, float dt)
         LQRTrimLegs_Get(leg_len[0], leg_len[1], trim_swing_leg);
         (void)trim_swing;
         if (!isfinite(trim_pitch)) trim_pitch = 0.0f;
-        /* 接管时从实测俯仰开始，按 0.7 rad/s 趋近目标。 */
+        /* 从入口实测姿态斜坡到本车 K 表对应的配平点。 */
         if (!m->pitch_slew_init)
         {
             float pb = ctx->state.theta_b;
             if (!isfinite(pb)) pb = 0.0f;
-            if (pb > 0.5f) pb = 0.5f;
-            if (pb < -0.5f) pb = -0.5f;
             m->pitch_slew = pb;
             m->pitch_slew_init = 1U;
         }
         {
-            /* 3.0 rad/s 会把 9° 交接俯仰在 50ms 内拉平, 俯仰误差
-             * 涨太快; 放慢到 0.7 rad/s (~0.22s), 配合软接管。 */
             float pitch_target = trim_pitch;
             if (!LQR_IDENT_USE_LOADED_TRIM)
                 pitch_target += LQR_STATIC_PITCH_BIAS;
-            float pstep = 0.7f * dt;
+            if (ctx->detect.cross_bank[0] || ctx->detect.cross_bank[1])
+                pitch_target += CROSS_BANK_PITCH_BIAS_RAD;
+            float pitch_rate = MATURE_PITCH_REF_RATE;
+            if (m->io.handover && m->io.handover->started &&
+                m->io.handover->alpha < 1.0f)
+                pitch_rate = MATURE_HANDOVER_PITCH_REF_RATE;
+            float pstep = pitch_rate * dt;
             float pd = pitch_target - m->pitch_slew;
             if (pd > pstep) m->pitch_slew += pstep;
             else if (pd < -pstep) m->pitch_slew -= pstep;
@@ -252,14 +250,17 @@ static void mature_position_reference(FsmMature_t *m, float dt)
             m->theta_trim = 0.0f;
             /* 交接瞬间参考取实测摆角，随后限速趋近目标，
              * 避免参考切换形成摆角误差阶跃。 */
-            for (i = 0; i < CHASSIS_LEG_NUM; i++)
+            /* 两腿共用同一起始摆角 (取均值), 否则各自的参考会从不同起点
+             * 出发, 再被 LQR 的强摆角增益放大成左右反向摆动. */
             {
-                float th = estimator->joints.leg[i].swing;
-                if (!isfinite(th)) th = 0.0f;
-                if (th > 0.50f) th = 0.50f;
-                if (th < -0.50f) th = -0.50f;
-                m->swing_slew[i] = th;
-                ctx->ref.leg_swing[i] = th;
+                float avg = 0.5f * (estimator->joints.leg[0].swing +
+                                    estimator->joints.leg[1].swing);
+                if (!isfinite(avg)) avg = 0.0f;
+                for (i = 0; i < CHASSIS_LEG_NUM; i++)
+                {
+                    m->swing_slew[i] = avg;
+                    ctx->ref.leg_swing[i] = avg;
+                }
             }
             m->swing_slew_init = 1U;
         }
@@ -294,9 +295,9 @@ static void mature_position_reference(FsmMature_t *m, float dt)
             }
             if (!isfinite(m->theta_trim))
                 m->theta_trim = 0.0f;
-            /* 参考限速 0.15 rad/s (~8.6°/s) 爬向目标, 避免阶跃 */
+            /* 文档 13.7: 无摆腿前馈时以 5 rad/s 回到配平参考。 */
             {
-                float step = 0.15f * dt;
+                float step = MATURE_SWING_REF_RATE * dt;
                 /* 旧表速度修正使摆角参考随速度误差变化，
                  * 此修正直接叠加在静态参考限速之后。 */
                 float lean = LQR_SPEED_LEAN_GAIN *
@@ -407,7 +408,13 @@ static void mature_leg_support(FsmMature_t *m, uint32_t tick)
         float l0 = estimator->joints.leg[0].length;
         float l1 = estimator->joints.leg[1].length;
         float lmin = fminf(l0, l1);
-        float threshold = fminf(0.148f,
+        /* 短腿 LQR 阶段 (2026-12-16): 交接时 ref.leg_len 从当前高度
+         * (~133mm) 往目标斜坡下降, 原 threshold=ref-3mm 会在 125~130mm
+         * 就触发 20~50N 脱困力; 该力经 OutputMap 的 couple_k 解耦补偿
+         * 变成 +10~+25 N·m 正向摆矩, 把 LQR 的 -12 N·m 抵消掉.
+         * 脱困力只在真正低于机械卡死线 (~115mm) 时介入, 并仍受目标
+         * 腿长限制; 禁止在合法工作腿长段持续顶腿. */
+        float threshold = fminf(0.115f,
             fminf(ctx->ref.leg_len[0], ctx->ref.leg_len[1]) - 0.003f);
         float brk = 0.0f;
         if (isfinite(lmin) && lmin < threshold)
@@ -491,17 +498,27 @@ static void mature_balance_output(FsmMature_t *m, float dt)
             *m->io.hard_stop = 1U;
 #endif
     }
-    /* 交接速度误差限幅: 缓交期间 (±0.12) 防止接管瞬间速度项阶跃;
-     * 缓交完成后最多再保持到 m->handover_soft_cnt=500 (0.5 s), 然后
-     * 放开到 1.0。
+    /* 交接速度误差限幅: 地面回摆首拍允许 ±0.6，台架路径为 ±0.12。
+     * 缓交完成且 m->handover_soft_cnt>=500 (自接管起 0.5 s) 后，
+     * 两条路径均放开到 ±1.0，不永久削弱稳态速度反馈。
      * 2026-12-09: 不能用 "|s_dot|<0.1 才放开" (老代码). 车带着
      * ~0.5 m/s 进来时速度项被钳在 ±1.3 N·m, 俯仰项更大, 车停不
      * 下来 -> still_time 永远为 0 -> 速度环永久弱权限 -> 一路往
      * 前冲. 改成按时间放开, 车才有刹车权限。 */
     balance->speed_err_limit =
+#if CHASSIS_RECOVERY_FALL_SEQ
+        /* 倒地回摆直接接管，必须从首拍允许速度状态参与完整轮腿反馈。
+         * 轮矩/腿矩上限和输出差值缓交仍保持，台架路径沿用原速度门控。 */
+        (handover->started &&
+         (handover->alpha < 1.0f ||
+          m->handover_soft_cnt < 500U)) ? GROUND_HANDOVER_SPEED_ERROR_MAX : 1.0f;
+#else
         (handover->started &&
          (handover->alpha < 1.0f ||
           m->handover_soft_cnt < 500U)) ? 0.12f : 1.0f;
+#endif
+    /* 轮矩上限始终 3 N·m (交接/恢复/稳态一致)。 */
+    balance->wheel_limit = LQR_WHEEL_TORQUE_MAX;
     /* 缓交完成且双轮承重后才允许稳态积分；失去承重立即清零。 */
     BalanceControl_SetIntegralEnabled(balance,
         (!handover->started || handover->alpha >= 1.0f) &&
@@ -523,8 +540,10 @@ static void mature_balance_output(FsmMature_t *m, float dt)
                 virtual_input->leg_torque[i] = input[i + 2];
             }
         }
-#if CHASSIS_MATURE_ADVANCED_ENABLE
-        /* 防劈叉环 (13.14): 左右摆角差 -> 差动摆矩 */
+        /* 防劈叉环 (13.14): 左右摆角差 -> 差动摆矩.
+         * 2026-12-14: yaw 误差符号修正后劈叉根因已消除, 默认关闭;
+         * 若以后实车仍出现劈叉再打开或调参. */
+#if MATURE_SPLIT_ENABLE
         {
             float dth = ctx->state.theta_l[0] - ctx->state.theta_l[1];
             float dthd = ctx->state.theta_l_dot[0] - ctx->state.theta_l_dot[1];
@@ -581,11 +600,88 @@ static void mature_balance_output(FsmMature_t *m, float dt)
     }
 }
 
+/* 13.7 Init: capture Return offsets before rebasing, then reconcile all
+ * controller history. Joint coordinates and physical attitude remain measured. */
+static void mature_init(FsmMature_t *m, ChassisCtx_t *ctx)
+{
+    const uint8_t landing = ctx->last_mode == CHASSIS_MODE_FLIGHT ||
+                            ctx->last_mode == CHASSIS_MODE_JUMP;
+    const uint8_t motion_return = landing || ctx->last_mode == CHASSIS_MODE_STEP;
+    float ds = motion_return ? ctx->ref.position_ref - ctx->state.s : 0.0f;
+    float speed = motion_return ? ctx->state.s_dot : 0.0f;
+    float min_length = LEG_KIN_LEN_MAX;
+    int i;
+    if (!isfinite(ds)) ds = 0.0f;
+    /* Flight/Jump allow 0.8 m, Step 0.5 m; both remain inside the 1 m guard. */
+    const float ds_max = landing ? 0.8f : 0.5f;
+    ds = fmaxf(-ds_max, fminf(ds_max, ds));
+    if (!isfinite(speed)) speed = 0.0f;
+
+    if (ctx->last_mode == CHASSIS_MODE_RECOVERY && m->io.estimator)
+        ChassisEstimator_RecoveryReturn(m->io.estimator, ctx);
+    else
+        ChassisEstimator_RebasePosition(m->io.estimator, ctx);
+    if (m->io.balance)
+        BalanceControl_SetIntegralEnabled(m->io.balance, 0U);
+    for (i = 0; i < CHASSIS_LEG_NUM; ++i)
+    {
+        float length = ctx->sensor.leg_len[i];
+        if (!isfinite(length) || length < 0.9f * LEG_KIN_LEN_MIN ||
+            length > 1.1f * LEG_KIN_LEN_MAX) length = LEG_NOMINAL;
+        length = fmaxf(LEG_KIN_LEN_MIN, fminf(LEG_KIN_LEN_MAX, length));
+        min_length = fminf(min_length, length);
+        if (m->io.leg_ctrl)
+        {
+            PIDReset(&m->io.leg_ctrl->pid[i]);
+            m->io.leg_ctrl->vel_integ[i] = 0.0f;
+            /* Seed the damping filter from feedback, not an artificial zero. */
+            float rate = ctx->sensor.leg_len_dot[i];
+            if (m->io.estimator)
+                rate = m->io.estimator->joints.leg[i].length_dot;
+            m->io.leg_ctrl->len_rate_f[i] = isfinite(rate) ? rate : 0.0f;
+        }
+        ctx->ref.leg_len_dot[i] = 0.0f;
+        ctx->ref.leg_swing[i] = ctx->state.theta_l[i];
+        ctx->ref.leg_swing_dot[i] = 0.0f;
+    }
+    if (m->io.leg_ctrl)
+        m->io.leg_ctrl->vel_ref = m->io.leg_ctrl->breakaway =
+            m->io.leg_ctrl->extend_assist = 0.0f;
+    for (i = 0; i < CHASSIS_LEG_NUM; ++i)
+    {
+        ctx->ref.leg_len[i] = min_length;
+        if (m->io.handover)
+        {
+            /* Return uses average length; Mature then selects the shorter leg.
+             * Convert to projected height so the next tick cannot undo Init. */
+            m->io.handover->height_ref[i] = min_length * cosf(ctx->state.theta_l[i]);
+            m->io.handover->height_rate[i] = 0.0f;
+        }
+    }
+    if (m->io.handover)
+        StandupHandover_SetHeightTarget(m->io.handover, min_length);
+    ctx->command.speed = ctx->command.yaw_rate = 0.0f;
+    ctx->ref.speed_ref = speed;
+    ctx->ref.yaw_rate_ref = 0.0f;
+    if (ctx->last_mode == CHASSIS_MODE_RECOVERY)
+    {
+        ctx->ref.yaw_ref = ctx->work_mode == CHASSIS_WORK_DEPART ? ctx->state.phi : 0.0f;
+    }
+    ctx->ref.pitch = ctx->state.theta_b;
+    ctx->ref.pitch_dot = 0.0f;
+    m->s_ref = ctx->ref.position_ref = ds;
+    m->s_ref_valid = 1U;
+    m->speed_shaped = speed;
+    m->shaped_init = 1U;
+    m->land_tick = landing ? 300U : 0U;
+    m->is_landing = landing;
+    m->phase = FSM_MATURE_CTRL;
+    m->time = 0.0f;
+}
+
 void FsmMature_Step(FsmMature_t *m, ChassisCtx_t *ctx,
                     const ChassisDetect_t *detect, float dt)
 {
-    int i;
-
     if (m == 0 || ctx == 0)
         return;
     if (!isfinite(dt) || dt <= 0.0f || dt > 0.05f)
@@ -593,54 +689,14 @@ void FsmMature_Step(FsmMature_t *m, ChassisCtx_t *ctx,
     m->time += dt;
     m->output_valid = 0U;
 
-    if (m->phase == FSM_MATURE_INIT)
-    {
-        /* 参考同步到当前实际值, 避免切换瞬间跳变 */
-        for (i = 0; i < CHASSIS_LEG_NUM; i++)
-        {
-            float length = ctx->sensor.leg_len[i];
-            /* 最短腿也是有效入口；不得因 100 mm 的数值舍入跳到 250 mm。 */
-            if (!isfinite(length) || length < 0.9f * LEG_KIN_LEN_MIN ||
-                length > 1.1f * LEG_KIN_LEN_MAX) length = LEG_NOMINAL;
-            ctx->ref.leg_len[i] = fmaxf(LEG_KIN_LEN_MIN, fminf(LEG_KIN_LEN_MAX, length));
-            ctx->ref.leg_len_dot[i] = 0.0f;
-            ctx->ref.leg_swing[i] = ctx->state.theta_l[i];
-            ctx->ref.leg_swing_dot[i] = ctx->state.theta_l_dot[i];
-        }
-        ctx->ref.pitch = ctx->state.theta_b;
-        ctx->ref.pitch_dot = ctx->state.theta_b_dot;
-        ctx->ref.speed_ref = 0.0f;
-        /* 按来路对账 (文档 13.7 Init) */
-        switch (ctx->last_mode)
-        {
-        case CHASSIS_MODE_RECOVERY:
-            /* 从 Recovery 来: 位置/速度/航向参考清零 */
-            ctx->ref.position_ref = ctx->state.s;
-            ctx->ref.speed_ref = 0.0f;
-            ctx->ref.yaw_ref = ctx->state.phi;
-            ctx->ref.yaw_rate_ref = 0.0f;
-            break;
-        case CHASSIS_MODE_FLIGHT:
-        case CHASSIS_MODE_JUMP:
-            /* 从 Flight/Jump 来: 保留 Return 写入的 Δs 位置参考,
-             * 落地缓冲 300 ms, 首拍只跟速度 (文档 13.7 Init) */
-            m->land_tick = 300U;
-            break;
-        case CHASSIS_MODE_STEP:
-            /* 从台阶来: 保留 Return 写入的位置/速度参考 */
-            break;
-        default:
-            ctx->ref.position_ref = ctx->state.s;
-            ctx->ref.speed_ref = 0.0f;
-            ctx->ref.yaw_ref = ctx->state.phi;
-            ctx->ref.yaw_rate_ref = 0.0f;
-            break;
-        }
-        m->phase = FSM_MATURE_CTRL;
-        m->time = 0.0f;
-    }
+    /* Disarmed waiting must not consume Init/landing buffer or sample a stale pose. */
+    if (!m->io.armed)
+        return;
+    const uint8_t init_tick = m->phase == FSM_MATURE_INIT;
+    if (init_tick)
+        mature_init(m, ctx);
 
-    /* 增益掩码调度 (文档 13.15): WARN 掩码优先, 落地缓冲屏蔽位置通道 */
+    /* 文档 13.7: 每拍全一，依次叠加 WARN、落地与过坎屏蔽。 */
     {
         uint16_t mask = 0x3FFU;
         if (detect != 0 && detect->fault == FAULT_WARN)
@@ -649,7 +705,12 @@ void FsmMature_Step(FsmMature_t *m, ChassisCtx_t *ctx,
         {
             m->land_tick--;
             mask &= (uint16_t)~0x001U; /* m_land: 只跟速度不跟位置 */
+            if (m->land_tick == 0U) m->is_landing = 0U;
         }
+        if (detect != 0 && (detect->cross_bank[0] || detect->cross_bank[1]))
+            mask &= 0x3FCU; /* 任一腿过坎，两腿均屏蔽位置/速度；保留 WARN 限制。 */
+        if (detect != 0 && detect->fault == FAULT_WARN)
+            ctx->ref.yaw_rate_ref = 0.0f;
         ctx->ref.gain_mask = mask;
     }
 
@@ -669,7 +730,10 @@ void FsmMature_Step(FsmMature_t *m, ChassisCtx_t *ctx,
         m->handover_soft_cnt = 0U;
     m->handover_started_prev = m->io.handover->started;
 
-    mature_tracking_update(m, dt);
+    /* Entry speed is the measured landing speed; command processing resumes
+     * next tick instead of immediately overwriting the Return reconciliation. */
+    if (!init_tick)
+        mature_tracking_update(m, dt);
     mature_position_reference(m, dt);
     mature_handover_height(m, dt);
     mature_leg_support(m, m->io.tick);

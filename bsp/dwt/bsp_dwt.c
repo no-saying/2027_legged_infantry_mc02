@@ -59,6 +59,14 @@ void DWT_Init(uint32_t CPU_Freq_mHz)
     DWT_CNT_Update();
 }
 
+void DWT_Ensure(void)
+{
+    if ((CoreDebug->DEMCR & CoreDebug_DEMCR_TRCENA_Msk) == 0U)
+        CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    if ((DWT->CTRL & DWT_CTRL_CYCCNTENA_Msk) == 0U)
+        DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
+
 float DWT_GetDeltaT(uint32_t *cnt_last)
 {
     volatile uint32_t cnt_now = DWT->CYCCNT;

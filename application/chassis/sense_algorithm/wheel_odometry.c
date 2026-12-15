@@ -9,10 +9,48 @@
 #define HALF_TRACK_DEFAULT   0.2042f
 #define COM_HEIGHT_DEFAULT   0.0f
 
+/* 腿运动学奇异区的速度补偿保护 (2026-12-15 实车):
+ * 在长腿大摆角 (l≈324mm, theta≈82°) 附近虚拟腿雅可比很敏感, 关节角
+ * 0.07rad 的反馈抖动可解算出 ±4.4m/s 的 length_dot; 若直接代入
+ * relative 补偿, 静止车会被算出 2.6m/s 的假 s_dot 并触发恢复速度硬停。
+ * 这里对 ld/thetadot 限幅, 并在靠近最大腿长/水平摆角时连续降权。 */
+#define ODOM_LEG_LEN_DOT_MAX   1.5f   /* m/s */
+#define ODOM_LEG_SWING_RATE_MAX 8.0f  /* rad/s */
+#define ODOM_ATTEN_LEN_START   0.310f /* m, 超过后开始降权 */
+#define ODOM_ATTEN_LEN_END     LEG_KIN_LEN_MAX
+#define ODOM_ATTEN_ANG_START   (60.0f * 0.017453292519943295f)
+#define ODOM_ATTEN_ANG_END     (85.0f * 0.017453292519943295f)
+
 static WheelOdometryConfig_t cfg;
 static float leg_end_prev[2];
 static float leg_end_acc[2];
 static uint8_t initialized;
+
+static float odom_clamp(float v, float lo, float hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* 奇异区连续降权: 正常站姿 (l<0.31, |theta|<60°) = 1;
+ * 到最大腿长/近水平摆角 (|theta|>=85°) = 0, 只用轮速与 IMU 旋转项。 */
+static float leg_velocity_weight(float l, float th)
+{
+    float w = 1.0f;
+    float a = fabsf(th);
+    if (l > ODOM_ATTEN_LEN_START)
+    {
+        float span = ODOM_ATTEN_LEN_END - ODOM_ATTEN_LEN_START;
+        if (span > 1.0e-6f)
+            w *= odom_clamp((ODOM_ATTEN_LEN_END - l) / span, 0.0f, 1.0f);
+    }
+    if (a > ODOM_ATTEN_ANG_START)
+    {
+        float span = ODOM_ATTEN_ANG_END - ODOM_ATTEN_ANG_START;
+        if (span > 1.0e-6f)
+            w *= odom_clamp((ODOM_ATTEN_ANG_END - a) / span, 0.0f, 1.0f);
+    }
+    return w;
+}
 
 static void odometry_reset_state(void)
 {
@@ -69,8 +107,10 @@ void WheelOdometry_Update(const JointState_t *joints, const float wheel_omega[2]
         const LegState_t *leg = &joints->leg[side];
         float l = leg->length;
         float th = leg->swing;
-        float ld = leg->length_dot;
-        float thd = leg->swing_dot;
+        float ld = odom_clamp(leg->length_dot,
+                              -ODOM_LEG_LEN_DOT_MAX, ODOM_LEG_LEN_DOT_MAX);
+        float thd = odom_clamp(leg->swing_dot,
+                               -ODOM_LEG_SWING_RATE_MAX, ODOM_LEG_SWING_RATE_MAX);
         float y = (side == 0) ? cfg.half_track : -cfg.half_track; /* y 左正 */
         float x, z, xd, zd;
         float wx = imu->gyro[0];
@@ -86,6 +126,14 @@ void WheelOdometry_Update(const JointState_t *joints, const float wheel_omega[2]
             out->leg_end[side] = 0.0f;
             out->leg_end_acc[side] = 0.0f;
             continue;
+        }
+
+        /* 腿运动速度限幅 + 奇异区降权 (只作用于轮心相对机体的运动项,
+         * 轮速和 IMU 旋转项不受影响)。 */
+        {
+            float w = leg_velocity_weight(l, th);
+            ld *= w;
+            thd *= w;
         }
 
         /* 轮心相对髋关节 (x 前, z 上) */

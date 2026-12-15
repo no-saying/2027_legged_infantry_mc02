@@ -12,7 +12,6 @@
 #define BANK_COOLDOWN 0.800f
 #define BANK_LEG_REF 0.15f
 #define BANK_WHEEL_BIAS 2.0f
-#define BANK_PITCH_BIAS (2.0f * DEG2RAD)
 
 void CrossBank_Init(CrossBank_t *cb)
 {
@@ -80,7 +79,7 @@ void CrossBank_Update(CrossBank_t *cb, const ChassisState_t *state,
                 cb->side[i].time = 0.0f;
                 cb->side[i].leg_ref = BANK_LEG_REF;
                 cb->side[i].wheel_bias = BANK_WHEEL_BIAS;
-                cb->side[i].pitch_bias = BANK_PITCH_BIAS;
+                cb->side[i].pitch_bias = CROSS_BANK_PITCH_BIAS_RAD;
                 cb->timer[i] = 0.0f;
             }
         }

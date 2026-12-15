@@ -4,6 +4,7 @@
  */
 #include "fsm_core.h"
 #include "chassis_config.h"
+#include <math.h>
 #include <string.h>
 
 static uint8_t is_atomic(ChassisMode_e mode)
@@ -18,9 +19,13 @@ static void enter_mode(FsmCore_t *fsm, ChassisCtx_t *ctx,
     switch (mode)
     {
     case CHASSIS_MODE_MATURE:
+        /* Enter resets every return path, not only Recovery. */
         FsmMature_Enter(&fsm->mature, ctx);
         break;
     case CHASSIS_MODE_RECOVERY:
+        /* 每次恢复都重新锁存平衡参考，不能沿用上一次接管的斜坡和积分。
+         * 放在公共 FSM 层，硬件任务与主机验证使用同一入口语义。 */
+        FsmMature_Reset(&fsm->mature);
         FsmRecovery_Enter(&fsm->recovery, ctx);
         break;
     case CHASSIS_MODE_JUMP:
@@ -172,9 +177,25 @@ void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
     else if (mode == CHASSIS_MODE_DEAD || mode == CHASSIS_MODE_RESURRECTION)
     {
 #if CHASSIS_STANDUP_IN_RECOVERY
-        /* 13.5(4): Dead -> Mature 必须经过 Recovery */
+        /* 13.5(4): Dead -> Mature 必须经过 Recovery。
+         * 架空/台架保护: 轮子全离地且姿态接近直立时不是倒地, 保持 DEAD,
+         * 否则恢复环会在空中驱动腿 (架空姿态和倒地姿态在旧逻辑里一样)。
+         * 至少一轮触地、或俯仰/横滚超过 0.65 rad (有限倒姿) 时仍正常进
+         * Recovery, 因此地面起身和真实倒地不受影响。 */
         if (target == CHASSIS_MODE_MATURE)
-            target = CHASSIS_MODE_RECOVERY;
+        {
+            uint8_t contact = (uint8_t)(detect->on_ground[0] ||
+                                        detect->on_ground[1]);
+            float tilt = fmaxf(fabsf(ctx->state.theta_b),
+                               fabsf(ctx->sensor.roll));
+            /* 架空/台架时两腿通常接近竖直; 平躺在底盘上时车体水平但
+             * 两腿摆角很大, 不能按"直立架空"一直锁在 DEAD. */
+            float leg_tilt = fmaxf(fabsf(ctx->state.theta_l[0]),
+                                   fabsf(ctx->state.theta_l[1]));
+            target = (detect->liftoff ||
+                      (!contact && tilt < 0.65f && leg_tilt < 0.65f))
+                         ? CHASSIS_MODE_DEAD : CHASSIS_MODE_RECOVERY;
+        }
 #endif
     }
     else if (is_atomic(mode))
@@ -206,7 +227,8 @@ void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
         /* A finite fallen posture needs ground recovery, even if one wheel
          * simultaneously reports airborne. Hard faults/estop/health have
          * already won arbitration above. */
-#if CHASSIS_FSM_SPECIAL_ACTIONS
+        /* 倒地恢复与特种动作开关解耦: FALL_SEQ 打开时, 有限倒姿一律进 Recovery */
+#if CHASSIS_RECOVERY_FALL_SEQ
         if (detect->fault == FAULT_FALLEN)
             target = CHASSIS_MODE_RECOVERY;
         else

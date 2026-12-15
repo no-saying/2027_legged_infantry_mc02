@@ -28,7 +28,8 @@ class Controller(ct.Structure):
     _fields_=[('K',Ten*4),('x_err',Ten),('u_d',Quad),('u',Quad),
         ('i_sd',ct.c_float),('i_thb',ct.c_float),('int_hold',ct.c_uint16),
         ('int_on',ct.c_uint8),('valid',ct.c_uint8),('int_inhibit',ct.c_uint8),
-        ('speed_err_limit',ct.c_float)]
+        ('speed_err_limit',ct.c_float),
+        ('wheel_limit',ct.c_float)]
 
 
 @lru_cache(maxsize=None)
@@ -62,7 +63,9 @@ def load_balance(gain_table_c=None,gain_table_h=None,include_task=False,position
         'size_t host_controller_size(void) { return sizeof(BalanceControl_t); }\n'
         'size_t host_state_size(void) { return sizeof(ChassisState_t); }\n'
         'size_t host_reference_size(void) { return sizeof(ChassisRef_t); }\n')
-    command=['cc','-std=c99','-Wall','-Wextra','-Werror','-shared','-fPIC']
+    # 默认按台架路径编译 (speed_err_limit=0.12); 倒地恢复路径由调用方显式覆盖
+    command=['cc','-std=c99','-Wall','-Wextra','-Werror','-shared','-fPIC',
+             '-DCHASSIS_RECOVERY_FALL_SEQ=0']
     if position_error_limit is not None:
         import math
         if not math.isfinite(position_error_limit) or position_error_limit <= 0.:

@@ -15,6 +15,14 @@
  *   最大约 1.8%，其余已测节点小于 0.3%（见 test_physics_alignment）。
  * 2026-12-10: 下限从 0.125 扩到 0.100 (短腿/折叠位测试), 由 generate_model
  *   --lmin 0.10 重新采样拟合; 实车机械下限仍需台架验证。
+ * 2026-12-14: 工作上限 LEG_KIN_LEN_MAX 提到 0.340 m (实车最大腿长约 340 mm)。
+ *   系数仍用 0.100~0.330 的 CAD 拟合做外推, 在 0.34 m 处对 CAD 实测误差
+ *   l ≤ 0.30 mm, theta ≤ 0.35 mrad (两侧一致)。不把全局拟合扩到 0.34:
+ *   0.33~0.34 已接近机构奇异, 2D 五次多项式全局重拟合会把 0.10~0.33 的
+ *   误差从 0.1 mm 拉到 ~0.4 mm、摆角 ~0.9 mrad; 外推反而更准。
+ *   generate_model.py 已支持 --lmax 0.34 --kin-tol 1.6e-3 (含末端降权和
+ *   poly3 装配分支剔除), 需要时再重新评估。
+ * 注意 LQR 调度表 lqr_ident_table 仍到 0.330 m, 0.33~0.34 会按端点增益运行。
  *
  * 输入关节角约定: 实测标定后的 MJCF 主动关节角(见 joint_calibration)。
  * 摆角 theta 约定(PDF 8.1):
@@ -41,7 +49,7 @@ typedef enum
 } LegSide_e;
 
 #define LEG_KIN_LEN_MIN 0.100f
-#define LEG_KIN_LEN_MAX 0.330f
+#define LEG_KIN_LEN_MAX 0.340f
 
 typedef struct
 {

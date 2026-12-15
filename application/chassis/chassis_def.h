@@ -138,6 +138,7 @@ typedef struct
 typedef struct
 {
     uint8_t on_ground[CHASSIS_LEG_NUM];
+    uint8_t liftoff;             /* KNN 离地置信度 >= 阈值 (模型未训练时恒 0) */
     FaultLevel_e fault;
     uint8_t need_flight;
     uint8_t need_jump;
@@ -204,6 +205,10 @@ typedef struct
 #define LEG_DRAW_MIN 0.115f
 #endif
 /* 站稳后抬升到的正常工作腿长 (K 表 150~300mm 区间内, 取中间偏下最稳) */
+#ifndef LQR_WHEEL_TORQUE_MAX
+#define LQR_WHEEL_TORQUE_MAX 3.0f  /* 轮矩上限 3 N·m */
+#endif
+
 #ifndef LEG_NOMINAL
 #define LEG_NOMINAL 0.185f   /* 平衡腿长: 重心更低, 减小晃动 */
 #endif
@@ -357,6 +362,12 @@ typedef struct
 #define LQR_POSITION_ERROR_LIMIT 0.30f
 #endif
 /* 正常速度轨迹的加加速度上限，保护降额仍有更高优先级。 */
+/* 台架调试: tau 遥测通道改为上报四个 DM 的实际电机角 (rad), 用于
+ * 直接锁真实电机角. 正常使用时应改回 0. */
+#ifndef BENCH_TELEMETRY_MOTOR_ANGLE
+#define BENCH_TELEMETRY_MOTOR_ANGLE 1
+#endif
+
 #ifndef CHASSIS_SPEED_JERK_MAX
 #define CHASSIS_SPEED_JERK_MAX 3.0f /* m/s^3 */
 #endif
@@ -434,8 +445,14 @@ typedef struct
  * 0 = 旧布局: 保持 CHASSIS_MODE_MATURE, chassis.c 直接调用 FsmRecovery_Step,
  *     故障检测/接触检测行为与改版前完全一致, 用于台架 A/B 对比。
  * 改这个宏不需要改控制代码, 交接仍走 StandupHandover -> MATURE LQR。 */
+/* 未 arm 时的台架驻车保持 (ChassisDebugParkHold)。默认关闭: 上电只保持
+ * DM 使能零力矩, 不主动输出腿长/摆角闭环, 等 B,1 后再进 Recovery。 */
+#ifndef CHASSIS_PARK_HOLD_ENABLE
+#define CHASSIS_PARK_HOLD_ENABLE 0
+#endif
+
 #ifndef CHASSIS_STANDUP_IN_RECOVERY
-#define CHASSIS_STANDUP_IN_RECOVERY 0
+#define CHASSIS_STANDUP_IN_RECOVERY 1
 #endif
 
 /* Mature 纵向新层总开关 (2026-12-10):
@@ -459,20 +476,23 @@ typedef struct
 #endif
 
 /* Mature 防劈叉环 (左右摆角差 -> 差动摆矩, 文档 13.14) */
+#ifndef MATURE_SPLIT_ENABLE
+#define MATURE_SPLIT_ENABLE 0 /* yaw 修正后劈叉根因消失; 以后需要再开 */
+#endif
 #ifndef MATURE_SPLIT_KP
-#define MATURE_SPLIT_KP 8.0f   /* N·m/rad */
+#define MATURE_SPLIT_KP 60.0f  /* N·m/rad */
 #endif
 #ifndef MATURE_SPLIT_KD
-#define MATURE_SPLIT_KD 0.5f   /* N·m/(rad/s) */
+#define MATURE_SPLIT_KD 2.0f   /* N·m/(rad/s) */
 #endif
 #ifndef MATURE_SPLIT_MAX
-#define MATURE_SPLIT_MAX 3.0f  /* N·m */
+#define MATURE_SPLIT_MAX 15.0f /* N·m */
 #endif
 
 /* 0: 台架起身; 1: 六自由度仿真中的倒地恢复候选。
  * 候选尚未通过侧倒/翻覆验证，不作为固件默认动作。 */
 #ifndef CHASSIS_RECOVERY_FALL_SEQ
-#define CHASSIS_RECOVERY_FALL_SEQ 0
+#define CHASSIS_RECOVERY_FALL_SEQ 1
 #endif
 
 /* 重心前偏补偿量 (m): 按 MJCF 实际质心 (相对轮轴 +1.6mm, 基本居中)。

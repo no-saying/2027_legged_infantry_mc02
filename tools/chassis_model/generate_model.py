@@ -159,6 +159,23 @@ def fit_poly3(x, y):
     return descending[::-1], float(error)
 
 
+def fit_poly3_robust(x, y, threshold=1.0e-3, iterations=4):
+    """poly3 拟合 + 迭代剔除装配分支离群点 (折叠段 IK 可能落到另一组膝解,
+    lb 会跳 ~7 mm)。阈值单位与 y 相同。"""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    mask = np.ones(len(x), dtype=bool)
+    for _ in range(iterations):
+        descending = np.polyfit(x[mask], y[mask], 3)
+        residual = np.polyval(descending, x) - y
+        new_mask = np.abs(residual) < threshold
+        if new_mask.sum() < 20 or np.array_equal(new_mask, mask):
+            break
+        mask = new_mask
+    error = np.max(np.abs(np.polyval(descending, x[mask]) - y[mask]))
+    return descending[::-1], float(error), int(mask.sum())
+
+
 def design2d(a, b):
     a = np.asarray(a, dtype=float)
     b = np.asarray(b, dtype=float)
@@ -169,9 +186,15 @@ def design2d(a, b):
                      a * b ** 4, b ** 5], axis=1)
 
 
-def fit_poly2d(a, b, value):
-    coeff, *_ = np.linalg.lstsq(design2d(a, b), np.asarray(value, dtype=float), rcond=None)
-    error = np.max(np.abs(design2d(a, b) @ coeff - value))
+def fit_poly2d(a, b, value, weights=None):
+    A = design2d(a, b)
+    value = np.asarray(value, dtype=float)
+    if weights is None:
+        coeff, *_ = np.linalg.lstsq(A, value, rcond=None)
+    else:
+        w = np.sqrt(np.asarray(weights, dtype=float))
+        coeff, *_ = np.linalg.lstsq(A * w[:, None], value * w, rcond=None)
+    error = np.max(np.abs(A @ coeff - value))
     return coeff, float(error)
 
 
@@ -280,14 +303,23 @@ def model_matrices(p, l_l, l_r):
     return a10, b10, u_d, a, b_u, b_x, b_offset
 
 
-def lqr_gain(a10, b10):
+def lqr_gain(a10, b10, l=0.2):
     cont = np.zeros((14, 14))
     cont[:10, :10] = a10
     cont[:10, 10:] = b10
     zoh = expm(LQR_PERIOD_S * cont)
     ad, bd = zoh[:10, :10], zoh[:10, 10:]
-    p = solve_discrete_are(ad, bd, LQR_Q, LQR_R)
-    k = np.linalg.solve(LQR_R + bd.T @ p @ bd, bd.T @ p @ ad)
+    q = LQR_Q.copy()
+    r = LQR_R.copy()
+    if l < 0.140:
+        # 短腿段单独权重: 实车短腿交付后俯仰 -8°、摆角散到 25°、单向漂.
+        # 轮矩更便宜、俯仰/摆角/位置权重加大.
+        r[0, 0] = r[1, 1] = 0.15
+        q[8, 8] = 4000.0
+        q[4, 4] = q[6, 6] = 1200.0
+        q[0, 0] = 200.0
+    p = solve_discrete_are(ad, bd, q, r)
+    k = np.linalg.solve(r + bd.T @ p @ bd, bd.T @ p @ ad)
     radius = float(np.max(np.abs(np.linalg.eigvals(ad - bd @ k))))
     return k, radius
 
@@ -306,6 +338,8 @@ def main():
     parser.add_argument('--lmin', type=float, default=0.100)
     parser.add_argument('--lmax', type=float, default=0.330)
     parser.add_argument('--grid', type=int, default=9)
+    parser.add_argument('--kin-tol', type=float, default=5.0e-4,
+                        help='运动学 2D 拟合允许的最大误差 (m/rad); 0.34 m 末端可放宽到 ~1.5e-3')
     parser.add_argument('--target-mass-kg', type=float, default=16.1,
                         help='scale MJCF masses/inertias to the measured robot total mass')
     args = parser.parse_args()
@@ -378,20 +412,27 @@ def main():
     for side in ('RIGHT', 'LEFT'):
         if len(samples[side]) < 20:
             raise RuntimeError(f'targeted sampling failed for {side}')
-    used = samples['RIGHT'] + samples['LEFT']
+    # CoM 距离 lb/lw 只应是 l 的函数。lmax 处的 ±90° 翻身极值姿态可能落到
+    # 另一组装配分支 (lb 突变 ~7 mm), 会把 poly3 全局拟合带偏; 这里限制在
+    # 正常工作摆角内取样本。运动学拟合仍使用全部样本。
+    used = [s for s in samples['RIGHT'] + samples['LEFT']
+            if abs(s['theta']) <= 1.2]
     l_used = np.array([s['l'] for s in used])
 
     kin = {}
     l_mid = 0.5 * (args.lmin + args.lmax)
     for side, key in (('RIGHT', 'right'), ('LEFT', 'left')):
         arr = samples[side]
+        # 0.33~0.34 m 是新增的末端延伸段, 采样点少且接近机构奇异; 降权,
+        # 保证 0.10~0.33 的正常工作区精度不被拉低。
+        w = [1.0 if s['l'] <= 0.330 else 0.25 for s in arr]
         kin[f'l_{key}'], kin[f'err_l_{key}'] = fit_poly2d(
             [s['front'] for s in arr], [s['rear'] for s in arr],
-            [s['l'] for s in arr])
+            [s['l'] for s in arr], w)
         kin[f'theta_{key}'], kin[f'err_theta_{key}'] = fit_poly2d(
             [s['front'] for s in arr], [s['rear'] for s in arr],
-            [s['theta'] for s in arr])
-        if kin[f'err_l_{key}'] > 5.0e-4 or kin[f'err_theta_{key}'] > 5.0e-4:
+            [s['theta'] for s in arr], w)
+        if kin[f'err_l_{key}'] > args.kin_tol or kin[f'err_theta_{key}'] > args.kin_tol:
             raise RuntimeError(
                 f'{side}: kinematic fit exceeds tolerance '
                 f'(length={kin[f"err_l_{key}"]:.3g} m, '
@@ -401,12 +442,22 @@ def main():
         kin[f'rear_nom_{key}'] = float(nominal['rear'])
         kin[f'l_nom_{key}'] = float(nominal['l'])
         kin[f'theta_nom_{key}'] = float(nominal['theta'])
+        A = design2d([s['front'] for s in arr], [s['rear'] for s in arr])
+        l_arr = np.array([s['l'] for s in arr])
+        inner = l_arr <= 0.330
+        for name in ('l', 'theta'):
+            res = np.abs(A @ kin[f'{name}_{key}']
+                         - np.array([s[name] for s in arr]))
+            print(f'{side}: kin {name} err inner={res[inner].max():.2e} '
+                  f'ext={res[~inner].max() if (~inner).any() else 0:.2e}')
         print(f'{side}: kin max err l={kin[f"err_l_{key}"]:.2e} '
               f'theta={kin[f"err_theta_{key}"]:.2e}')
 
-    poly_lb, err_lb = fit_poly3(l_used, [s['lb'] for s in used])
-    poly_lw, err_lw = fit_poly3(l_used, [s['lw'] for s in used])
-    poly_ileg, err_ileg = fit_poly3(l_used, [s['ileg'] * mass_scale for s in used])
+    poly_lb, err_lb, n_lb = fit_poly3_robust(l_used, [s['lb'] for s in used])
+    poly_lw, err_lw, n_lw = fit_poly3_robust(l_used, [s['lw'] for s in used])
+    poly_ileg, err_ileg, n_ileg = fit_poly3_robust(
+        l_used, [s['ileg'] * mass_scale for s in used])
+    print(f'poly3 used lb/lw/ileg: {n_lb}/{n_lw}/{n_ileg} of {len(used)} samples')
 
     def eval_poly(c, l):
         return c[0] + c[1] * l + c[2] * l * l + c[3] * l ** 3
@@ -443,7 +494,7 @@ def main():
             lb_l=eval_poly(poly_lb, l), lw_l=eval_poly(poly_lw, l),
             lb_r=eval_poly(poly_lb, l), lw_r=eval_poly(poly_lw, l))
         a10, b10, ud, *_ = model_matrices(params, l, l)
-        k, radius = lqr_gain(a10, b10)
+        k, radius = lqr_gain(a10, b10, l)
         gains.append(k)
         uds.append(ud)
         radii.append(radius)

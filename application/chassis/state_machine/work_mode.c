@@ -17,9 +17,21 @@ static float wrap_pi(float a)
 void WorkMode_Init(void)
 {
     chassis_work_mode.mode = CHASSIS_WORK_DEPART;
+    chassis_work_mode.last_mode = CHASSIS_WORK_DEPART;
     chassis_work_mode.request = CHASSIS_WORK_DEPART;
     chassis_work_mode.yaw_ref = 0.0f;
     chassis_work_mode.initialized = 1U;
+}
+
+void WorkMode_ResetDepart(ChassisCtx_t *ctx)
+{
+    WorkMode_Init();
+    if (ctx == 0)
+        return;
+    chassis_work_mode.yaw_ref = ctx->state.phi;
+    ctx->work_mode = CHASSIS_WORK_DEPART;
+    ctx->ref.yaw_ref = ctx->state.phi;
+    ctx->ref.yaw_rate_ref = 0.0f;
 }
 
 void WorkMode_Update(ChassisCtx_t *ctx, float offset_angle, float wz_cmd, float dt)
@@ -37,6 +49,7 @@ void WorkMode_Update(ChassisCtx_t *ctx, float offset_angle, float wz_cmd, float 
     if (w->request != w->mode &&
         (ctx->mode == CHASSIS_MODE_MATURE || ctx->mode == CHASSIS_MODE_RECOVERY))
     {
+        w->last_mode = w->mode;
         w->mode = w->request;
         w->yaw_ref = ctx->state.phi;
         ctx->ref.yaw_rate_ref = 0.0f;

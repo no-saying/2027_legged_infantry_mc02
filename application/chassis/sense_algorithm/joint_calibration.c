@@ -146,6 +146,31 @@ void JointCalibration_MotorToActive(const float e_id[4], float q_active[4])
     }
 }
 
+void JointCalibration_RawToContinuous(const float e_id[4], float q_cont[4])
+{
+    float e_motor[4];
+    int i, j;
+
+    if (e_id == 0 || q_cont == 0)
+        return;
+    e_motor[0] = e_id[1];
+    e_motor[1] = e_id[3];
+    e_motor[2] = e_id[0];
+    e_motor[3] = e_id[2];
+    for (i = 0; i < 4; i++)
+    {
+        float delta = 0.0f;
+        for (j = 0; j < 4; j++)
+            delta += A[i][j] * (e_motor[j] - e_ref_motor[j]);
+        q_cont[i] = q_ref_active[i] + delta;
+        /* 后关节 (rocker, active 序号 1/3) 是形状坐标, 必须落在拟合域
+         * [q_dom_lo, q_dom_hi] 内; 只对它做 ±2π 选支, 前关节 (0/2) 保持
+         * 连续不折, 翻身才能连续多圈。 */
+        if (i == 1 || i == 3)
+            q_cont[i] = wrap_to_fit_domain(q_cont[i], q_dom_lo[i], q_dom_hi[i]);
+    }
+}
+
 void JointCalibration_ActiveToMotor(const float q_active[4], float e_id[4])
 {
     float e_motor[4];

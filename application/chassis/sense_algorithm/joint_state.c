@@ -74,8 +74,12 @@ int JointState_UpdateRotary(const float e_id[4], const float e_rate_id[4],
         tracker->invalid = 1U;
         return -1;
     }
-    JointCalibration_MotorToActive(e_id, wrapped);
-    if (JointRotationTracker_Update(tracker, wrapped, fresh, 0.10f, q) != 0)
+    JointCalibration_RawToContinuous(e_id, wrapped);
+    /* 单步限幅从 0.10 放宽到 0.35 rad: 真实运动在 1 kHz 下每拍 <0.05 rad;
+     * DM 16-bit 位置在 ±12.5rad 回绕时, 25 rad ≈ 8π 的失配会表现成 ~0.133
+     * rad 的假跳变, 0.10 的门限会把它判成 tracker 失效 -> 恢复硬停。
+     * 0.35 仍能挡住真实的丢帧/回绕错误。 */
+    if (JointRotationTracker_Update(tracker, wrapped, fresh, 0.35f, q) != 0)
         return -1;
     for (i = 0; i < 4; ++i) out->q_active[i] = q[i];
     JointCalibration_MotorToActiveRate(e_rate_id, out->q_rate_active);

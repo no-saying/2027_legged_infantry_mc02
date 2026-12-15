@@ -14,7 +14,7 @@ import weakref
 from balance_host import State, Reference, Pair, Quad, load_balance
 from output_host import load_output
 
-MODES = dict(dead=0, mature=2, recovery=3, flight=5, step=6)
+MODES = dict(dead=0, mature=2, recovery=3, jump=4, flight=5, step=6)
 WORK_MODES = dict(depart=0, follow=1, gyro=2)
 
 
@@ -24,11 +24,14 @@ class Result(ct.Structure):
                 ('recovery_time', ct.c_float), ('feedback_authority', ct.c_float),
                 ('handover_alpha', ct.c_float)] + [
         (name, ct.c_uint32) for name in ('mode', 'recovery_phase', 'recovery_t0',
-                                       'armed_mask', 'output_valid', 'hard_stop', 'overtime')]
+                                       'armed_mask', 'output_valid', 'hard_stop', 'overtime')] + [
+        ('joint_tau', ct.c_float*4), ('joint_tau_valid', ct.c_int),
+        ('exit_bits', ct.c_uint32)]
 
 
 @lru_cache(maxsize=None)
-def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fall_seq=False):
+def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fall_seq=False,
+             recovery_length=None):
     root = Path(__file__).resolve().parents[2]
     chassis = root/'application/chassis'
     output = load_output()
@@ -38,13 +41,17 @@ def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fa
     balance_directory = Path(balance._name).parent
     library = directory/'fsm.so'
     command = ['cc', '-std=c99', '-Wall', '-Wextra', '-shared', '-fPIC', '-O2',
-               '-DCHASSIS_MATURE_ADVANCED_ENABLE=1', '-DCHASSIS_STANDUP_IN_RECOVERY=1',
-               '-DCHASSIS_FSM_SPECIAL_ACTIONS=1', '-DSTANDUP_SWING_ONLY=0']
-    if fall_seq:
-        # These roll gains are simulation candidates, not hardware defaults.
-        command += ['-DCHASSIS_RECOVERY_FALL_SEQ=1', '-DMATURE_ROLL_KP=0.04f',
-                    '-DMATURE_ROLL_KI=0.003f', '-DMATURE_ROLL_KD=0.004f',
-                    '-DMATURE_ROLL_MAX=0.025f']
+               '-DHOST_SIM=1',
+               '-DCHASSIS_STANDUP_IN_RECOVERY=1', '-DSTANDUP_SWING_ONLY=0',
+               '-DCHASSIS_RECOVERY_FALL_SEQ='+str(int(fall_seq))]
+    if recovery_length is not None:
+        if not .1 <= recovery_length <= .33:
+            raise ValueError('recovery handover length must be in [.1, .33] m')
+        command += ['-DRECOVERY_HANDOVER_LENGTH_M=%0.6ff' % recovery_length]
+    if not fall_seq:
+        # Tracking tests explicitly exercise the optional advanced features.
+        # Ground recovery instead uses the current firmware defaults.
+        command += ['-DCHASSIS_MATURE_ADVANCED_ENABLE=1', '-DCHASSIS_FSM_SPECIAL_ACTIONS=1']
     for path in (balance_directory, output_directory, chassis, chassis/'balance_task', chassis/'model',
                  chassis/'sense_algorithm', chassis/'state_machine', root/'modules/algorithm'):
         command += ['-I', str(path)]
@@ -52,13 +59,24 @@ def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fa
     sources += sorted((chassis/'state_machine').glob('*.c'))
     sources += [chassis/'balance_task'/name for name in
                 ('swing_feedforward.c', 'anti_flip.c', 'standup_handover.c')]
-    sources += [chassis/'sense_algorithm/fault_detect.c']
+    sources += [chassis/'sense_algorithm'/name for name in
+                ('fault_detect.c','chassis_estimator.c','speed_kf.c',
+                 'slip_observer.c','wheel_odometry.c','support_force.c')]
     subprocess.run(command + [str(p) for p in sources] + [output._name, balance._name,
         '-Wl,-rpath,'+str(output_directory), '-Wl,-rpath,'+str(balance_directory),
         '-lm', '-o', str(library)], check=True)
     lib = ct.CDLL(str(library))
+    lib.HostFsmRecoveryHandoverLength.restype = ct.c_float
+    lib.HostFsmFallStopReason.argtypes = [ct.c_void_p]
+    lib.HostFsmFallStopReason.restype = ct.c_int
     lib.HostFsmResultSize.restype = ct.c_size_t
     lib.HostFsmBalanceDebug.argtypes = [ct.c_void_p,ct.POINTER(ct.c_float),ct.POINTER(ct.c_float),ct.POINTER(ct.c_float),ct.POINTER(ct.c_float)]
+    lib.HostFsmMotionDebug.argtypes = [ct.c_void_p,ct.POINTER(ct.c_float)]
+    lib.HostFsmSeedMotionHistory.argtypes = [ct.c_void_p]
+    lib.HostFsmMatureDebug.argtypes = [ct.c_void_p,ct.POINTER(ct.c_float)]
+    lib.HostFsmPrepareReturn.argtypes = [ct.c_void_p,ct.c_int,ct.c_float]
+    lib.HostFsmMatureEvents.argtypes = [ct.c_void_p,ct.c_int,ct.c_int,ct.c_int]
+    lib.HostFsmPositionReference.argtypes = [ct.c_void_p,ct.c_float]
     assert lib.HostFsmResultSize() == ct.sizeof(Result)
     lib.HostFsmCreate.argtypes = [ct.c_int]
     lib.HostFsmCreate.restype = ct.c_void_p
@@ -69,6 +87,7 @@ def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fa
     lib.HostFsmSupport.argtypes = [ct.c_void_p, Pair]
     lib.HostFsmAttitude.argtypes = [ct.c_void_p,ct.c_float*7,Pair]
     lib.HostFsmTiltValid.argtypes = [ct.c_void_p,ct.c_int]
+    lib.HostFsmUp.argtypes = [ct.c_void_p,ct.c_float*3]
     lib.HostFsmUseFaultDetect.argtypes = [ct.c_void_p,ct.c_int]
     lib.HostFsmEvents.argtypes = [ct.c_void_p] + [ct.c_int]*6
     lib.HostFsmStep.argtypes = [ct.c_void_p, ct.c_float, ct.c_float, ct.c_int,
@@ -77,18 +96,24 @@ def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fa
 
 
 class FirmwareFsm:
+    def up(self, up):
+        self.lib.HostFsmUp(self.pointer, (ct.c_float*3)(*up))
+
     def use_fault_detect(self, enabled=True):
         self.lib.HostFsmUseFaultDetect(self.pointer, enabled)
 
     def attitude(self, roll, gyro, accel, wheel):
         self.lib.HostFsmAttitude(self.pointer,(ct.c_float*7)(roll,*gyro,*accel),Pair(*wheel))
 
-    def __init__(self, mode='mature', gain_table=None, position_error_limit=None, fall_seq=False):
+    def __init__(self, mode='mature', gain_table=None, position_error_limit=None, fall_seq=False,
+                 recovery_length=None):
         table = Path(gain_table).resolve() if gain_table is not None else None
         self.lib = load_fsm(str(table/'lqr_ident_table.c') if table else None,
                             str(table/'lqr_ident_table.h') if table else None,
-                            position_error_limit, fall_seq)
+                            position_error_limit, fall_seq, recovery_length)
+        self.recovery_handover_length = float(self.lib.HostFsmRecoveryHandoverLength())
         self.pointer = self.lib.HostFsmCreate(MODES[mode])
+        self.mode = MODES[mode]
         if not self.pointer:
             raise MemoryError('cannot allocate host FSM')
         self._finalizer = weakref.finalize(self, self.lib.HostFsmDestroy, self.pointer)
@@ -116,4 +141,5 @@ class FirmwareFsm:
         result = Result()
         self.lib.HostFsmStep(self.pointer, speed, yaw_rate, WORK_MODES[work_mode],
                             enabled, dt, ct.byref(result))
+        self.mode = result.mode
         return result

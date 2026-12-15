@@ -95,14 +95,20 @@ def build_xml(floor_z, bench_height=None, xml_path='/tmp/bal_scene.xml',
     # and leg envelope when the chassis falls.
     # Wheel STL convex hulls have an off-axis contact edge (one CAD wheel
     # touches ~39 mm away from the axle). Keep the visual mesh, but use a
-    # cylinder fitted to measured CAD radius=73.5 mm and width=57 mm. Its
-    # local z axis follows the wheel hinge's local z axis, which is world X.
-    wheel_colliders=(('wheel_R','mesh_3'),('wheel_L','mesh_10'))
-    for body_name,mesh_name in wheel_colliders:
+    # cylinder fitted to CAD radius=73.5 mm with half-height=14.25 mm (width halved),
+    # centered on each wheel mesh's actual lateral envelope. Its local z follows
+    # the wheel hinge local z axis, which is world X.
+    # Wheel STL meshes are offset slightly outboard of the wheel hinge origin
+    # (R center +5.45 mm along wheel local +z, L center -10.45 mm). Keep the
+    # collision cylinder centered on the actual tire envelope; otherwise it
+    # extends 5-10 mm too far inward toward the chassis.
+    wheel_colliders=(('wheel_R','mesh_3',0.00545),('wheel_L','mesh_10',-0.01045))
+    for body_name,mesh_name,zoffset in wheel_colliders:
         pattern=rf'(<body name="{re.escape(body_name)}"[^>]*>)(.*?)(<geom type="mesh" mesh="{mesh_name}"[^>]*?)(\s*/>)'
-        replacement=(rf'\1\n            <geom type="cylinder" size="0.0735 0.0285" '
-                     rf'contype="1" conaffinity="1" friction="1 0.01 0.001" '
-                     rf'solref="0.003 1" solimp="0.95 0.99 0.001" />\2'
+        replacement=(rf'\1\n            <geom type="cylinder" size="0.0735 0.01425" '
+                     rf'contype="1" conaffinity="1" friction="0.7 0.01 0.001" '
+                     rf'solref="0.003 1" solimp="0.95 0.99 0.001" '
+                     rf'pos="0 0 {zoffset:.5f}" />\2'
                      rf'\3 contype="0" conaffinity="0"\4')
         t,nmatch=re.subn(pattern,replacement,t,count=1,flags=re.S)
         if nmatch != 1:
@@ -115,9 +121,9 @@ def build_xml(floor_z, bench_height=None, xml_path='/tmp/bal_scene.xml',
         # Narrower in X (0.110 m < leg inner clearance 0.1677 m) than leg tracks,
         # wider than base_link bottom (0.096 m); no interference with leg sweep.
         bench_xml=(f'\n    <geom name="bench" type="box" size="0.110 0.140 {0.5*bench_height:.6f}" '
-                   f'pos="0 0 {bench_z:.6f}" friction="1 0.01 0.001" contype="1" conaffinity="1" '
+                   f'pos="0 0 {bench_z:.6f}" friction="0.7 0.01 0.001" contype="1" conaffinity="1" '
                    f'solref="0.003 1" solimp="0.95 0.99 0.001" rgba="0.4 0.5 0.6 0.6" />')
-    t=t.replace('<worldbody>',f'<worldbody>{bench_xml}\n    <geom name="floor" type="plane" size="10 10 0.1" pos="0 0 {floor_z:.6f}" friction="1 0.01 0.001" contype="1" conaffinity="1" solref="0.003 1" solimp="0.95 0.99 0.001" />',1)
+    t=t.replace('<worldbody>',f'<worldbody>{bench_xml}\n    <geom name="floor" type="plane" size="10 10 0.1" pos="0 0 {floor_z:.6f}" friction="0.7 0.01 0.001" contype="1" conaffinity="1" solref="0.003 1" solimp="0.95 0.99 0.001" />',1)
     # CAD link meshes overlap at joints by design. Exclude base/link and
     # same-leg self pairs while retaining collisions of every link with the
     # floor and collisions between the left/right mechanisms.

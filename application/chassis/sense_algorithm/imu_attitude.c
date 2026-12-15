@@ -65,12 +65,15 @@ int IMUAttitude_Update(IMUState_t *out)
     {
         const float *q = INS_GetQuaternion();
         float norm = q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3];
-        float gx = 2.0f*(q[1]*q[3]-q[0]*q[2]);
-        float gy = 2.0f*(q[0]*q[1]+q[2]*q[3]);
-        float gz = q[0]*q[0]-q[1]*q[1]-q[2]*q[2]+q[3]*q[3];
-        out->tilt_valid = isfinite(norm) && norm > 0.5f && norm < 1.5f &&
-            isfinite(gx) && isfinite(gy) && isfinite(gz) &&
-            gx*gx+gz*gz > 0.01f*norm*norm && gy*gy+gz*gz > 0.01f*norm*norm;
+        float inv = (isfinite(norm) && norm > 1e-6f) ? 1.0f / sqrtf(norm) : 0.0f;
+        float q0 = q[0]*inv, q1 = q[1]*inv, q2 = q[2]*inv, q3 = q[3]*inv;
+        float gx = 2.0f*(q1*q3-q0*q2);
+        float gy = 2.0f*(q0*q1+q2*q3);
+        float gz = q0*q0-q1*q1-q2*q2+q3*q3;
+        out->q[0] = q0; out->q[1] = q1; out->q[2] = q2; out->q[3] = q3;
+        out->up_b[0] = gx; out->up_b[1] = gy; out->up_b[2] = gz;
+        out->tilt_valid = (inv > 0.0f) && isfinite(gx) && isfinite(gy) && isfinite(gz) &&
+            gx*gx+gz*gz > 0.01f && gy*gy+gz*gz > 0.01f;
     }
 
     for (i = 0; i < 3; i++)

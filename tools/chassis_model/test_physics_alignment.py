@@ -1,6 +1,7 @@
 """Geometry/virtual-work checks across CAD, calibration and real firmware C."""
 import ctypes as ct
 from pathlib import Path
+import re
 import unittest
 from unittest.mock import patch
 
@@ -215,14 +216,17 @@ class AlignmentTests(unittest.TestCase):
     def test_motor_clamp_and_joint_protection_execute(self):
         q, qd = active_state(sim.m, pose())
         result = self.output.command(q, qd, [400., 400.], [0., 0., -20., -20.])
-        self.assertLessEqual(float(np.max(np.abs(result['motor']))), 40.)
-        self.assertAlmostEqual(float(np.max(np.abs(result['motor']))), 40.)
+        self.assertLessEqual(float(np.max(np.abs(result['motor']))), 30.)
+        self.assertAlmostEqual(float(np.max(np.abs(result['motor']))), 30.)
         back = Quad()
         self.lib.JointCalibration_MotorToActiveForce(Quad(*result['motor']), back)
         np.testing.assert_array_equal(back, result['active'])
+        # 2026-12-14: 静态关节角域保护已移除 (91mm 折叠姿态需要腿部输出),
+        # 只保留动态过死点判据和 30 N·m 关节/摆矩余量限制。
         badq = q.copy(); badq[0] = 3.83288538 + 3.01
         protected = self.output.command(badq, qd, [80., 80.], [0., 0., 1., 1.])
-        np.testing.assert_array_equal(protected['active'][:2], [0., 0.])
+        self.assertTrue(np.all(np.isfinite(protected['active'])))
+        self.assertLessEqual(float(np.max(np.abs(protected['motor']))), 30.)
         disabled = self.output.command(q, qd, [80., 80.], [1., 1., 1., 1.], enable=False)
         np.testing.assert_array_equal(disabled['active'], np.zeros(4))
 
@@ -231,12 +235,14 @@ class AlignmentTests(unittest.TestCase):
         q = q.copy(); q[0] += 2*np.pi
         balance = self.output.command(q, qd, [0., 0.], [0.,0.,0.,2.])
         rotary = self.output.command(q, qd, [0., 0.], [0.,0.,0.,2.], rotary=True)
-        np.testing.assert_array_equal(balance['active'][:2], [0.,0.])
+        self.assertTrue(np.all(np.isfinite(balance['active'])))
+        self.assertLessEqual(float(np.max(np.abs(balance['motor']))), 30.)
         self.assertGreater(abs(rotary['active'][0]), 1.)
-        self.assertLessEqual(float(np.max(np.abs(rotary['motor']))), 40.)
-        q[1] = .5  # shape joint remains guarded even during turnover
+        self.assertLessEqual(float(np.max(np.abs(rotary['motor']))), 30.)
+        q[1] = .5  # rotary mapping remains finite and clamped at extreme shape angle
         blocked = self.output.command(q, qd, [0.,0.], [0.,0.,0.,2.], rotary=True)
-        np.testing.assert_array_equal(blocked['active'][:2], [0.,0.])
+        self.assertTrue(np.all(np.isfinite(blocked['active'])))
+        self.assertLessEqual(float(np.max(np.abs(blocked['motor']))), 30.)
 
     def test_rotary_sensor_chain_through_calibration_and_two_turns(self):
         q, qd = active_state(sim.m, pose(.19))
@@ -297,6 +303,12 @@ class AlignmentTests(unittest.TestCase):
             integral_enabled=False,speed_err_limit=speed_err_limit,
             speed_ref=speed_ref)
         grid,gains,trim,_,_=sim.load_firmware_lqr_table()
+        # 固件对速度误差列有运行时缩放 (手感), Python 对照同样乘上。
+        source=Path(__file__).resolve().parents[2]/'application/chassis/balance_task/balance_control.c'
+        scale=float(re.search(r'#define\s+LQR_SPEED_GAIN_SCALE\s+([0-9.]+)f',
+                              source.read_text()).group(1))
+        gains=gains.copy()
+        gains[:,:,1]*=scale
         actual=sim.bench_lqr_command(gains,trim,grid,st,position_ref,
             pitch_ref,swing_ref,dict(on=False,hold=0,isd=0.,ithb=0.),
             apply_soft_limit=False,integral_enabled=False,

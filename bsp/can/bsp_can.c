@@ -232,13 +232,16 @@ uint8_t CANTransmit(CANInstance *_instance, float timeout)
     static uint32_t busy_count;
     static volatile float wait_time __attribute__((unused)); // for cancel warning
     float dwt_start = DWT_GetTimeline_ms();
+    uint32_t tick_start = HAL_GetTick();
 #ifdef FDCAN
     while(HAL_FDCAN_GetTxFifoFreeLevel(_instance->can_handle)==0)
 #else
     while (HAL_CAN_GetTxMailboxesFreeLevel(_instance->can_handle) == 0) // 等待邮箱空闲
 #endif
     {
-        if (DWT_GetTimeline_ms() - dwt_start > timeout) // 超时
+        /* DWT 时间线可能被调试器冻死, 用 HAL tick 兜底, 避免死等饿死调度器 */
+        if (DWT_GetTimeline_ms() - dwt_start > timeout ||
+            (uint32_t)(HAL_GetTick() - tick_start) > (uint32_t)(timeout + 1.0f))
         {
             LOGWARNING("[bsp_can] CAN MAILbox full! failed to add msg to mailbox. Cnt [%d]", busy_count);
             busy_count++;

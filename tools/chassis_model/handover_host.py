@@ -46,6 +46,7 @@ def load_handover(duration_s=None, rise_mps=None, torque_duration_s=None):
                     *options, str(src), '-o', str(library), '-lm'], check=True)
     lib = ct.CDLL(str(library))
     lib.StandupHandover_Reset.argtypes = [ct.POINTER(Handover)]
+    lib.StandupHandover_SetHeightTarget.argtypes = [ct.POINTER(Handover), ct.c_float]
     lib.StandupHandover_Observe.argtypes = [ct.POINTER(Handover), ct.POINTER(Observation),
                                          ct.c_float, ct.c_float]
     lib.StandupHandover_Ready.argtypes = [ct.POINTER(Handover), ct.POINTER(Observation)]

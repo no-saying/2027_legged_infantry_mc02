@@ -3,10 +3,18 @@
  * @brief 十维 LQR 实现
  */
 #include "balance_control.h"
+
+#ifndef LQR_LEG_TORQUE_MAX
+#define LQR_LEG_TORQUE_MAX 12.0f   /* 虚拟摆矩硬限: 与关节 30 N·m/腿长余量匹配 */
+#endif
 #include "leg_kinematics.h"
 #include "lqr_ident_table.h"
 #include <math.h>
 #include <string.h>
+
+#ifndef LQR_WHEEL_TORQUE_MAX
+#define LQR_WHEEL_TORQUE_MAX 3.0f
+#endif
 
 /* 1ms 表及行缩放，配平和候选状态记录在 lqr_ident_table.h。 */
 #ifndef LQR_GAIN_SCALE_WHEEL
@@ -78,6 +86,13 @@
 #define LQR_LEG_ROW_SCALE 1.0f
 #endif
 
+/* 速度误差列 (状态 1) 的整体缩放: 调"到达目标速度的时间"。
+ * 1.0 = 辨识表原值 (2026-12-15 从 1.3 回调, 避免速度项额外放大造成超调);
+ * 腿行同放会让摆腿加速更猛, 但摆角/俯仰超调跟着变大。 */
+#ifndef LQR_SPEED_GAIN_SCALE
+#define LQR_SPEED_GAIN_SCALE 1.0f
+#endif
+
 /* 虚拟腿矩输出符号: 与论文式 (26) 一致, Tbl>0 -> θ 增大 (腿后摆)。
  * 链: M>0 -> Jᵀ(∂θ/∂q=+1) -> τ_active>0 -> Aᵀ -> τ_motor>0 -> DM(逆时针为正)
  *     -> 主动角增大 -> θ 增大。整条链无反号, 不用再乘 -1。
@@ -117,7 +132,10 @@ void BalanceControl_Init(BalanceControl_t *bc)
     if (bc != 0)
         memset(bc, 0, sizeof(*bc));
     if (bc != 0)
+    {
         bc->speed_err_limit = 1.0f; /* 默认不额外钳位; 交接期由调用方收紧 */
+        bc->wheel_limit = LQR_WHEEL_TORQUE_MAX;
+    }
 }
 
 void BalanceControl_SetIntegralEnabled(BalanceControl_t *bc, uint8_t enabled)
@@ -196,8 +214,10 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
         float tw = -(SIMPLE_KP_PITCH * thb + SIMPLE_KD_PITCH * thbd
                      + SIMPLE_KV * state->s_dot + SIMPLE_KP_POS * ep);
         bc->u[0] = bc->u[1] = tw;
-        if (tw > 3.0f) tw = 3.0f;
-        if (tw < -3.0f) tw = -3.0f;
+        {
+            float wl = (bc->wheel_limit > 0.1f) ? bc->wheel_limit : LQR_WHEEL_TORQUE_MAX;
+            tw = clampf(tw, -wl, wl);
+        }
         out->wheel_torque[0] = tw;
         out->wheel_torque[1] = tw;
         for (i = 0; i < CHASSIS_LEG_NUM; i++)
@@ -206,8 +226,7 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
             float thwd = state->theta_l_dot[i] - thbd;
             float m = -(SIMPLE_KP_SWING * thw + SIMPLE_KD_SWING * thwd);
             bc->u[i + 2] = m;
-            if (m > 12.0f) m = 12.0f;
-            if (m < -12.0f) m = -12.0f;
+            m = clampf(m, -LQR_LEG_TORQUE_MAX, LQR_LEG_TORQUE_MAX);
             out->leg_torque[i] = m;
         }
     }
@@ -270,7 +289,7 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
         {
             float s = (r < 2) ? LQR_GAIN_SCALE_WHEEL : LQR_GAIN_SCALE_LEG;
             for (c = 0; c < 10; c++)
-                bc->K[r][c] *= s;
+                bc->K[r][c] *= (c == 1) ? s * LQR_SPEED_GAIN_SCALE : s;
         }
     }
 
@@ -293,6 +312,9 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
 
     xr[0] = -ref->position_ref;
     xr[1] = -ref->speed_ref;
+    /* x[2] 已按内部基底取 -phi, 参考必须同样取 -yaw_ref, 否则
+     * 交接/恢复时刻（施工参考=实测 phi）误差变成 -phi-yaw_ref=-2phi,
+     * 轮子差动会把车甩转半圈。xr[3] 的 yaw_rate 列本身符号为正。 */
     xr[2] = -ref->yaw_ref;
     xr[3] = ref->yaw_rate_ref;
     xr[4] = ref->leg_swing[0];
@@ -397,9 +419,9 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
             float next_thb = clampf(bc->i_thb + eth * LQR_INT_DT,
                                    -LQR_INT_LIMIT_THB, LQR_INT_LIMIT_THB);
             bc->i_sd = integral_candidate(bc->i_sd, next_sd, LQR_INT_GAIN_SD,
-                1.0f, feedback[0], feedback[1], 3.0f);
+                1.0f, feedback[0], feedback[1], LQR_WHEEL_TORQUE_MAX);
             bc->i_thb = integral_candidate(bc->i_thb, next_thb, LQR_INT_GAIN_THB,
-                LQR_LEG_MOMENT_SIGN, feedback[2], feedback[3], 12.0f);
+                LQR_LEG_MOMENT_SIGN, feedback[2], feedback[3], LQR_LEG_TORQUE_MAX);
         }
     }
 
@@ -419,16 +441,20 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
         }
     }
 
-    /* 输出限幅: 轮 ±3 N·m, 虚拟腿摆矩 ±12 N·m。
+    /* 输出限幅: 轮 ±3 N·m, 虚拟腿摆矩 ±12 N·m (OutputMap 关节限幅 30 N·m,
+     * 并给腿长环预留 3 N·m 关节力矩余量, 防止承重/长腿时被摆矩抢限幅)。
      * 轮矩上限收到 3 N·m: 6 N·m 接近 M3508 峰值, 实测有减速箱被顶伤/卡死;
      * 平衡与制动所需轮矩由完整反馈计算，达到上限时仍按此限幅执行。
      * 注意: 轮矩不取反。辨识 apply_ctrl 与 sim_balance.py 都是 u[0] -> 左轮、
      * u[1] -> 右轮 直连(物理镜像由 output_map 的 WHEEL_DIR_SIGN 处理), 且
      * 仿真闭环验证平衡。之前误加 -u 取反, 导致前倾轮子反向、正反馈跑飞, 已回退。 */
-    out->wheel_torque[0] = clampf(bc->u[0], -3.0f, 3.0f);
-    out->wheel_torque[1] = clampf(bc->u[1], -3.0f, 3.0f);
-    out->leg_torque[0] = clampf(bc->u[2], -12.0f, 12.0f);
-    out->leg_torque[1] = clampf(bc->u[3], -12.0f, 12.0f);
+    {
+        float wl = (bc->wheel_limit > 0.1f) ? bc->wheel_limit : LQR_WHEEL_TORQUE_MAX;
+        out->wheel_torque[0] = clampf(bc->u[0], -wl, wl);
+        out->wheel_torque[1] = clampf(bc->u[1], -wl, wl);
+    }
+    out->leg_torque[0] = clampf(bc->u[2], -LQR_LEG_TORQUE_MAX, LQR_LEG_TORQUE_MAX);
+    out->leg_torque[1] = clampf(bc->u[3], -LQR_LEG_TORQUE_MAX, LQR_LEG_TORQUE_MAX);
 
     bc->valid = 1U;
     return 0;

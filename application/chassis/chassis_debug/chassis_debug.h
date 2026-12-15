@@ -62,6 +62,29 @@ extern ChassisBenchCmd_t chassis_bench;
  * 只有确认车体站在轮子上、腿在承重时才置 1。默认 0(安全)。 */
 extern volatile float chassis_gravity_ff_scale;
 
+/* 台架电机角 PD 保持 (固件 1 kHz): P,<电机 0..3=ID1..ID4>,<kp>,<kd>,<ms>,<latch>.
+ * latch=1 时锁存当前电机角为参考; 之后重复发送 latch=0 只续期不重锁.
+ * 可选尾字段 target,torque_limit,release_target,release_rate 启用限矩及超时
+ * 慢速回程 (rad, N·m, rad, rad/s). 回程到位后继续保持, 急停始终优先. */
+#define CHASSIS_HOLD_MAGIC 0x484F4C44u
+typedef struct
+{
+    uint32_t magic;
+    uint32_t seq;
+    uint8_t id;
+    uint8_t latch;
+    float kp;
+    float kd;
+    uint32_t timeout_ms;
+    float target;       /* 目标电机角 (rad) */
+    uint8_t has_target; /* 1=用 target, 0=latch 当前角 */
+    float torque_limit; /* <=0 或 >30 使用 30 N·m 上限 */
+    float release_target; /* 超时后缓慢返回的电机角 (rad) */
+    float release_rate;   /* 超时回程速度 (rad/s), 到位后继续 PD 保持 */
+    uint8_t has_release_target;
+} ChassisHoldCmd_t;
+extern ChassisHoldCmd_t chassis_hold[4];  /* 每个电机一个独立保持通道 */
+
 /* ---- 台架 LQR 方向测试 ----
  * USB 命令 L,<pitch参考deg>,<摆角参考deg>,<ms>
  * 不依赖 FSM/MATURE, 直接用当前状态算 LQR 并小幅输出, 用于验证方向。 */

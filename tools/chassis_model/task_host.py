@@ -42,6 +42,7 @@ def _hostify(block):
             ('leg_ctrl->', 'chassis.leg_ctrl.'),
             ('balance->', 'chassis.balance.'),
             ('virtual_input->', 'chassis.virtual_input.'),
+            ('m->io.handover', 'handover'),
             ('&handover', '&standup_handover'),
             ('handover->', 'standup_handover.'),
             ('observation->', 'handover_observation.'),
@@ -76,7 +77,7 @@ def write_task_adapter(directory, chassis_dir):
     # LQR 平衡步在 state_machine/fsm_mature.c (2026-12-10 从 chassis.c 移入)
     mature = (chassis_dir / 'state_machine' / 'fsm_mature.c').read_text()
     guard = (chassis_dir / 'chassis_guard.c').read_text()
-    references = _between(mature, '    /* 平衡位置: 完整 LQR,',
+    references = _between(mature, '    /* Init 已按来路设置新原点及 Return 的位置差。',
                           '    /* 参考生成结束 */')
     gate_end = '    ctx->ref.position_ref = m->s_ref;'
     gate, posture = references.split(gate_end)
@@ -89,12 +90,29 @@ def write_task_adapter(directory, chassis_dir):
         mature, '        const float max_step = LEG_RAISE_RATE * dt;',
         '        /* 缓交阶段 (alpha<1) 与完整 LQR 的高度参考相同, 无需切换 */'))
     raise_rate = re.search(r'#define\s+LEG_RAISE_RATE\s+(\S+)', params).group(1)
+    pitch_ref_rate = re.search(r'#define\s+MATURE_PITCH_REF_RATE\s+(\S+)', mature).group(1)
+    handover_pitch_ref_rate = re.search(
+        r'#define\s+MATURE_HANDOVER_PITCH_REF_RATE\s+(\S+)', mature)
+    handover_pitch_ref_rate = (handover_pitch_ref_rate.group(1) if handover_pitch_ref_rate
+                               else pitch_ref_rate)
+    swing_ref_rate = re.search(r'#define\s+MATURE_SWING_REF_RATE\s+(\S+)', mature).group(1)
+    cb = re.search(r'#define\s+CROSS_BANK_PITCH_BIAS_RAD\s+([^\r\n]+)',
+                   (chassis_dir/'sense_algorithm/cross_bank.h').read_text())
+    cross_bank_bias = cb.group(1).strip() if cb else '0.0f'
     recovery = _hostify(_between(guard, '    {\n        int bad = 0;',
                                  '    /* 判据结束 */'))
     speed_marker = '    balance->speed_err_limit ='
     if mature.count(speed_marker) != 1:
         raise ValueError('fsm_mature.c speed limit marker changed; review the adapter')
-    speed_expression = _hostify(mature.split(speed_marker, 1)[1].split(';', 1)[0])
+    after = mature.split(speed_marker, 1)[1]
+    if after.lstrip().startswith('#if'):
+        # 条件编译块: 取到匹配的 #endif, 否则会把 #if 带进函数体却不闭合
+        idx = after.find('#endif')
+        if idx < 0:
+            raise ValueError('fsm_mature.c speed limit #if without #endif')
+        speed_expression = _hostify(after[:idx + len('#endif')])
+    else:
+        speed_expression = _hostify(after.split(';', 1)[0])
     adapter = r'''
 #include "balance_control.h"
 #include "standup_handover.h"
@@ -140,6 +158,12 @@ void HostTask_Destroy(void *task) { free(task); }
 #define LQR_STATIC_SWING_BIAS %s
 #define LQR_SPEED_LEAN_GAIN %s
 #define LQR_SPEED_LEAN_MAX %s
+#ifndef GROUND_HANDOVER_SPEED_ERROR_MAX
+#define GROUND_HANDOVER_SPEED_ERROR_MAX 0.6f
+#endif
+/*PITCHRATE*/
+/*SWINGRATE*/
+/*CROSSBANK*/
 /*TRIMKI*/
 /*PITCHBIAS*/
 
@@ -161,6 +185,7 @@ void HostTask_Observe(HostTask *task, const ChassisState_t *state,
 void HostTask_References(HostTask *task, const StandupHandover *handover,
                          float dt, uint8_t latch_once, float speed_ref, ChassisRef_t *out) {
     int i;
+    (void)handover;   /* 交接参数已并入共享状态，保留形参以维持 ABI */
     chassis.ctx.ref.speed_ref = speed_ref;
     float leg_len[2] = {chassis.estimator.joints.leg[0].length,
                         chassis.estimator.joints.leg[1].length};
@@ -178,7 +203,9 @@ void HostTask_References(HostTask *task, const StandupHandover *handover,
 }
 
 float HostTask_SpeedLimit(HostTask *task, const StandupHandover *handover) {
-    return /*SPEED_EXPRESSION*/;
+    return
+/*SPEED_EXPRESSION*/
+    ;
 }
 
 void HostTask_Limit(HostTask *task, const StandupHandover *handover,
@@ -218,6 +245,11 @@ void HostTask_Debug(HostTask *task, float out[4]) {
     adapter = adapter.replace('/*TRIMKI*/', '#define LQR_TRIM_KI ' + trim_ki)
     adapter = adapter.replace('/*PITCHBIAS*/', '#define LQR_STATIC_PITCH_BIAS ' + pitch_bias)
     adapter = adapter.replace('/*LENGTH_REFS*/', length_refs.replace('LEG_RAISE_RATE', raise_rate))
+    adapter = adapter.replace('/*PITCHRATE*/',
+        '#define MATURE_PITCH_REF_RATE ' + pitch_ref_rate + '\n'
+        '#define MATURE_HANDOVER_PITCH_REF_RATE ' + handover_pitch_ref_rate)
+    adapter = adapter.replace('/*SWINGRATE*/', '#define MATURE_SWING_REF_RATE ' + swing_ref_rate)
+    adapter = adapter.replace('/*CROSSBANK*/', '#define CROSS_BANK_PITCH_BIAS_RAD ' + cross_bank_bias)
     adapter = adapter.replace('/*SPEED_EXPRESSION*/', speed_expression)
     # 2026-12-09: 固件已去掉 BalancePitchTorqueLimit (它把刹车方向限到 0.5
     # N·m, 车减不了速). 适配器不再注入这个函数, 否则 -Werror=unused-function.

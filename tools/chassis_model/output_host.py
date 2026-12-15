@@ -111,7 +111,8 @@ static void joints_at_mode(const float q[4], const float qd[4], JointState_t *j,
 static void joints_at(const float q[4], const float qd[4], JointState_t *j) {
     joints_at_mode(q, qd, j, 0);
 }
-static int host_output(const float q[4], const float qd[4], const float f[2],
+static int host_output_ex(const float q[4], const float qd[4], const float f[2],
+               const float gas_force[2], const float gas_moment[2],
                const float u[4], unsigned char enable, float active[4],
                float motor[4], float wheel[2], int rotary) {
     JointState_t j;
@@ -121,6 +122,12 @@ static int host_output(const float q[4], const float qd[4], const float f[2],
     DMMotorInstance d[4]={0}, *dp[4]={&d[0],&d[1],&d[2],&d[3]};
     joints_at_mode(q,qd,&j,rotary);
     l.force[0]=f[0]; l.force[1]=f[1];
+    if (gas_force) {
+        l.gas_force[0]=gas_force[0]; l.gas_force[1]=gas_force[1];
+    }
+    if (gas_moment) {
+        l.gas_moment[0]=gas_moment[0]; l.gas_moment[1]=gas_moment[1];
+    }
     int ret=rotary ? OutputMap_ApplyRotary(&j,&l,&v,wp,dp,enable) :
                      OutputMap_Apply(&j,&l,&v,wp,dp,enable);
     for (int i=0; i<4; ++i) motor[i]=d[i].torque;
@@ -133,14 +140,41 @@ static int host_output(const float q[4], const float qd[4], const float f[2],
 int HostOutput(const float q[4], const float qd[4], const float f[2],
                const float u[4], unsigned char enable, float active[4],
                float motor[4], float wheel[2]) {
-    return host_output(q,qd,f,u,enable,active,motor,wheel,0);
+    return host_output_ex(q,qd,f,0,0,u,enable,active,motor,wheel,0);
 }
 int HostRotaryOutput(const float q[4], const float qd[4], const float f[2],
                const float u[4], unsigned char enable, float active[4],
                float motor[4], float wheel[2]) {
-    return host_output(q,qd,f,u,enable,active,motor,wheel,1);
+    return host_output_ex(q,qd,f,0,0,u,enable,active,motor,wheel,1);
+}
+int HostOutputGas(const float q[4], const float qd[4], const float f[2],
+               const float gas_force[2], const float gas_moment[2],
+               const float u[4], unsigned char enable, float active[4],
+               float motor[4], float wheel[2]) {
+    return host_output_ex(q,qd,f,gas_force,gas_moment,u,enable,active,motor,wheel,0);
+}
+int HostRotaryOutputGas(const float q[4], const float qd[4], const float f[2],
+               const float gas_force[2], const float gas_moment[2],
+               const float u[4], unsigned char enable, float active[4],
+               float motor[4], float wheel[2]) {
+    return host_output_ex(q,qd,f,gas_force,gas_moment,u,enable,active,motor,wheel,1);
+}
+int HostJointOutput(const float q[4], const float qd[4], const float tau[4],
+                    float active[4], float motor[4], float wheel[2]) {
+    JointState_t j;
+    DJIMotorInstance w[2]={{0},{0}}, *wp[2]={&w[0],&w[1]};
+    DMMotorInstance d[4]={0}, *dp[4]={&d[0],&d[1],&d[2],&d[3]};
+    const float wt[2]={0.f,0.f};
+    joints_at_mode(q,qd,&j,1);
+    int ret=OutputMap_ApplyJointTorque(&j,tau,wt,wp,dp,1);
+    for (int i=0; i<4; ++i) motor[i]=d[i].torque;
+    JointCalibration_MotorToActiveForce(motor,active);
+    wheel[0]=w[0].torque*WHEEL_DIR_SIGN_LEFT;
+    wheel[1]=w[1].torque*WHEEL_DIR_SIGN_RIGHT;
+    return ret;
 }
 void *HostRotaryCreate(void) { return calloc(1,sizeof(JointRotationTracker)); }
+void HostRotaryReset(void *tracker) { JointRotationTracker_Reset(tracker); }
 int HostRotaryObserve(void *tracker, const float q[4], const float qd[4],
                       float result[8], float continuous[4]) {
     float e[4], er[4], zero[4]={0}, offset[4], tau[4]={0};
@@ -199,7 +233,10 @@ void HostLegTaskForce(LegLengthCtrl_t *p, const float q[4], const float qd[4],
 '''.replace('/*TASK_SUPPORT*/', support))
     sources = [adapter, chassis / 'balance_task/output_map.c',
         chassis / 'balance_task/leg_length_ctrl.c',
+        chassis / 'balance_task/leg_gravity_ff.c',
+        chassis / 'balance_task/gas_spring.c',
         chassis / 'model/leg_kinematics.c', chassis / 'model/model_generated.c',
+        chassis / 'model/leg_geometry.c',
         chassis / 'sense_algorithm/joint_calibration.c', chassis / 'sense_algorithm/joint_state.c',
         root / 'modules/algorithm/controller.c']
     command = ['cc', '-std=c99', '-Wall', '-Wextra', '-Werror',
@@ -214,7 +251,15 @@ void HostLegTaskForce(LegLengthCtrl_t *p, const float q[4], const float qd[4],
     lib.HostOutput.restype = ct.c_int
     lib.HostRotaryOutput.argtypes = lib.HostOutput.argtypes
     lib.HostRotaryOutput.restype = ct.c_int
+    lib.HostOutputGas.argtypes = [Quad, Quad, Pair, Pair, Pair, Quad, ct.c_uint8,
+                                  Quad, Quad, Pair]
+    lib.HostOutputGas.restype = ct.c_int
+    lib.HostRotaryOutputGas.argtypes = lib.HostOutputGas.argtypes
+    lib.HostRotaryOutputGas.restype = ct.c_int
+    lib.HostJointOutput.argtypes = [Quad, Quad, Quad, Quad, Quad, Pair]
+    lib.HostJointOutput.restype = ct.c_int
     lib.HostRotaryCreate.restype = ct.c_void_p
+    lib.HostRotaryReset.argtypes = [ct.c_void_p]
     lib.HostRotaryObserve.argtypes = [ct.c_void_p, Quad, Quad, ct.POINTER(ct.c_float), Quad]
     lib.HostRotaryObserve.restype = ct.c_int
     for name in ('JointCalibration_ActiveToMotor', 'JointCalibration_MotorToActive',
@@ -245,20 +290,39 @@ class FirmwareOutput:
     def __init__(self):
         self.lib = load_output()
 
-    def command(self, q, qd, force, u, enable=True, rotary=False):
+    def command(self, q, qd, force, u, enable=True, rotary=False,
+                gas_force=None, gas_moment=None):
         active, motor, wheel = Quad(), Quad(), Pair()
-        call = self.lib.HostRotaryOutput if rotary else self.lib.HostOutput
-        ret = call(Quad(*q), Quad(*qd), Pair(*force), Quad(*u),
-                   enable, active, motor, wheel)
+        if gas_force is None and gas_moment is None:
+            call = self.lib.HostRotaryOutput if rotary else self.lib.HostOutput
+            ret = call(Quad(*q), Quad(*qd), Pair(*force), Quad(*u),
+                       enable, active, motor, wheel)
+        else:
+            call = (self.lib.HostRotaryOutputGas if rotary
+                    else self.lib.HostOutputGas)
+            gm = (0., 0.) if gas_moment is None else gas_moment
+            gf = (0., 0.) if gas_force is None else gas_force
+            ret = call(Quad(*q), Quad(*qd), Pair(*force), Pair(*gf), Pair(*gm),
+                       Quad(*u), enable, active, motor, wheel)
         if ret and enable:
             raise RuntimeError(f'OutputMap_Apply returned {ret}')
         return dict(active=np.array(active), motor=np.array(motor), wheel=np.array(wheel))
 
-    def apply(self, model, data, force, u, rotary=False, q=None, qd=None):
+    def apply(self, model, data, force, u, rotary=False, q=None, qd=None,
+              joint_tau=None, gas_force=None, gas_moment=None):
         import mujoco
         if q is None or qd is None:
             q, qd = active_state(model, data)
-        result = self.command(q, qd, force, u, rotary=rotary)
+        if joint_tau is None:
+            result = self.command(q, qd, force, u, rotary=rotary,
+                                  gas_force=gas_force, gas_moment=gas_moment)
+        else:
+            active, motor, wheel = Quad(), Quad(), Pair()
+            ret = self.lib.HostJointOutput(Quad(*q), Quad(*qd), Quad(*joint_tau),
+                                           active, motor, wheel)
+            if ret:
+                raise RuntimeError(f'OutputMap_ApplyJointTorque returned {ret}')
+            result = dict(active=np.array(active), motor=np.array(motor), wheel=np.array(wheel))
         data.ctrl[:] = 0.
         for name, torque in zip(ACTIVE_MOTORS + WHEEL_MOTORS,
                                 np.r_[result['active'], result['wheel']]):

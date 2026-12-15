@@ -140,6 +140,7 @@ modules/referee/referee_UI.c \
 modules/referee/referee_task.c \
 modules/remote/remote_control.c \
 modules/can_comm/can_comm.c \
+modules/wheel_ident/wheel_ident.c \
 modules/message_center/message_center.c \
 modules/daemon/daemon.c \
 modules/buffer/buffer.c \
@@ -176,6 +177,7 @@ application/chassis/sense_algorithm/speed_kf.c \
 application/chassis/sense_algorithm/support_force.c \
 application/chassis/sense_algorithm/contact_detect.c \
 application/chassis/sense_algorithm/fault_detect.c \
+application/chassis/sense_algorithm/liftoff_knn.c \
 application/chassis/sense_algorithm/step_detect.c \
 application/chassis/sense_algorithm/jump_window.c \
 application/chassis/sense_algorithm/cross_bank.c \
@@ -189,6 +191,8 @@ application/chassis/state_machine/fsm_step.c \
 application/chassis/balance_task/balance_control.c \
 application/chassis/balance_task/reference.c \
 application/chassis/balance_task/leg_length_ctrl.c \
+application/chassis/balance_task/leg_gravity_ff.c \
+application/chassis/balance_task/gas_spring.c \
 application/chassis/balance_task/swing_feedforward.c \
 application/chassis/balance_task/longitudinal.c \
 application/chassis/balance_task/anti_flip.c \
@@ -300,6 +304,7 @@ C_INCLUDES =  \
 -Imodules/imu \
 -Imodules/master_machine \
 -Imodules/motor/DJImotor \
+-Imodules/wheel_ident \
 -Imodules/motor/LKmotor \
 -Imodules/motor/HTmotor \
 -Imodules/motor/step_motor \

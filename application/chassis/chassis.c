@@ -13,15 +13,30 @@
 #include "chassis_comm.h"
 #include "chassis_estimate.h"
 #include "chassis_detect.h"
+#include "liftoff_knn.h"
+#include "gas_spring.h"
 #include "chassis_guard.h"
 #include "chassis_feedback.h"
+#include "wheel_ident.h"
 
 static Chassis_t chassis;
+
+/* 轮毂辨识 (换减速箱后重测摩擦模型/速度环), 见 modules/wheel_ident;
+ * 推进在 motor_task (1kHz), 这里只做绑定和命令。 */
 
 /* ---- 安全硬停 ----
  * 起身超速/超时后置位, 强制 estop(全车失能), 只能由操作手重新 B,1
  * (arm 上升沿) 解除。 */
 static uint8_t chassis_hard_stop;
+
+/* 调度诊断: ChassisTask 原始 DWT 周期 (ms) 与调用计数 */
+static volatile float chassis_loop_dt_ms;
+static volatile uint32_t chassis_loop_count;
+/* 时间戳诊断: 每次调用入口的 CYCCNT/DWTµs/HAL tick, 以及本次任务体耗时 */
+static volatile uint32_t chassis_cyccnt_snap;
+static volatile uint32_t chassis_dwt_us_snap;
+static volatile uint32_t chassis_body_us;
+static volatile uint32_t chassis_tick_snap;
 
 /* ---- 调试观测量 (Ozone/J-Link 可读): 触发现场冻结在 DEAD ---- */
 typedef struct
@@ -34,9 +49,32 @@ typedef struct
 } ChassisDbgObs;
 static ChassisDbgObs chassis_dbg;
 
+/* 安全硬停锁存状态 (USB 遥测诊断用) */
+uint8_t ChassisHardStopActive(void)
+{
+    return chassis_hard_stop;
+}
+
+/* 调度诊断: 原始 DWT 周期 (未钳位) 与循环计数, USB 遥测用 */
+float ChassisLoopDtMs(void)
+{
+    return chassis_loop_dt_ms;
+}
+
+uint32_t ChassisLoopCount(void)
+{
+    return chassis_loop_count;
+}
+
+uint32_t ChassisCyccntSnap(void) { return chassis_cyccnt_snap; }
+uint32_t ChassisDwtUsSnap(void) { return chassis_dwt_us_snap; }
+uint32_t ChassisBodyUs(void) { return chassis_body_us; }
+uint32_t ChassisTickSnap(void) { return chassis_tick_snap; }
+
 /* 台架调试命令全局已移到 chassis_debug/chassis_debug.c (2026-12-10) */
 /* 主控制平衡使能开关 (USB B,1/B,0) */
-volatile uint8_t chassis_balance_arm = 0U; /* 默认关闭(台架安全): 上电不自动起身, 发 B,1 使能 */
+volatile uint8_t chassis_balance_arm = 0U;
+volatile uint8_t chassis_gas_comp_only = 0U; /* 默认关闭(台架安全): 上电不自动起身, 发 B,1 使能 */
 
 /* ---- 起身/倒地恢复 ----
  * 起身序列 (摆正 -> 抬升 -> 交接) 已整体移入 state_machine/fsm_recovery.c,
@@ -61,6 +99,7 @@ static void ChassisLegMotorsInit(void);
 static void ChassisSuperCapInit(void);
 static void ChassisCommInit(void);
 static void MotorSafeHold(void);
+static void LegSafeHold(void);
 
 static void ChassisCommInit(void)
 {
@@ -106,6 +145,7 @@ void ChassisInit(void)
 #endif
 
     ChassisWheelMotorsInit();
+    WheelIdent_Init(&g_wheel_ident, chassis.wheel_motors[0], chassis.wheel_motors[1]);
     ChassisLegMotorsInit();
     ChassisSuperCapInit();
     ChassisCommInit();
@@ -269,21 +309,33 @@ static void ChassisWheelMotorsInit(void)
             /* 左轮反向静摩擦大, 速度积分需要更大 (辨识结论: Ki=100) */
             chassis.wheel_motors[i]->motor_controller.speed_PID.Ki =
                 (i == 0) ? 60.0f : 40.0f;
+            /* 2026-12-11 新减速箱 + ζ≈0.7 重算速度环 Kp:
+             * J_out ≈ 0.006 kg·m² (M3508 转子 ~1.05e-5 × 20.3175² ≈ 4.3e-3
+             *          + 轮组 ~1.6e-3), 保持原积分带宽 Ki, Kp = 2ζ√(Ki·J):
+             *   左: 2*0.7*√(60*0.006) ≈ 0.84
+             *   右: 2*0.7*√(40*0.006) ≈ 0.69
+             * 原来 Kp=2.5 在新惯量下是过阻尼/粘滑振荡的来源。 */
+            chassis.wheel_motors[i]->motor_controller.speed_PID.Kp =
+                (i == 0) ? 0.84f : 0.69f;
             {
                 /* Stribeck 摩擦前馈, 参数来自 ZZU 轮毂辨识 (方向已映射到本车):
                  * 左轮: 本车 +速度 = 辨识里的反方向;
                  * 右轮: 本车 +速度 = 辨识里的正方向。
                  * Fs 取实测挣脱力矩 ~0.5 N·m (转子的齿槽力矩与位置有关)。 */
                 DJI_FrictionFF_s ff;
+                /* 2026-12-11 新减速箱 20.3175 辨识 (WI,1,2 速度环扫点):
+                 * 台架空载摩擦近似常值库仑, Stribeck 项很弱 (fs≈c), 粘性≈0。
+                 * 左轮 c≈0.137/0.165, 右轮 c≈0.242/0.175 N·m (输出轴)。
+                 * 前馈仍乘 0.35 衰减系数 (dji_motor.c), 避免近零速极限环。 */
                 if (i == 0)
                 {
-                    ff.c_pos = 0.474f; ff.fs_pos = 0.55f; ff.ws_pos = 6.44f; ff.b_pos = 0.0f;
-                    ff.c_neg = 0.382f; ff.fs_neg = 0.50f; ff.ws_neg = 6.46f; ff.b_neg = 0.0215f;
+                    ff.c_pos = 0.137f; ff.fs_pos = 0.137f; ff.ws_pos = 0.50f; ff.b_pos = 0.0f;
+                    ff.c_neg = 0.165f; ff.fs_neg = 0.165f; ff.ws_neg = 0.50f; ff.b_neg = 0.0f;
                 }
                 else
                 {
-                    ff.c_pos = 0.248f; ff.fs_pos = 0.40f; ff.ws_pos = 6.0f;  ff.b_pos = 0.0f;
-                    ff.c_neg = 0.424f; ff.fs_neg = 0.55f; ff.ws_neg = 6.0f;  ff.b_neg = 0.0f;
+                    ff.c_pos = 0.242f; ff.fs_pos = 0.242f; ff.ws_pos = 0.50f; ff.b_pos = 0.0f;
+                    ff.c_neg = 0.175f; ff.fs_neg = 0.175f; ff.ws_neg = 0.50f; ff.b_neg = 0.0f;
                 }
                 DJIMotorSetFrictionFF(chassis.wheel_motors[i], &ff);
             }
@@ -303,7 +355,7 @@ static void ChassisLegMotorsInit(void)
         {12.5f, 45.0f, 54.0f},
     };
     const DMMotor_Torque_Config_s torque_cfg = {
-        .torque_limit = 40.0f,
+        .torque_limit = 30.0f,
         .stopped_speed = 0.05f,
     };
     Motor_Init_Config_s cfg = {
@@ -354,6 +406,13 @@ static void MotorSafeHold(void)
     for (i = 0; i < HUBS_NUMBER; i++)
         if (chassis.wheel_motors[i])
             DJIMotorStop(chassis.wheel_motors[i]);
+    LegSafeHold();
+}
+
+/* 只保腿: 轮毂辨识期间轮子由辨识模块控制, 腿仍需保持"使能+零力矩"自由态 */
+static void LegSafeHold(void)
+{
+    int i;
     for (i = 0; i < 4; i++)
         if (chassis.leg_motors[i])
         {
@@ -379,6 +438,30 @@ void ChassisGetHostFeedback(Chassis_Host_Feedback_s *out)
     ChassisFeedback_GetHost(&chassis, out);
 }
 
+/* 轮毂辨识 USB 命令入口 (由 master_process 调用):
+ * mode 0=停止, 1=摩擦扫点, 2=速度阶跃; side 0=左 1=右 2=双 */
+void ChassisWheelIdentCommand(uint8_t mode, uint8_t side, float amp)
+{
+    /* 辨识与平衡控制互斥: 已 arm 时拒绝启动, 只允许停止 */
+    if (mode != 0U && chassis_balance_arm)
+    {
+        LOGWARNING("[wheel_ident] armed, refuse to start; B,0 first");
+        return;
+    }
+    switch (mode)
+    {
+    case 1:
+        WheelIdent_StartStribeck(&g_wheel_ident, side);
+        break;
+    case 2:
+        WheelIdent_StartSpeedStep(&g_wheel_ident, side, amp);
+        break;
+    default:
+        WheelIdent_Stop(&g_wheel_ident);
+        break;
+    }
+}
+
 
 /* 驻车保持: MATURE/RECOVERY 且未 arm。
  * 串联腿零力矩会被自重撑开 (148mm/-5° -> 366mm/-35° 翻过死点), 以进入时的
@@ -392,6 +475,14 @@ void ChassisTask(void)
     uint8_t healthy;
     uint8_t dbg_lqr_active = 0U;
     uint8_t arm_rising = 0U;
+
+    /* 原始调度周期诊断: 钳位前记录, USB 遥测可见 */
+    DWT_Ensure();
+    chassis_loop_dt_ms = isfinite(dt) ? dt * 1000.0f : -1.0f;
+    chassis_loop_count++;
+    chassis_cyccnt_snap = DWT->CYCCNT;
+    chassis_dwt_us_snap = (uint32_t)DWT_GetTimeline_us();
+    chassis_tick_snap = HAL_GetTick();
 
     if (!isfinite(dt) || dt <= 0.0f || dt > 0.01f)
         dt = 0.001f;
@@ -452,6 +543,25 @@ void ChassisTask(void)
     /* 200 Hz 检测层 (chassis_detect.c, 内部按 DETECT_PERIOD 分频) */
     ChassisDetect_Update(&chassis, tick);
 
+    /* 离地 KNN (50 Hz): 特征 = 姿态/速度/腿力/轮腿输出/腿长。
+     * 模型未训练时 LIFTOFF_KNN_ENABLE=0, 恒返回 0, 不影响现有逻辑。 */
+    if ((tick % 20U) == 0U)
+    {
+        float feat[LIFTOFF_KNN_FEATURES];
+        feat[0] = chassis.ctx.state.theta_b;
+        feat[1] = chassis.ctx.state.theta_b_dot;
+        feat[2] = chassis.ctx.state.s_dot;
+        feat[3] = chassis.leg_ctrl.force[LEG_SIDE_LEFT];
+        feat[4] = chassis.leg_ctrl.force[LEG_SIDE_RIGHT];
+        feat[5] = chassis.ctx.input.wheel_torque[0];
+        feat[6] = chassis.ctx.input.wheel_torque[1];
+        feat[7] = chassis.ctx.input.leg_torque[0];
+        feat[8] = chassis.ctx.input.leg_torque[1];
+        feat[9] = 0.5f * (chassis.estimator.joints.leg[0].length +
+                          chassis.estimator.joints.leg[1].length);
+        chassis.detect.liftoff = LiftoffKnn_Detect(feat);
+    }
+
     /* 正式 CAN 命令优先；未接入云台板时使用 USB 台架命令。
      * 两条路径都只写原始命令，参考整形/位置积分由 Mature 统一完成。 */
     chassis.ctx.command.speed = chassis.mode_rx_seen ? chassis.cmd.vx : 0.0f;
@@ -463,22 +573,10 @@ void ChassisTask(void)
     WorkMode_Update(&chassis.ctx, chassis.cmd.offset_angle,
                     chassis.ctx.command.yaw_rate, dt);
 
-    /* 1 kHz: 状态机 */
-    {
-        /* 上电判据按文档 13.2 检查 IMU 与六个电机; 短暂反馈抖动不应
-         * 反复复位 1 s 稳定计时。 */
-        static uint16_t bad_ticks;
-        uint8_t h_raw = (chassis.raw.imu.valid &&
-                         chassis.raw.leg_online[0] && chassis.raw.leg_online[1] &&
-                         chassis.raw.leg_online[2] && chassis.raw.leg_online[3] &&
-                         chassis.raw.wheel_online[0] && chassis.raw.wheel_online[1])
-                            ? 1U : 0U;
-        if (h_raw)
-            bad_ticks = 0U;
-        else if (bad_ticks < 1000U)
-            bad_ticks++;
-        healthy = (bad_ticks < 20U) ? 1U : 0U;
-    }
+    /* 电源就绪: 六电机 Daemon 在线 + 现有 IMU 有效性。
+     * 掉线容忍时间由各电机 Daemon 负责，不再按 ChassisTask 拍数二次延迟。
+     * 重新全部在线后，FsmPower 跨拍检查连续稳定 100 ms，不阻塞等待。 */
+    healthy = SensorSnapshot_PowerReady(&chassis.raw);
 
     /* 时间戳必须每拍更新: 恢复 Enter 在 estimator 无效时也会执行, 若沿用
      * 旧的 now_ms 会把 t0 锁到很久以前, 首次 arm 立刻触发 30 s 超时。 */
@@ -609,9 +707,24 @@ void ChassisTask(void)
             if (chassis.ctx.mode == CHASSIS_MODE_RECOVERY ||
                 chassis.fsm.recovery.active)
             {
-                /* 恢复/起身: 虚拟输入由 fsm_recovery 在本拍状态机里算好 */
+                /* 恢复/起身: 虚拟输入由 fsm_recovery 在本拍状态机里算好。
+                 * TURN_OVER 走关节位置环, 直接下发 active 关节力矩。 */
                 if (chassis.fsm.recovery.output_valid &&
+                    chassis.fsm.recovery.joint_tau_valid)
+                {
+                    if (OutputMap_ApplyJointTorque(&chassis.estimator.joints,
+                                                   chassis.fsm.recovery.joint_tau,
+                                                   chassis.ctx.input.wheel_torque,
+                                                   chassis.wheel_motors,
+                                                   chassis.leg_motors, 1U) == 0)
+                        safe = 0U;
+                }
+                else if (chassis.fsm.recovery.output_valid &&
+#if CHASSIS_RECOVERY_FALL_SEQ
+                    OutputMap_ApplyRotary(&chassis.estimator.joints, &chassis.leg_ctrl,
+#else
                     OutputMap_Apply(&chassis.estimator.joints, &chassis.leg_ctrl,
+#endif
                                     &chassis.ctx.input, chassis.wheel_motors,
                                     chassis.leg_motors, 1U) == 0)
                     safe = 0U;
@@ -638,7 +751,10 @@ void ChassisTask(void)
             {
                 /* LQR 平衡步在 fsm_mature 状态机里算好虚拟输入 */
                 if (chassis.fsm.mature.output_valid &&
-                    OutputMap_Apply(&chassis.estimator.joints, &chassis.leg_ctrl,
+                    /* 状态机先切模式、估计器下一拍才切坐标。交接首拍仍用
+                     * 当前关节快照的连续角映射，不能外推普通角度多项式。 */
+                    (chassis.estimator.rotary_active ? OutputMap_ApplyRotary : OutputMap_Apply)
+                                   (&chassis.estimator.joints, &chassis.leg_ctrl,
                                     &chassis.virtual_input, chassis.wheel_motors,
                                     chassis.leg_motors, 1U) == 0)
                 {
@@ -650,8 +766,13 @@ void ChassisTask(void)
         /* 台架驻车保持 (未 arm 的待命阶段): 实现在 chassis_debug/, 释放版不编译 */
 #if CHASSIS_DEBUG_ENABLE
         {
-            uint8_t park_active = (chassis.control_ready && !chassis_balance_arm &&
+            /* 台架驻车保持默认关闭: 上电未 arm 时只保持 DM 零力矩自由态,
+             * 不产生任何腿长/摆角闭环输出, 等操作手 B,1 再进入 Recovery。
+             * 需要静态保持时可在编译宏里打开 CHASSIS_PARK_HOLD_ENABLE。 */
+            uint8_t park_active = (CHASSIS_PARK_HOLD_ENABLE &&
+                                   chassis.control_ready && !chassis_balance_arm &&
                                    chassis.estimator.valid && !chassis_hard_stop &&
+                                   !WheelIdent_IsRunning(&g_wheel_ident) &&
                                    (chassis.ctx.mode == CHASSIS_MODE_MATURE ||
                                     chassis.ctx.mode == CHASSIS_MODE_RECOVERY)) ? 1U : 0U;
             if (ChassisDebugParkHold(&chassis_debug, tick, park_active))
@@ -701,14 +822,151 @@ void ChassisTask(void)
                 safe = 0U;
             }
 
+            /* 台架只开气弹簧补偿 (C,1): 不 arm、不跑恢复/平衡/腿长环,
+             * 只给左右前关节常值补偿力矩, 其余输出全零. 可以用手摆腿
+             * 直接感受补偿方向和大小. */
+            if (chassis_gas_comp_only && !chassis_balance_arm &&
+                chassis.fsm.estop == 0U &&
+                chassis.raw.leg_online[0] && chassis.raw.leg_online[1] &&
+                chassis.raw.leg_online[2] && chassis.raw.leg_online[3])
+            {
+                int i;
+                /* 直接给前后四个 DM 写力矩: 左前 ID1=+L, 右前 ID2=-R,
+                 * 后关节零. 不经输出映射, 保证测试只含补偿本身. */
+                for (i = 0; i < 4; ++i)
+                {
+                    if (chassis.leg_motors[i] == 0)
+                        continue;
+                    DMMotorSetRef(chassis.leg_motors[i], 0.0f);
+                    DMMotorEnable(chassis.leg_motors[i]);
+                }
+                if (chassis.leg_motors[0] != 0)
+                    DMMotorSetRef(chassis.leg_motors[0], GAS_SPRING_FRONT_TQ_L);
+                if (chassis.leg_motors[1] != 0)
+                    DMMotorSetRef(chassis.leg_motors[1], -GAS_SPRING_FRONT_TQ_R);
+                for (i = 0; i < CHASSIS_WHEEL_NUM; ++i)
+                    if (chassis.wheel_motors[i] != 0)
+                        DJIMotorStop(chassis.wheel_motors[i]);
+                chassis.leg_ctrl.dbg_force[0] = 123.0f;  /* 调试标记 */
+                chassis.leg_ctrl.dbg_force[1] = 456.0f;
+                safe = 0U;
+            }
+
             if (safe && !(dbg_modes & (CHASSIS_DEBUG_MODE_BENCH |
                                        CHASSIS_DEBUG_MODE_LEGTEST |
                                        CHASSIS_DEBUG_MODE_WHEELSPEED |
                                        CHASSIS_DEBUG_MODE_HIPTEST)))
-                MotorSafeHold();
+            {
+                if (WheelIdent_IsRunning(&g_wheel_ident))
+                    LegSafeHold(); /* 轮子交给辨识, 腿保持零力矩自由 */
+                else
+                    MotorSafeHold();
+            }
 
 #if CHASSIS_DEBUG_ENABLE
             ChassisDebug_Apply(&chassis_debug, dbg_modes, tick);
+
+            /* 台架电机角 PD 保持 (P 指令): 每个电机一个独立通道, 1 kHz
+             * 计算, 直接写 DM 力矩参考 (DM 500 Hz 下发). 放在所有输出映射
+             * 之后, 覆盖该电机的力矩参考. 可选超时回程目标用于气弹簧慢速释放,
+             * 回程到位后继续 PD 保持. 普通命令超时后按 1 s 斜坡卸力.
+             * 误差 >0.4 rad 判为滑移, 只留 Kd 阻尼, 避免高 Kp 钟摆. 阈值需
+             * 大于宿主端 P 保持的目标角钳位(workspace 扫描 40 N·m 时
+             * 0.267 rad), 否则稳态顶到力矩限幅前先被滑移判定切掉 P 项,
+             * 形成断崖式卸力. */
+            {
+                static uint32_t hold_last_seq[4], hold_t0[4], hold_rel_t0[4];
+                static float hold_ref[4], hold_last_tau[4];
+                static uint8_t hold_ref_set[4], hold_releasing[4];
+                uint32_t now = HAL_GetTick();
+                uint8_t hi;
+                for (hi = 0; hi < 4; ++hi)
+                {
+                    ChassisHoldCmd_t *hc = &chassis_hold[hi];
+                    DMMotorInstance *m = chassis.leg_motors[hi];
+                    if (hc->magic != CHASSIS_HOLD_MAGIC || m == 0)
+                        continue;
+                    if (hc->seq != hold_last_seq[hi])
+                    {
+                        hold_last_seq[hi] = hc->seq;
+                        hold_t0[hi] = now;
+                        hold_releasing[hi] = 0U;
+                        if (hc->latch)
+                            hold_ref_set[hi] = 0U;
+                    }
+                    if (chassis.fsm.estop != 0U || chassis_hard_stop)
+                        continue;
+                    {
+                        uint32_t tmo = hc->timeout_ms ?
+                                       hc->timeout_ms : 1000U;
+                        if ((uint32_t)(now - hold_t0[hi]) < tmo)
+                        {
+                            if (hc->has_target)
+                            {
+                                hold_ref[hi] = hc->target;
+                                hold_ref_set[hi] = 1U;
+                            }
+                            else if (!hold_ref_set[hi])
+                            {
+                                hold_ref[hi] = m->measure.position;
+                                hold_ref_set[hi] = 1U;
+                            }
+                            {
+                                float err = hold_ref[hi] - m->measure.position;
+                                float tau;
+                                if (fabsf(err) > 0.4f)
+                                    tau = -hc->kd * m->measure.velocity;
+                                else
+                                    tau = hc->kp * err -
+                                          hc->kd * m->measure.velocity;
+                                float limit = hc->torque_limit;
+                                if (!(limit > 0.0f) || limit > 30.0f) limit = 30.0f;
+                                if (tau > limit) tau = limit;
+                                if (tau < -limit) tau = -limit;
+                                hold_last_tau[hi] = tau;
+                                DMMotorSetRef(m, tau);
+                                DMMotorEnable(m);
+                            }
+                        }
+                        else if (hold_ref_set[hi] && hc->has_release_target)
+                        {
+                            float rate = hc->release_rate;
+                            float delta = hc->release_target - hold_ref[hi];
+                            float err, tau, limit = hc->torque_limit;
+                            if (rate > 0.02f) rate = 0.02f;
+                            if (delta > rate * 0.001f) delta = rate * 0.001f;
+                            if (delta < -rate * 0.001f) delta = -rate * 0.001f;
+                            hold_ref[hi] += delta;
+                            err = hold_ref[hi] - m->measure.position;
+                            tau = hc->kp * err - hc->kd * m->measure.velocity;
+                            if (!(limit > 0.0f) || limit > 30.0f) limit = 30.0f;
+                            if (tau > limit) tau = limit;
+                            if (tau < -limit) tau = -limit;
+                            hold_last_tau[hi] = tau;
+                            DMMotorSetRef(m, tau);
+                            DMMotorEnable(m);
+                        }
+                        else if (hold_ref_set[hi] && !hold_releasing[hi])
+                        {
+                            hold_releasing[hi] = 1U;
+                            hold_rel_t0[hi] = now;
+                        }
+                        if (hold_releasing[hi])
+                        {
+                            uint32_t elapsed = (uint32_t)(now - hold_rel_t0[hi]);
+                            if (elapsed < 1000U)
+                                DMMotorSetRef(m, hold_last_tau[hi] *
+                                     (1.0f - (float)elapsed / 1000.0f));
+                            else
+                            {
+                                hold_releasing[hi] = 0U;
+                                hold_ref_set[hi] = 0U;
+                                DMMotorSetRef(m, 0.0f);
+                            }
+                        }
+                    }
+                }
+            }
 #else
             (void)dbg_modes;
 #endif
@@ -729,5 +987,6 @@ void ChassisTask(void)
 #if !CHASSIS_DEBUG_ENABLE
     (void)dbg_lqr_active; /* 只被录波使用, 关闭调试时不参与编译 */
 #endif
+    chassis_body_us = (uint32_t)DWT_GetTimeline_us() - chassis_dwt_us_snap;
     tick++;
 }

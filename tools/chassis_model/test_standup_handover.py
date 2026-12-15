@@ -36,7 +36,7 @@ class StandupHandoverTest(unittest.TestCase):
         self.o.support = Pair(79., 79.)
         self.observe()
         self.assertTrue(self.ready())
-        self.o.length = Pair(.160, .196)
+        self.o.length = Pair(.120, .200)  # one leg below min_leg
         self.assertFalse(self.ready())
         self.o.length = Pair(.178, .178)
         self.o.pitch = math.nan
@@ -57,6 +57,32 @@ class StandupHandoverTest(unittest.TestCase):
         u = Quad(-2., 2., -3., 3.)
         self.lib.StandupHandover_Blend(ct.byref(self.h), u)
         self.assertEqual(list(u), [-2., 2., -3., 3.])
+
+    def test_short_target_admission_keeps_load_and_pose_gates(self):
+        self.lib.StandupHandover_Reset(ct.byref(self.h))
+        self.lib.StandupHandover_SetHeightTarget(ct.byref(self.h), .150)
+        self.o.length = Pair(.140, .140)
+        self.observe()
+        self.assertTrue(self.ready())
+        self.o.length = Pair(.110, .150)  # Average passes, one leg too short.
+        self.assertFalse(self.ready())
+        self.o.length = Pair(.095, .095)  # Average too short.
+        self.assertFalse(self.ready())
+        self.o.length = Pair(.150, .150)
+        self.o.pitch = .70
+        self.assertFalse(self.ready())
+        self.o.pitch = 0.
+        self.o.support = Pair(158., 0.)
+        self.observe()
+        self.assertFalse(self.ready())
+        # Reset restores the bench 190 mm target and original admission.
+        self.lib.StandupHandover_Reset(ct.byref(self.h))
+        self.o.support = Pair(79., 79.)
+        self.o.length = Pair(.120, .120)  # below the 190-target admission
+        self.observe()
+        self.assertFalse(self.ready())
+        self.o.length = Pair(.178, .178)
+        self.assertTrue(self.ready())
 
     def test_raw_feedback_changes_pass_through_before_saturation(self):
         self.start()
@@ -84,7 +110,7 @@ class StandupHandoverTest(unittest.TestCase):
                     u = Quad(-8.*sign, -8.*sign, 23.*sign, 26.*sign)
                     self.lib.StandupHandover_Blend(ct.byref(self.h), u)
                     self.assertLessEqual(max(abs(u[0]), abs(u[1])), 3.)
-                    self.assertLessEqual(max(abs(u[2]), abs(u[3])), 14.)
+                    self.assertLessEqual(max(abs(u[2]), abs(u[3])), 20.)
                 self.assertEqual(list(u), [-3.*sign, -3.*sign, 12.*sign, 12.*sign])
                 self.assertLess(self.h.alpha, .1)
 

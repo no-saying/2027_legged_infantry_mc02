@@ -2,6 +2,7 @@
 import unittest
 import json
 import hashlib
+import re
 import ctypes as ct
 import tempfile
 from pathlib import Path
@@ -58,7 +59,7 @@ const float lqr_ident_trim_swing[LQR_IDENT_GRID_N] = {0, 0};
 
 class IntegralTests(unittest.TestCase):
     def test_loaded_support_uses_each_legs_length_and_own_trim(self):
-        diagnostic=Path(__file__).resolve().parents[2] / 'doc/validation/lqr_leg_rebalance_20261210/scheduled/lqr_scheduled.json'
+        diagnostic=Path(__file__).resolve().parents[2] / 'doc/validation/lqr_swing_retune_20261216/lqr_scheduled.json'
         design=json.loads(diagnostic.read_text())
         grid=np.array(design['leg_length_grid_m'])
         support=np.array(design['support_force_trim_n'])
@@ -73,7 +74,7 @@ class IntegralTests(unittest.TestCase):
             np.testing.assert_allclose(actual,expected,atol=1.e-5,rtol=1.e-6)
 
     def test_scheduled_gain_and_no_integral_output_match_table(self):
-        diagnostic=Path(__file__).resolve().parents[2] / 'doc/validation/lqr_leg_rebalance_20261210/scheduled/lqr_scheduled.json'
+        diagnostic=Path(__file__).resolve().parents[2] / 'doc/validation/lqr_swing_retune_20261216/lqr_scheduled.json'
         header=Path(__file__).resolve().parents[2] / 'application/chassis/model/lqr_ident_table.h'
         self.assertIn(hashlib.sha256(diagnostic.read_bytes()).hexdigest(), header.read_text())
         j=json.loads(diagnostic.read_text())
@@ -91,6 +92,12 @@ class IntegralTests(unittest.TestCase):
             idx=np.clip(np.searchsorted(grid,length)-1,0,len(grid)-2)
             t=(length-grid[idx])/(grid[idx+1]-grid[idx])
             expected_k=gain[idx]+t*(gain[idx+1]-gain[idx])
+            # 固件对速度误差列另有运行时缩放 (手感调节), 见 balance_control.c。
+            source=Path(__file__).resolve().parents[2]/'application/chassis/balance_task/balance_control.c'
+            scale=re.search(r'#define\s+LQR_SPEED_GAIN_SCALE\s+([0-9.]+)f',
+                            source.read_text()).group(1)
+            expected_k=np.array(expected_k,dtype=float)
+            expected_k[:,1]*=float(scale)
             np.testing.assert_allclose(b.controller.K,expected_k,rtol=3e-5,atol=2e-5)
             # 整套辨识 A/B 和控制器均采用此内部基底，参考同步变换。
             err=np.array([-s['s'],-s['s_d'],-s['phi'],s['phi_d'],s['thL'],s['thLd'],

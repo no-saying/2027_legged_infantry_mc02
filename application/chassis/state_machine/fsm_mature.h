@@ -29,7 +29,7 @@ typedef enum
 typedef struct
 {
     const SensorRaw_t *raw;                 /* IMU/轮速 */
-    const ChassisEstimator_t *estimator;    /* 关节/支撑力 */
+    ChassisEstimator_t *estimator;          /* 关节/支撑力，Init 重设纵向原点 */
     ChassisCtx_t *ctx;                      /* state/ref/detect */
     const ChassisDetect_t *detect;          /* 触地/故障 */
     LegLengthCtrl_t *leg_ctrl;              /* 腿长环 */
@@ -68,6 +68,7 @@ typedef struct
     uint16_t handover_soft_cnt;
     float roll_integral;
     uint16_t land_tick; /* 落地缓冲剩余拍数 (文档 13.7(3), 300 ms) */
+    uint8_t is_landing; /* Flight/Jump 返回后的落地缓冲标志 */
 
     /* 15.2 摆腿前馈 / 15.5 高度调度 / 13.13 防翻 / 15.4 大摆角降权 */
     SwingFeedforward_t swing_ff;

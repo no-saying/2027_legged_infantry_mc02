@@ -28,13 +28,17 @@ class TaskTests(unittest.TestCase):
     def observe(self,task,**changes):
         task.observe(state(**changes),[5.7,1.9,-.5,1.9],False)
 
-    def test_latches_at_handover_completion_and_holds(self):
+    def test_position_reference_anchors_at_init_and_holds(self):
+        # Init 已按来路设好原点 (fsm_mature.c: mature_position_reference),
+        # 不再等交接完成才锁存, 第一拍即有效。
         task=self.task()
         h=self.handover(.5)
         self.observe(task,s=.25)
+        self.assertAlmostEqual(task.references(h,.001).position_ref,.25)
+        self.assertTrue(task.debug()['position_ref_valid'])
         for _ in range(350):
             task.references(h,.001)
-        self.assertFalse(task.debug()['position_ref_valid'])
+        self.assertTrue(task.debug()['position_ref_valid'])
         h.alpha=1.
         self.assertAlmostEqual(task.references(h,.001).position_ref,.25)
         self.assertTrue(task.debug()['position_ref_valid'])
@@ -63,12 +67,14 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(list(original.leg_swing),list(alternative.leg_swing))
 
     def test_posture_references_slew_from_measured_pose(self):
+        # 速率取自 fsm_mature.c: MATURE_PITCH_REF_RATE=3.0, MATURE_SWING_REF_RATE=1.0
         task=self.task()
         self.observe(task,th_b=.15,thL=.10,thR=-.10)
         ref=task.references(self.handover(),.001)
-        self.assertAlmostEqual(ref.pitch,.15-.0007,places=7)
-        self.assertAlmostEqual(ref.leg_swing[0],.10-.00015,places=7)
-        self.assertAlmostEqual(ref.leg_swing[1],-.10+.00015,places=7)
+        self.assertAlmostEqual(ref.pitch,.15-.003,places=7)
+        # MATURE 摆角参考改为两腿共用均值起点 (均值 0), 再按 1rad/s 斜坡
+        self.assertAlmostEqual(ref.leg_swing[0],-.001,places=7)
+        self.assertAlmostEqual(ref.leg_swing[1],-.001,places=7)
 
     def test_feedback_reversal_passes_without_task_slew_delay(self):
         task = self.task()

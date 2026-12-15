@@ -4,6 +4,9 @@
 #include "dji_motor.h"
 #include "step_motor.h"
 #include "servo_motor.h"
+#include "wheel_ident.h"
+
+volatile uint32_t motor_task_tick;
 
 void MotorControlTask()
 {
@@ -11,6 +14,10 @@ void MotorControlTask()
     // if(cnt%5==0) //200hz
     // if(cnt%10==0) //100hz
     DJIMotorControl();
+
+    /* 轮毂辨识: 在 1kHz 电机任务里推进 (底盘任务可能被调度饿到 ~18Hz) */
+    WheelIdent_Tick(&g_wheel_ident, motor_task_tick);
+    motor_task_tick++;
 
     /* 如果有对应的电机则取消注释,可以加入条件编译或者register对应的idx判断是否注册了电机 */
     LKMotorControl();

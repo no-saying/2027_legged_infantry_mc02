@@ -9,6 +9,11 @@
 #include "model_generated.h"
 #include "fault_detect.h"
 
+float HostFsmRecoveryHandoverLength(void)
+{
+    return RECOVERY_HANDOVER_LENGTH_M;
+}
+
 typedef struct {
     ChassisCtx_t ctx;
     SensorRaw_t raw;
@@ -26,6 +31,7 @@ typedef struct {
     uint8_t hard_stop;
     FaultDetect_t fault;
     uint8_t fault_detection;
+    float position_origin; /* Ideal-sensor origin follows the real Return reset. */
 } HostFsm;
 
 typedef struct {
@@ -36,9 +42,18 @@ typedef struct {
     float handover_alpha;
     uint32_t mode, recovery_phase, recovery_t0, armed_mask;
     uint32_t output_valid, hard_stop, overtime;
+    float joint_tau[4]; /* TURN_OVER 关节位置环 (active 顺序) */
+    int joint_tau_valid;
+    uint32_t exit_bits; /* DrawBack 交接门位图 */
 } HostFsmResult;
 
 size_t HostFsmResultSize(void) { return sizeof(HostFsmResult); }
+
+int HostFsmFallStopReason(void *ptr)
+{
+    HostFsm *p = (HostFsm *)ptr;
+    return p ? (int)p->fsm.recovery.fall_stop_reason : -1;
+}
 
 void HostFsmBalanceDebug(HostFsm *p, float K[40], float err[10], float ud[4], float u[4])
 {
@@ -46,6 +61,88 @@ void HostFsmBalanceDebug(HostFsm *p, float K[40], float err[10], float ud[4], fl
     memcpy(err, p->balance.x_err, sizeof(p->balance.x_err));
     memcpy(ud, p->balance.u_d, sizeof(p->balance.u_d));
     memcpy(u, p->balance.u, sizeof(p->balance.u));
+}
+
+void HostFsmMotionDebug(HostFsm *p, float values[20])
+{
+    float v[20] = {p->ctx.state.s,p->ctx.state.s_dot,p->estimator.position,
+        p->estimator.kf.v,p->estimator.kf.bias,p->estimator.kf.p00,
+        p->estimator.kf.p01,p->estimator.kf.p11,p->estimator.still_time,
+        p->estimator.odom.left,p->estimator.odom.right,p->estimator.odom.forward,
+        p->handover.height_target,p->work.mode,p->work.last_mode,p->work.request,
+        p->fsm.recovery.completed,p->fsm.recovery.time,p->fsm.recovery.phase_timer,
+        p->fsm.mode_time};
+    memcpy(values,v,sizeof(v));
+}
+
+void HostFsmSeedMotionHistory(HostFsm *p)
+{
+    /* Regression fixture only: dirty history must not survive Return. */
+    p->estimator.kf = (SpeedKF_t){.v=1.7f,.bias=.4f,.p00=.03f,
+        .p01=.02f,.p11=.04f,.initialized=1U};
+    p->estimator.still_time = .7f;
+    p->estimator.odom.left = p->estimator.odom.right = p->estimator.odom.forward = 1.7f;
+}
+
+void HostFsmMatureDebug(HostFsm *p, float values[12])
+{
+    float v[12] = {p->fsm.mature.land_tick,p->fsm.mature.is_landing,
+        p->fsm.mature.roll_integral,p->leg.pid[0].Iout,p->leg.pid[1].Iout,
+        p->leg.vel_integ[0],p->leg.vel_integ[1],p->balance.i_sd,p->balance.i_thb,
+        p->fsm.mature.speed_acceleration,p->fsm.mature.theta_ffd,p->position_origin};
+    memcpy(values,v,sizeof(v));
+}
+
+/* Synthetic entry fixture: execute the real atomic mode's Return followed by
+ * FsmCore's normal Mature transition. This is not a physical action test. */
+void HostFsmPrepareReturn(HostFsm *p, int mode, float ds)
+{
+    p->ctx.mode = p->fsm.mode = (ChassisMode_e)mode;
+    p->fsm.mature.pitch_slew = .45f;
+    p->fsm.mature.pitch_slew_init = p->fsm.mature.swing_slew_init = 1U;
+    p->fsm.mature.swing_slew[0] = p->fsm.mature.swing_slew[1] = .4f;
+    p->fsm.mature.roll_integral = .02f;
+    p->fsm.mature.land_tick = 99U;
+    p->balance.i_sd = p->balance.i_thb = .3f;
+    for (int i=0;i<2;++i) {
+        p->leg.pid[i].Iout = 40.f;
+        p->leg.vel_integ[i] = 20.f;
+    }
+    if (mode == CHASSIS_MODE_FLIGHT) {
+        p->fsm.flight.phase = FSM_FLIGHT_RETURN;
+        p->fsm.flight.ds = ds;
+    } else if (mode == CHASSIS_MODE_STEP) {
+        p->fsm.step.phase = FSM_STEP_RETURN;
+        p->fsm.step.ds = ds;
+    } else if (mode == CHASSIS_MODE_JUMP) {
+        p->fsm.jump.phase = FSM_JUMP_RETURN;
+        p->fsm.jump.ds = ds;
+    }
+}
+
+void HostFsmMatureEvents(HostFsm *p, int fault, int bank_left, int bank_right)
+{
+    p->detect.fault = (FaultLevel_e)fault;
+    p->detect.cross_bank[0] = bank_left;
+    p->detect.cross_bank[1] = bank_right;
+}
+
+float HostFsmLoadedTime(void *ptr)
+{
+    HostFsm *p = (HostFsm *)ptr;
+    return p ? p->handover.loaded_time : -1.0f;
+}
+
+int HostFsmHandoverReady(void *ptr)
+{
+    HostFsm *p = (HostFsm *)ptr;
+    return p ? (int)StandupHandover_Ready(&p->handover, &p->observation) : 0;
+}
+
+void HostFsmPositionReference(HostFsm *p, float ref)
+{
+    p->fsm.mature.s_ref = p->ctx.ref.position_ref = ref;
+    p->fsm.mature.s_ref_valid = 1U;
 }
 
 void *HostFsmCreate(int mode)
@@ -126,6 +223,8 @@ void HostFsmObserve(HostFsm *p, const ChassisState_t *st, const float lengths[2]
                     const float q[4], const float qd[4])
 {
     p->ctx.state = *st;
+    p->ctx.state.s -= p->position_origin;
+    p->estimator.position = p->ctx.state.s;
     memcpy(p->estimator.joints.q_active, q, sizeof(p->estimator.joints.q_active));
     memcpy(p->estimator.joints.q_rate_active, qd, sizeof(p->estimator.joints.q_rate_active));
     for (int i=0; i<2; ++i) {
@@ -177,11 +276,19 @@ void HostFsmAttitude(HostFsm *p, const float roll_gyro_accel[7], const float whe
     memcpy(p->raw.imu.accel_b, roll_gyro_accel+4, sizeof(p->raw.imu.accel_b));
     p->raw.imu.pitch = -p->ctx.state.theta_b;
     p->raw.imu.yaw = p->ctx.state.phi;
+    /* 与 chassis_estimate.c 一致: FSM 的架空/倒姿判据读 ctx.sensor. */
+    p->ctx.sensor.roll = p->raw.imu.roll;
+    p->ctx.sensor.pitch = p->raw.imu.pitch;
     memcpy(p->raw.wheel_omega, wheel, sizeof(p->raw.wheel_omega));
     p->observation.roll = p->raw.imu.roll;
 }
 
 void HostFsmTiltValid(HostFsm *p, int valid) { p->raw.imu.tilt_valid = valid ? 1U : 0U; }
+
+void HostFsmUp(HostFsm *p, const float up[3])
+{
+    memcpy(p->raw.imu.up_b, up, sizeof(p->raw.imu.up_b));
+}
 
 
 void HostFsmEvents(HostFsm *p, int left_ground, int right_ground,
@@ -210,6 +317,13 @@ static void snapshot(HostFsm *p, HostFsmResult *r)
         r->output = p->ctx.mode == CHASSIS_MODE_RECOVERY ? p->ctx.input : p->output;
         memcpy(r->force, p->leg.force, sizeof(r->force));
     }
+    memset(r->joint_tau, 0, sizeof(r->joint_tau));
+    r->joint_tau_valid = p->ctx.mode == CHASSIS_MODE_RECOVERY &&
+                         p->fsm.recovery.joint_tau_valid && r->output_valid &&
+                         !p->hard_stop && !p->fsm.estop;
+    if (r->joint_tau_valid) {
+        for (int j = 0; j < 4; ++j) r->joint_tau[j] = p->fsm.recovery.joint_tau[j];
+    }
     memcpy(r->raw_output, p->balance.u, sizeof(r->raw_output));
     r->command[0] = p->ctx.command.speed;
     r->command[1] = p->ctx.command.yaw_rate;
@@ -219,6 +333,7 @@ static void snapshot(HostFsm *p, HostFsmResult *r)
     r->recovery_phase = p->fsm.recovery.phase;
     r->feedback_authority = StandupHandover_FeedbackAuthority(&p->handover);
     r->handover_alpha = p->handover.alpha;
+    r->exit_bits = p->fsm.recovery.exit_bits;
     r->mode = p->ctx.mode;
     r->armed_mask = p->fsm.mature.io.armed | (p->fsm.recovery.io.armed << 1) |
                    (p->fsm.flight.io.armed << 2) | (p->fsm.step.io.armed << 3);
@@ -246,7 +361,14 @@ void HostFsmStep(HostFsm *p, float speed, float yaw_rate, int work_mode,
                                   p->ctx.mode == CHASSIS_MODE_RECOVERY))
         StandupHandover_Observe(&p->handover, &p->observation,
             (0.5f * MODEL_M_BODY + MODEL_M_LEG_L + MODEL_M_WHEEL) * 9.81f, dt);
+    float position_before_return = p->ctx.state.s;
+    const uint8_t was_mature = p->ctx.mode == CHASSIS_MODE_MATURE;
+    const uint8_t was_init = p->fsm.mature.phase == FSM_MATURE_INIT;
     FsmCore_Step(&p->fsm, &p->ctx, &p->detect, 1, dt, p->now_ms);
+    if (p->ctx.mode == CHASSIS_MODE_MATURE &&
+        p->fsm.mature.phase == FSM_MATURE_CTRL && (!was_mature || was_init))
+        p->position_origin += position_before_return - p->ctx.state.s;
+    p->work = chassis_work_mode; /* Include a Return resetting mode/request/history. */
     snapshot(p, r);
     p->tick++;
     p->now_ms += (uint32_t)(dt * 1000.0f + 0.5f);

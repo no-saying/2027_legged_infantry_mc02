@@ -19,6 +19,336 @@ def state(**changes):
 
 
 class FsmTests(unittest.TestCase):
+    def test_atomic_returns_keep_measured_speed_offsets_and_reset_old_control_history(self):
+        for mode in ('flight', 'jump', 'step'):
+            for sign in (-1., 1.):
+                with self.subTest(mode=mode, sign=sign):
+                    fsm = FirmwareFsm(fall_seq=True)
+                    fsm.observe(state(), Q)
+                    fsm.step()
+                    fsm.lib.HostFsmSeedMotionHistory(fsm.pointer)
+                    fsm.observe(state(s=3., s_d=sign*.4, th_b=.2,
+                                      thL=.1, thR=-.08, lL=.19, lR=.20), Q)
+                    fsm.lib.HostFsmPrepareReturn(fsm.pointer, MODES[mode], sign*1.2)
+                    r = fsm.step(speed=sign*.9, yaw_rate=1.)
+                    self.assertEqual(r.mode, MODES['mature'])
+                    self.assertTrue(r.output_valid)
+                    self.assertEqual(list(r.command), [0., 0.])
+                    self.assertAlmostEqual(r.reference.speed_ref, sign*.4, places=6)
+                    limit = .5 if mode == 'step' else .8
+                    self.assertAlmostEqual(r.reference.position_ref,
+                                           sign*(limit+.4*.001), places=6)
+                    self.assertEqual(r.reference.gain_mask,
+                                     0x3ff if mode == 'step' else 0x3fe)
+                    self.assertAlmostEqual(r.reference.pitch, .197, places=6)
+                    for value, actual in zip(r.reference.leg_swing, (.01, .01)):  # 共用均值起点
+                        # MATURE_SWING_REF_RATE=1.0 rad/s, 1ms 步长
+                        self.assertAlmostEqual(abs(value-actual), .001, places=6)
+                    for value in r.reference.leg_len:
+                        self.assertAlmostEqual(value, .19, delta=.00004)
+                    debug, motion = (ct.c_float*12)(), (ct.c_float*20)()
+                    fsm.lib.HostFsmMatureDebug(fsm.pointer, debug)
+                    for i in range(2, 11):
+                        self.assertAlmostEqual(debug[i], 0., delta=.001)
+                    self.assertEqual(debug[0], 0 if mode == 'step' else 299)
+                    self.assertEqual(debug[1], 0 if mode == 'step' else 1)
+                    fsm.lib.HostFsmMotionDebug(fsm.pointer, motion)
+                    self.assertAlmostEqual(motion[0], 0., places=6)
+                    self.assertAlmostEqual(motion[1], sign*.4, places=6)
+                    self.assertAlmostEqual(motion[3], 1.7, places=6)  # KF retained in flight.
+                    fsm.observe(state(s=3.01), Q)
+                    fsm.step()
+                    fsm.lib.HostFsmMotionDebug(fsm.pointer, motion)
+                    self.assertAlmostEqual(motion[0], .01, places=5)
+
+    def test_landing_masks_position_for_exactly_300_ticks_then_restores(self):
+        fsm = FirmwareFsm(fall_seq=True)
+        fsm.observe(state(), Q)
+        fsm.step()
+        fsm.lib.HostFsmPrepareReturn(fsm.pointer, MODES['flight'], .2)
+        for _ in range(300):
+            r = fsm.step()
+            self.assertEqual(r.reference.gain_mask, 0x3fe)
+        self.assertEqual(fsm.step().reference.gain_mask, 0x3ff)
+        debug = (ct.c_float*12)()
+        fsm.lib.HostFsmMatureDebug(fsm.pointer, debug)
+        self.assertEqual(list(debug[:2]), [0., 0.])
+
+    def test_warning_and_either_bank_mask_do_not_leak_or_reenable_channels(self):
+        fsm = FirmwareFsm(fall_seq=True)
+        fsm.observe(state(), Q)
+        fsm.step()
+        for fault, left, right, expected in ((1,0,0,0x3f2),(0,1,0,0x3fc),
+                (0,0,1,0x3fc),(1,0,1,0x3f0),(0,0,0,0x3ff)):
+            fsm.lib.HostFsmMatureEvents(fsm.pointer, fault, left, right)
+            r = fsm.step(speed=.4, yaw_rate=1.)
+            self.assertEqual(r.reference.gain_mask, expected)
+            self.assertAlmostEqual(r.reference.speed_ref, .4, places=6)
+            self.assertEqual(r.reference.yaw_rate_ref, 0. if fault else 1.)
+        for _ in range(30):
+            r = fsm.step()
+        baseline = r.reference.pitch
+        fsm.lib.HostFsmMatureEvents(fsm.pointer, 0, 0, 1)
+        for _ in range(30):
+            r = fsm.step()
+        self.assertAlmostEqual(r.reference.pitch-baseline, math.radians(2), places=6)
+
+    def test_direct_speed_commands_and_one_metre_integration_guard_are_symmetric(self):
+        for sign in (-1.,1.):
+            fsm = FirmwareFsm(fall_seq=True)
+            fsm.observe(state(), Q)
+            fsm.step()
+            # Exact boundary is blocked; just inside integrates once, then stops.
+            for initial in (sign, sign*1.1):
+                fsm.lib.HostFsmPositionReference(fsm.pointer, initial)
+                r = fsm.step(speed=sign*.5)
+                self.assertAlmostEqual(r.reference.position_ref, initial, places=6)
+            fsm.lib.HostFsmPositionReference(fsm.pointer, sign*.9998)
+            r = fsm.step(speed=sign*.5)
+            self.assertAlmostEqual(r.reference.speed_ref, sign*.5, places=6)
+            self.assertAlmostEqual(r.reference.position_ref, sign*1.0003, places=6)
+            stopped = fsm.step(speed=sign*.5)
+            self.assertEqual(stopped.reference.position_ref, r.reference.position_ref)
+            self.assertEqual(fsm.step().reference.speed_ref, 0.)
+
+    def test_handover_does_not_erase_position_reference_when_moving(self):
+        fsm = FirmwareFsm(fall_seq=True)
+        fsm.observe(state(s=2.), Q)
+        fsm.step()
+        fsm.start_handover((0.,)*4)
+        fsm.observe(state(s=2.05,s_d=.3), Q)
+        r = fsm.step()
+        self.assertLess(r.handover_alpha, 1.)
+        self.assertAlmostEqual(r.reference.position_ref, 0., places=6)
+        _, err, ud, u = (ct.c_float*40)(),(ct.c_float*10)(),(ct.c_float*4)(),(ct.c_float*4)()
+        fsm.lib.HostFsmBalanceDebug(fsm.pointer,_,err,ud,u)
+        self.assertAlmostEqual(abs(err[0]), .05, places=6)
+
+    def test_return_then_mature_reset_motion_kf_minimum_height_and_work_mode(self):
+        fsm = self.ground_draw_fixture()
+        fsm.lib.HostFsmSeedMotionHistory(fsm.pointer)
+        r = None
+        for _ in range(1200):
+            fsm.observe(state(s=2.4,s_d=.8,phi=.7,th_b=-.12,
+                              thL=.03,thR=-.02,lL=.12,lR=.12), Q)
+            r = fsm.step(work_mode='gyro')
+            if r.mode == MODES['mature']:
+                break
+        self.assertEqual(r.mode, MODES['mature'])
+        debug = (ct.c_float*20)()
+        fsm.lib.HostFsmMotionDebug(fsm.pointer,debug)
+        for i in (0,1,2,3,4,6,8,9,10,11,13,14,15,17,18,19):
+            self.assertAlmostEqual(debug[i], 0., places=6)
+        self.assertAlmostEqual(debug[5], 1., places=6)
+        self.assertAlmostEqual(debug[7], .01, places=6)
+        self.assertAlmostEqual(debug[12], .12, places=6)
+        self.assertEqual(debug[16], 1.)
+        self.assertAlmostEqual(r.reference.position_ref, 0., places=6)
+        self.assertAlmostEqual(r.reference.speed_ref, 0., places=6)
+        self.assertAlmostEqual(r.reference.yaw_ref, .7, places=6)
+        self.assertAlmostEqual(r.reference.pitch, -.12, delta=.00301)
+        for actual,target in zip(r.reference.leg_len,(.12,.12)):
+            self.assertAlmostEqual(actual,target,delta=.00004)
+        # The new odometry origin persists without teleporting model geometry.
+        fsm.observe(state(s=2.41,s_d=.8,phi=.7,lL=.19,lR=.20), Q)
+        fsm.step()
+        fsm.lib.HostFsmMotionDebug(fsm.pointer,debug)
+        self.assertAlmostEqual(debug[0], .01, places=5)
+        self.assertAlmostEqual(debug[16], 1., places=6)
+
+    def ground_draw_fixture(self):
+        fsm = FirmwareFsm('recovery', fall_seq=True)
+        fsm.up((0.,0.,1.))
+        fsm.attitude(0., (0.,0.,0.), (0.,0.,9.81), (0.,0.))
+        fsm.events(ground=(True,True))
+        fsm.support((80.,80.))
+        for _ in range(300):
+            fsm.observe(state(lL=.3,lR=.3,thL=.8,thR=.8), Q)
+            r = fsm.step()
+            if r.recovery_phase == 11:
+                # DRAW_BACK 现在紧跟 YawFront 进入, 交接承重滤波需要先积累;
+                # 摆角 0.8 rad 仍大于交接门限, 不会提前触发 Return.
+                for _ in range(150):
+                    fsm.observe(state(lL=.3,lR=.3,thL=.8,thR=.8), Q)
+                    fsm.step()
+                return fsm
+        self.fail('did not enter DRAW_BACK')
+
+    def test_turnover_init_branches_on_vertical_acceleration(self):
+        # 文档式(121): a_z>0.4g 说明机体已朝上躺好, 跳过 TurnOver;
+        # 否则进入 TurnOver 扫腿.
+        fsm = FirmwareFsm('recovery', fall_seq=True)
+        fsm.up((math.sin(.1),0.,math.cos(.1)))
+        fsm.attitude(0.,(0.,0.,0.),(0.,0.,9.81),(0.,0.))
+        fsm.events(ground=(True,True))
+        for _ in range(10):
+            fsm.observe(state(lL=.3,lR=.3,th_b=.1), Q)
+            r = fsm.step()
+        self.assertIn(r.recovery_phase, (7, 11))
+
+        fsm = FirmwareFsm('recovery', fall_seq=True)
+        fsm.up((math.sin(1.),0.,math.cos(1.)))
+        fsm.attitude(0.,(0.,0.,0.),(0.,0.,9.81),(0.,0.))
+        fsm.events(ground=(True,True))
+        for _ in range(10):
+            fsm.observe(state(lL=.3,lR=.3,th_b=1.), Q)
+            r = fsm.step()
+        self.assertEqual(r.recovery_phase, 6)
+
+    def test_turnover_uses_joint_position_output(self):
+        # 翻身时前关节使用低速高扭矩控制，后关节保持腿长。
+        fsm = FirmwareFsm('recovery', fall_seq=True)
+        fsm.up((math.sin(1.), 0., math.cos(1.)))
+        fsm.attitude(0., (0.,0.,0.), (0.,0.,9.81), (0.,0.))
+        fsm.events(ground=(True,True))
+        for _ in range(60):
+            fsm.observe(state(lL=.3,lR=.3,th_b=1.), Q)
+            r = fsm.step()
+        self.assertEqual(r.recovery_phase, 6)
+        tau = list(r.joint_tau)
+        self.assertTrue(all(math.isfinite(x) for x in tau))
+        self.assertLessEqual(max(abs(x) for x in tau), 30.0 + 1e-6)
+        self.assertGreater(max(abs(x) for x in tau), 0.1)
+        self.assertEqual(list(r.output[:2]), [0., 0.])
+
+    def test_turnover_wrap_does_not_blow_up_joint_targets(self):
+        # 虚拟角在 ±π 附近时, 相对 setpoint 仍然只领先 0.3 rad, 关节力矩有界.
+        for th in (math.pi - 0.03, -math.pi + 0.03):
+            fsm = FirmwareFsm('recovery', fall_seq=True)
+            fsm.up((math.sin(1.), 0., math.cos(1.)))
+            fsm.attitude(0., (0.,0.,0.), (0.,0.,9.81), (0.,0.))
+            fsm.events(ground=(True,True))
+            for _ in range(5):
+                fsm.observe(state(lL=.3,lR=.3,thL=th,thR=th,th_b=1.), Q)
+                r = fsm.step()
+            self.assertEqual(r.recovery_phase, 6)
+            tau = list(r.joint_tau)
+            self.assertTrue(all(math.isfinite(x) for x in tau))
+            self.assertLessEqual(max(abs(x) for x in tau), 30.0 + 1e-6)
+
+    def test_turnover_stops_joint_drive_while_upright_is_confirmed(self):
+        fsm = FirmwareFsm('recovery', fall_seq=True)
+        fsm.up((math.sin(1.), 0., math.cos(1.)))
+        fsm.attitude(0., (0.,0.,0.), (0.,0.,9.81), (0.,0.))
+        for _ in range(10):
+            fsm.observe(state(lL=.3,lR=.3,th_b=1.), Q)
+            r = fsm.step()
+        self.assertEqual(r.recovery_phase, 6)
+        fsm.up((0.,0.,1.))
+        fsm.observe(state(lL=.3,lR=.3,thL=.5,thR=.5), Q)
+        r = fsm.step()
+        self.assertEqual(r.recovery_phase, 6)
+        self.assertTrue(r.joint_tau_valid)
+        self.assertLessEqual(max(abs(x) for x in r.joint_tau), 20.0 + 1e-6)
+        # 翻正后停止主动扫掠, N_over 计满后进入下一阶段.
+        for _ in range(110):
+            fsm.observe(state(lL=.3,lR=.3,thL=.5,thR=.5), Q)
+            r = fsm.step()
+        self.assertIn(r.recovery_phase, (7, 11))
+
+    def test_drawback_waits_for_length_without_abandoning_support(self):
+        fsm = self.ground_draw_fixture()
+        for _ in range(1000):
+            # Wheels carry load, but leg length is still below admission.
+            fsm.observe(state(lL=.09,lR=.09), Q)
+            r = fsm.step()
+            self.assertEqual(r.mode, MODES['recovery'])
+        self.assertEqual(r.recovery_phase, 11)
+        # 三段式 DrawBack 在 pitch 小时参考已切到收短腿目标 (0.11),
+        # 仍应保持在交接目标附近的工作区内.
+        self.assertGreaterEqual(r.reference.leg_len[0], .10)
+        self.assertLessEqual(r.reference.leg_len[0],
+                             fsm.recovery_handover_length + 1e-6)
+        # DrawBack 已改走虚拟力路径: 腿长 LegLengthCtrl (PID+重力前馈),
+        # 摆角走虚拟摆矩, 不再直接下发关节角力矩.
+        self.assertTrue(r.output_valid)
+        self.assertFalse(r.joint_tau_valid)
+        self.assertTrue(any(abs(x) > 0.0 for x in r.force) or
+                        any(abs(x) > 0.0 for x in r.output[2:]))
+        # Once the delayed length feedback catches up, the exit needs the
+        # 50 ms debounce; step through it.
+        for _ in range(400):
+            fsm.observe(state(lL=.120, lR=.120), Q)
+            r = fsm.step()
+            if r.mode == MODES['mature']:
+                break
+        self.assertEqual(r.mode, MODES['mature'])
+
+    def test_drawback_leaves_wheels_uncontrolled(self):
+        # DrawBack 靠腿撑住/摆到 0 后直接交 LQR; 轮矩恒 0.
+        fsm = self.ground_draw_fixture()
+        for pitch in (.2, -.2):
+            fsm.observe(state(lL=.12,lR=.12,thL=.4,thR=.4,th_b=pitch), Q)
+            r = fsm.step()
+            self.assertEqual(r.recovery_phase, 11)
+            self.assertEqual(list(r.output[:2]), [0., 0.])
+
+    def test_ground_handover_restores_full_speed_error_after_half_second(self):
+        fsm = FirmwareFsm('mature', fall_seq=True)
+        fsm.observe(state(), Q)
+        fsm.step()  # Mature Init clears Recovery motion history.
+        fsm.observe(state(s_d=1.2), Q)
+        fsm.start_handover((0.,0.,0.,0.))
+        fsm.step()
+        k,err,ud,u = (ct.c_float*40)(),(ct.c_float*10)(),(ct.c_float*4)(),(ct.c_float*4)()
+        fsm.lib.HostFsmBalanceDebug(fsm.pointer,k,err,ud,u)
+        self.assertAlmostEqual(abs(err[1]), .6, places=6)
+        for _ in range(501):
+            fsm.step()
+        fsm.lib.HostFsmBalanceDebug(fsm.pointer,k,err,ud,u)
+        self.assertAlmostEqual(abs(err[1]), 1., places=6)
+
+    def test_recovery_reentry_relatches_mature_attitude_reference(self):
+        fsm = FirmwareFsm('mature', fall_seq=True)
+        fsm.observe(state(th_b=.3), Q)
+        fsm.step()
+        fsm.events(recovery=True)
+        self.assertEqual(fsm.step().mode, MODES['recovery'])
+        fsm.up((0.,0.,1.))
+        fsm.attitude(0., (0.,0.,0.), (0.,0.,9.81), (0.,0.))
+        fsm.support((80.,80.))
+        for _ in range(300):
+            fsm.observe(state(lL=.12, lR=.12), Q)
+            r = fsm.step()
+            if r.mode == MODES['mature']:
+                break
+        self.assertEqual(r.mode, MODES['mature'])
+        self.assertAlmostEqual(r.reference.pitch, 0., delta=.00301)
+
+    def test_ground_recovery_swings_and_drives_together_then_hands_over(self):
+        fsm = FirmwareFsm('recovery', fall_seq=True)
+        st = state(lL=.30, lR=.30, thL=.8, thR=.8)
+        fsm.up((0., 0., 1.))
+        fsm.attitude(0., (0., 0., 0.), (0., 0., 9.81), (0., 0.))
+        fsm.events(ground=(True, True))
+        fsm.support((80., 80.))
+        for _ in range(300):
+            fsm.observe(st, Q)
+            r = fsm.step()
+            if r.recovery_phase == 11:  # DRAW_BACK telemetry ID
+                break
+        self.assertEqual(r.recovery_phase, 11)
+        self.assertEqual(r.mode, MODES['recovery'])
+        # DrawBack 已改走虚拟力路径: 腿长 LegLengthCtrl (PID+重力前馈),
+        # 摆角走虚拟摆矩, 不再直接下发关节角力矩.
+        self.assertTrue(r.output_valid)
+        self.assertFalse(r.joint_tau_valid)
+        self.assertTrue(any(abs(x) > 0.0 for x in r.force) or
+                        any(abs(x) > 0.0 for x in r.output[2:]))
+        # Angle reaches zero: no extra extension or timed settling stage.
+        # 交接需要承重滤波累计 >=20ms; 先生成承重历史, 再看是否当拍交接.
+        for _ in range(400):
+            fsm.observe(st, Q)
+            fsm.step()
+        for _ in range(1000):
+            fsm.observe(state(lL=.12, lR=.12), Q)
+            r = fsm.step()
+            if r.mode == MODES['mature']:
+                break
+        self.assertEqual(r.mode, MODES['mature'])
+        self.assertTrue(r.output_valid)
+        self.assertLess(r.handover_alpha, .01)
+
     def fixture(self, mode='mature', **changes):
         fsm = FirmwareFsm(mode)
         fsm.observe(state(**changes), Q)
@@ -27,6 +357,8 @@ class FsmTests(unittest.TestCase):
     def test_first_command_is_shaped_and_position_integrated_once(self):
         for sign in (-1., 1.):
             fsm = self.fixture()
+            entry = fsm.step(speed=sign)
+            self.assertEqual(entry.command[0], 0.)  # Init clears commands once.
             r = fsm.step(speed=sign)
             self.assertEqual(r.command[0], sign)
             self.assertGreater(sign*r.reference.speed_ref, 0.)
@@ -122,7 +454,7 @@ const float lqr_ident_ud[2][4]={{VALUE,VALUE,-1.f,-1.f},{VALUE,VALUE,-1.f,-1.f}}
                     r = fsm.step(speed=cmd)
                     for i in range(2):
                         angle = r.reference.leg_swing[i]
-                        self.assertLessEqual(abs(angle-previous[i]), .000151)
+                        self.assertLessEqual(abs(angle-previous[i]), .005001)
                         self.assertAlmostEqual(r.reference.leg_swing_dot[i],
                                                (angle-previous[i])/.001, delta=2.e-5)
                         previous[i] = angle
@@ -177,6 +509,7 @@ const float lqr_ident_ud[2][4]={{VALUE,VALUE,-1.f,-1.f},{VALUE,VALUE,-1.f,-1.f}}
         fsm.use_fault_detect()
         fsm.observe(state(), Q)
         fsm.attitude(0., (0.,0.,0.), (0.,0.,9.81), (0.,0.))
+        fsm.up((0.,0.,1.))
         fsm.events(ground=(False,False))
         fsm.support((0.,0.))
         for _ in range(2000):
@@ -217,6 +550,7 @@ const float lqr_ident_ud[2][4]={{VALUE,VALUE,-1.f,-1.f},{VALUE,VALUE,-1.f,-1.f}}
             self.assertAlmostEqual(actual, expected, delta=2.e-5)
         for _ in range(100):
             r = fsm.step()
+            # 50 ms 过渡包络内保留启动力矩到 20 N·m, 之后收回到 12.
             self.assertLessEqual(max(abs(v) for v in r.output[2:]), 20.)
         self.assertEqual(r.feedback_authority, 1.)
         self.assertLessEqual(max(abs(v) for v in r.output[2:]), 12.)

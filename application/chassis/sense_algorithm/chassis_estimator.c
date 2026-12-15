@@ -28,12 +28,39 @@ void ChassisEstimator_Reset(ChassisEstimator_t *est)
     WheelOdometry_Reset();
     est->position = 0.0f;
     est->trust = 0.0f;
+    est->still_time = 0.0f;
     est->valid = 0U;
 }
 
 float ChassisEstimator_Trust(const ChassisEstimator_t *est)
 {
     return (est != 0) ? est->trust : 0.0f;
+}
+
+void ChassisEstimator_RebasePosition(ChassisEstimator_t *est, ChassisCtx_t *ctx)
+{
+    if (est != 0) est->position = 0.0f;
+    if (ctx != 0) ctx->state.s = 0.0f;
+}
+
+void ChassisEstimator_RecoveryReturn(ChassisEstimator_t *est, ChassisCtx_t *ctx)
+{
+    int i;
+    if (est == 0 || ctx == 0)
+        return;
+    SlipObserver_Reset(&est->slip);
+    SpeedKF_Reset(&est->kf);
+    WheelOdometry_Reset();
+    memset(&est->odom, 0, sizeof(est->odom));
+    est->position = est->trust = 0.0f;
+    est->still_time = 0.0f;
+    ctx->state.s = ctx->state.s_dot = 0.0f;
+    ctx->ref.position_ref = ctx->ref.speed_ref = 0.0f;
+    ctx->command.speed = ctx->command.yaw_rate = 0.0f;
+    for (i = 0; i < CHASSIS_WHEEL_NUM; ++i)
+        ctx->sensor.wheel_speed[i] = 0.0f;
+    /* Physical encoders/IMU are not reset. Next sensor update observes actual
+     * motion again; Return cannot make a moving robot physically stationary. */
 }
 
 int ChassisEstimator_Update(ChassisEstimator_t *est, const SensorRaw_t *raw,
@@ -74,8 +101,8 @@ int ChassisEstimator_Update(ChassisEstimator_t *est, const SensorRaw_t *raw,
     /* 2. 轮速补偿 */
     WheelOdometry_Update(&est->joints, raw->wheel_omega, &raw->imu, dt, &est->odom);
 
-    /* 3. 支持力 */
-    SupportForce_Update(&est->joints, &est->support);
+    /* 3. 支持力 (世界系腿角需要车体俯仰: 模型 theta_b = -IMU pitch) */
+    SupportForce_Update(&est->joints, -raw->imu.pitch, &est->support);
 
     /* 4. 滑移信任 */
     SlipObserver_Step(&est->slip, est->odom.left, est->odom.right,
@@ -91,13 +118,12 @@ int ChassisEstimator_Update(ChassisEstimator_t *est, const SensorRaw_t *raw,
     /* 静止锚定: 两轮长时间不转 <=> 地面速度必为 0。没有这一步, 加速度计零偏
      * 会积分出几 m/s 的假速度, 进而触发异常检测 DANGEROUS 卡在 DEAD。 */
     {
-        static float still_time;
         if (!airborne && fabsf(est->odom.left) < 0.05f &&
             fabsf(est->odom.right) < 0.05f)
-            still_time += dt;
+            est->still_time += dt;
         else
-            still_time = 0.0f;
-        if (still_time > 0.2f)
+            est->still_time = 0.0f;
+        if (est->still_time > 0.2f)
         {
             SpeedKF_SetVelocity(&est->kf, 0.0f);
             v = 0.0f;

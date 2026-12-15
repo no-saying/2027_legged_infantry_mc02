@@ -87,7 +87,9 @@ class RecoveryScene:
         roll = np.arctan2(-R[2,0],R[2,2])
         yaw = np.arctan2(-R[0,1], R[1,1])
         local = np.zeros(6)
-        mujoco.mj_objectVelocity(m,d,mujoco.mjtObj.mjOBJ_BODY,self.base,local,1)
+        # BODY uses the CAD inertial principal axes (ximat), which need not
+        # coincide with chassis axes. XBODY reports the actual body frame.
+        mujoco.mj_objectVelocity(m,d,mujoco.mjtObj.mjOBJ_XBODY,self.base,local,1)
         st = dict(s=self.s, s_d=float(d.qvel[:3] @ np.array([-np.sin(yaw),np.cos(yaw),0.])),
                   th_b=pitch, pr=local[0], phi=yaw, phi_d=local[2])
         q_actual, qd = active_state(m,d)
@@ -118,6 +120,10 @@ class RecoveryScene:
         support = [0.,0.]
         for c in range(d.ncon):
             contact = d.contact[c]
+            # Wheel/body contact is an internal force, not floor support.
+            if not (m.geom_bodyid[contact.geom1] == 0 or
+                    m.geom_bodyid[contact.geom2] == 0):
+                continue
             for i,g in enumerate(self.wheel_geoms):
                 if g not in (contact.geom1,contact.geom2):
                     continue
@@ -125,14 +131,24 @@ class RecoveryScene:
                 mujoco.mj_contactForce(m,d,c,f)
                 support[i] += abs(float(contact.frame.reshape(3,3).T[2] @ f[:3]))
         wheel = d.qvel[m.jnt_dofadr[self.wheels]] * [-1.,1.]
-        # Specific acceleration at IMU: a - gravity, transformed to body.
+        # Populate post-constraint acceleration, including contact reactions.
+        # MuJoCo's cacc already includes the -gravity term: subtracting gravity
+        # again would report 2g at rest and 1g in free fall.
+        mujoco.mj_rnePostConstraint(m,d)
         acc = np.zeros(6)
-        mujoco.mj_objectAcceleration(m,d,mujoco.mjtObj.mjOBJ_BODY,self.base,acc,0)
-        specific = R.T @ (acc[3:]-m.opt.gravity)
-        return st, q, qd, roll, [local[1],-local[0],local[2]], specific, wheel, ground, support
+        mujoco.mj_objectAcceleration(m,d,mujoco.mjtObj.mjOBJ_XBODY,self.base,acc,0)
+        specific = R.T @ acc[3:]
+        specific_imu = np.array([specific[1], -specific[0], specific[2]])
+        return st, q, qd, roll, [local[1],-local[0],local[2]], specific_imu, wheel, ground, support
 
     def step(self, fsm=None):
-        values = self.sensors(rotary=fsm is not None and getattr(self, 'rotary_mode', True))
+        rotary = fsm is not None and fsm.mode == 3
+        if rotary and not getattr(self, 'rotary_mode', False):
+            # Match ChassisEstimator_Update: unwrap from the fresh entry pose,
+            # never reuse a tracker last observed before the power-on delay.
+            self.output.lib.HostRotaryReset(self.tracker)
+        values = self.sensors(rotary=rotary)
+        self.rotary_mode = rotary
         st,q,qd,roll,gyro,acc,wheel,ground,support = values
         result = None
         if fsm is not None:
@@ -140,13 +156,18 @@ class RecoveryScene:
             fsm.observe(st,q,qd)
             fsm.attitude(roll,gyro,acc,wheel)
             gravity_row = self.data.xmat[self.base].reshape(3,3)[2]
+            fsm.up((gravity_row[1], -gravity_row[0], gravity_row[2]))
             fsm.lib.HostFsmTiltValid(fsm.pointer, int(gravity_row[0]**2+gravity_row[2]**2 > .01 and
                                                       gravity_row[1]**2+gravity_row[2]**2 > .01))
             fsm.support(support)
             result = fsm.step()
-            self.rotary_mode = result.mode == 3
+            # The estimate was sampled before the FSM changed mode. Keep the
+            # continuous-angle map on the first Mature tick, as chassis.c does.
+            output_rotary = result.mode == 3 or rotary
             self.output.apply(self.model,self.data,result.force,result.output,
-                              rotary=(result.mode == 3), q=q, qd=qd)
+                              rotary=output_rotary, q=q, qd=qd,
+                              joint_tau=result.joint_tau if result.joint_tau_valid else None,
+                              gas_force=sim.gas_spring_forces(self.model,self.data))
         else:
             self.data.ctrl[:] = 0.
         sim.step_control_period(self.model,self.data)

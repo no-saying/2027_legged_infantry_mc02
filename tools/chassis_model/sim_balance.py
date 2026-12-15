@@ -21,6 +21,7 @@
 import os
 from functools import lru_cache
 from pathlib import Path
+import ctypes as ct
 import numpy as np, mujoco, re, time
 from scipy.optimize import least_squares
 from scipy.linalg import expm, solve_discrete_are
@@ -33,6 +34,7 @@ PHYSICS_SUBSTEPS=10
 
 def step_control_period(model,data):
     """Advance 1 ms of physics while holding the current control for 10 substeps."""
+    apply_gas_spring(model,data)
     for _ in range(PHYSICS_SUBSTEPS):
         mujoco.mj_step(model,data)
 
@@ -135,14 +137,20 @@ def build_xml(floor_z, bench_height=None, xml_path='/tmp/bal_scene.xml',
     # and leg envelope when the chassis falls.
     # Wheel STL convex hulls have an off-axis contact edge (one CAD wheel
     # touches ~39 mm away from the axle). Keep the visual mesh, but use a
-    # cylinder fitted to measured CAD radius=73.5 mm and width=57 mm. Its
-    # local z axis follows the wheel hinge's local z axis, which is world X.
-    wheel_colliders=(('wheel_R','mesh_3'),('wheel_L','mesh_10'))
-    for body_name,mesh_name in wheel_colliders:
+    # cylinder fitted to CAD radius=73.5 mm with half-height=14.25 mm (width halved),
+    # centered on each wheel mesh's actual lateral envelope. Its local z follows
+    # the wheel hinge local z axis, which is world X.
+    # Wheel STL meshes are offset slightly outboard of the wheel hinge origin
+    # (R center +5.45 mm along wheel local +z, L center -10.45 mm). Center the
+    # collision cylinder on the actual tire envelope; otherwise it extends
+    # 5-10 mm too far inward toward the chassis.
+    wheel_colliders=(('wheel_R','mesh_3',0.00545),('wheel_L','mesh_10',-0.01045))
+    for body_name,mesh_name,zoffset in wheel_colliders:
         pattern=rf'(<body name="{re.escape(body_name)}"[^>]*>)(.*?)(<geom type="mesh" mesh="{mesh_name}"[^>]*?)(\s*/>)'
-        replacement=(rf'\1\n            <geom type="cylinder" size="0.0735 0.0285" '
-                     rf'contype="1" conaffinity="1" friction="1 0.01 0.001" '
-                     rf'solref="0.003 1" solimp="0.95 0.99 0.001" />\2'
+        replacement=(rf'\1\n            <geom type="cylinder" size="0.0735 0.01425" '
+                     rf'contype="1" conaffinity="1" friction="0.7 0.01 0.001" priority="1" '
+                     rf'solref="0.003 1" solimp="0.95 0.99 0.001" '
+                     rf'pos="0 0 {zoffset:.5f}" />\2'
                      rf'\3 contype="0" conaffinity="0"\4')
         t,nmatch=re.subn(pattern,replacement,t,count=1,flags=re.S)
         if nmatch != 1:
@@ -158,6 +166,9 @@ def build_xml(floor_z, bench_height=None, xml_path='/tmp/bal_scene.xml',
                    f'pos="0 0 {bench_z:.6f}" friction="1 0.01 0.001" contype="1" conaffinity="1" '
                    f'solref="0.003 1" solimp="0.95 0.99 0.001" rgba="0.4 0.5 0.6 0.6" />')
     t=t.replace('<worldbody>',f'<worldbody>{bench_xml}\n    <geom name="floor" type="plane" size="10 10 0.1" pos="0 0 {floor_z:.6f}" friction="1 0.01 0.001" contype="1" conaffinity="1" solref="0.003 1" solimp="0.95 0.99 0.001" />',1)
+    if free_base:
+        from collision_geometry import refine_base_wheel_collision
+        t = refine_base_wheel_collision(t)
     # CAD link meshes overlap at joints by design. Exclude base/link and
     # same-leg self pairs while retaining collisions of every link with the
     # floor and collisions between the left/right mechanisms.
@@ -283,7 +294,97 @@ firmware_output = FirmwareOutput()
 
 
 def apply_firmware_output(model, data, force, u):
-    return firmware_output.apply(model, data, force, u)
+    return firmware_output.apply(model, data, force, u,
+                                 gas_force=gas_spring_forces(model, data))
+
+
+# ---- 气弹簧物理模型 (与 gas_spring.c 静态表同步) --------------------------
+# MJCF XML 无法直接表达按虚拟腿长查表的非线性被动弹簧，所以在每个控制周期
+# 用固件同一张表 (解析自 gas_spring.c) 计算 F_l(L) 并作为主动关节广义力施加。
+# 控制器侧补偿仍由 GAS_SPRING_ENABLE 决定 (本机默认 0)；若启用, 两边自动同步。
+GAS_SPRING_SIM_ENABLE = os.environ.get('CHASSIS_GAS_SPRING_SIM', '1') != '0'
+class _GasLegVirtual(ct.Structure):
+    _fields_=[('length',ct.c_float),('swing',ct.c_float),
+              ('jacobian',(ct.c_float*2)*2)]
+_gas_lib_ready=False
+
+
+@lru_cache(maxsize=1)
+def gas_spring_table():
+    source=_repo_file('application','chassis','balance_task','gas_spring.c').read_text(encoding='utf-8')
+    def arr(name):
+        match=re.search(rf'{name}\[\]\s*=\s*\{{([^}}]+)\}};', source, re.S)
+        if not match:
+            raise RuntimeError(f'missing gas spring table array: {name}')
+        return np.array([float(t.strip().rstrip('f'))
+                         for t in match.group(1).split(',') if t.strip()])
+    lens=arr('gs_len_m')
+    forces=arr('gs_force_l_n')
+    if len(lens)!=len(forces) or len(lens)<2:
+        raise RuntimeError('invalid gas spring table')
+    order=np.argsort(lens)
+    return lens[order], forces[order]
+
+
+def gas_spring_force_l(length):
+    lens,forces=gas_spring_table()
+    return float(np.interp(length,lens,forces))
+
+
+def gas_spring_forces(model, data):
+    """Controller-equivalent gas spring force pair [left, right] for this state.
+
+    The firmware leg controller subtracts these forces from its leg-length
+    command; OutputMap needs them too so its couple_k decoupling moment uses
+    the net (actuator + spring) leg force. Must match GasSpring_Eval.
+    """
+    if not GAS_SPRING_SIM_ENABLE:
+        return None
+    global _gas_lib_ready
+    names=('thigh_R','rocker_R1_joint','thigh_L','rocker_L1_joint ')
+    jids=[mujoco.mj_name2id(model,mujoco.mjtObj.mjOBJ_JOINT,n) for n in names]
+    if any(j<0 for j in jids):
+        return None
+    lib=firmware_output.lib
+    if not _gas_lib_ready:
+        lib.LegKinematics_ForwardRotary.argtypes=[
+            ct.c_int,ct.c_float,ct.c_float,ct.POINTER(_GasLegVirtual)]
+        _gas_lib_ready=True
+    forces=[0.0,0.0]
+    for side,f,r in ((1,0,1),(0,2,3)):
+        qf=float(data.qpos[model.jnt_qposadr[jids[f]]])
+        qr=float(data.qpos[model.jnt_qposadr[jids[r]]])
+        leg=_GasLegVirtual()
+        lib.LegKinematics_ForwardRotary(side,qf,qr,ct.byref(leg))
+        if np.isfinite(leg.length):
+            forces[side]=gas_spring_force_l(float(leg.length))
+    return (float(forces[0]),float(forces[1]))
+
+
+def apply_gas_spring(model, data):
+    """Apply physical gas spring force F_l(L) on both legs as joint torques."""
+    if not GAS_SPRING_SIM_ENABLE:
+        return
+    global _gas_lib_ready
+    names=('thigh_R','rocker_R1_joint','thigh_L','rocker_L1_joint ')
+    jids=[mujoco.mj_name2id(model,mujoco.mjtObj.mjOBJ_JOINT,n) for n in names]
+    if any(j<0 for j in jids):
+        return
+    lib=firmware_output.lib
+    if not _gas_lib_ready:
+        lib.LegKinematics_ForwardRotary.argtypes=[
+            ct.c_int,ct.c_float,ct.c_float,ct.POINTER(_GasLegVirtual)]
+        _gas_lib_ready=True
+    for side,f,r in ((1,0,1),(0,2,3)):
+        qf=float(data.qpos[model.jnt_qposadr[jids[f]]])
+        qr=float(data.qpos[model.jnt_qposadr[jids[r]]])
+        leg=_GasLegVirtual()
+        lib.LegKinematics_ForwardRotary(side,qf,qr,ct.byref(leg))
+        if not np.isfinite(leg.length):
+            continue
+        F=gas_spring_force_l(float(leg.length))
+        data.qfrc_applied[model.jnt_dofadr[jids[f]]]=leg.jacobian[0][0]*F
+        data.qfrc_applied[model.jnt_dofadr[jids[r]]]=leg.jacobian[0][1]*F
 
 
 # 阶段1: floor=-999 求站立姿态
@@ -589,8 +690,8 @@ def bench_lqr_command(K_tab, ud_tab, grid, st, s_ref0,
         for index in range(2,4):
             delta=-INT_GAIN_THB*(next_ithb-int_state['ithb'])
             candidate=feedback[index]-INT_GAIN_THB*next_ithb
-            if ((delta>0.0 and candidate>12.0) or
-                    (delta<0.0 and candidate< -12.0)):
+            if ((delta>0.0 and candidate>20.0) or
+                    (delta<0.0 and candidate< -20.0)):
                 next_ithb=int_state['ithb']
         int_state['isd']=next_isd
         int_state['ithb']=next_ithb
@@ -599,6 +700,7 @@ def bench_lqr_command(K_tab, ud_tab, grid, st, s_ref0,
     u[2:4] -= 20.0*int_state['ithb']
     if not return_prelimit:
         u[0:2]=np.clip(u[0:2],-3.0,3.0)
+        # 与固件 LQR_LEG_TORQUE_MAX=12 一致 (关节 30 N·m 并为腿长环留余量).
         u[2:4]=np.clip(u[2:4],-12.0,12.0)
     soft_limited_sides=((st['thL'],st['thR'])
                         if apply_soft_limit and not return_prelimit else ())

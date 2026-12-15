@@ -20,6 +20,7 @@ typedef struct
     uint8_t valid;
 } SupportForce_t;
 
-void SupportForce_Update(const JointState_t *joints, SupportForce_t *out);
+void SupportForce_Update(const JointState_t *joints, float body_pitch,
+                         SupportForce_t *out);
 
 #endif /* CHASSIS_SUPPORT_FORCE_H */

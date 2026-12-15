@@ -9,6 +9,9 @@
 #include "joint_state.h"
 #include "wheel_odometry.h"
 
+/* Detection and Mature reference generation share the same pitch offset. */
+#define CROSS_BANK_PITCH_BIAS_RAD (2.0f * 0.017453292519943295f)
+
 typedef struct
 {
     uint8_t active;

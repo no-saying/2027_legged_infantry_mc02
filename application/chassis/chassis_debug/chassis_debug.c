@@ -21,6 +21,7 @@
 /* ---- 命令实例 (Ozone/USB 直接改这些变量) ---- */
 ChassisBenchCmd_t chassis_bench;
 volatile float chassis_gravity_ff_scale = 0.0f;
+ChassisHoldCmd_t chassis_hold[4];
 ChassisLegTestCmd_t chassis_legtest;
 ChassisWheelSpeedTest_t chassis_wheelspeed;
 ChassisLqrTestCmd_t chassis_lqrtest;
@@ -33,8 +34,22 @@ ChassisHipTestCmd_t chassis_hiptest;
 /* ---- 各模式触发序号/起始时刻 (改变 seq 触发一次) ---- */
 static uint32_t bench_last_seq;
 static uint32_t bench_t0;
+/* 气弹簧安全: 台架力矩指令超时后按 1 s 斜坡卸力.
+ * 直接清零会让气弹簧瞬间把腿弹开; 急停仍然立即清零. */
+#define BENCH_RELEASE_MS 1000U
+/* 台架 H 腿长测试的摆角闭环: 参考车腿长/摆角两个环始终同时工作,
+ * 只做阻尼压不住气弹簧的 M_theta, 必须把摆角保持住. */
+#define LEGTEST_SWING_KP 20.0f   /* N·m/rad */
+#define LEGTEST_SWING_KD 1.0f    /* N·m·s/rad */
+#define LEGTEST_SWING_M_MAX 12.0f
+static uint8_t bench_was_active;
+static uint8_t bench_release_active;
+static uint32_t bench_release_t0;
+static float bench_last_leg[4];
+static float bench_last_wheel[CHASSIS_WHEEL_NUM];
 static uint32_t legtest_last_seq;
 static uint32_t legtest_t0;
+static float legtest_sw_ref[CHASSIS_LEG_NUM];
 static uint32_t wheelspeed_last_seq;
 static uint32_t wheelspeed_t0;
 static uint32_t lqrtest_last_seq;
@@ -94,10 +109,60 @@ uint8_t ChassisDebug_Poll(ChassisDebugCtx *c, float dt)
     }
     if (tmo == 0U || tmo > 1000U)
         tmo = 200U;
-    if (chassis_bench.magic == CHASSIS_BENCH_MAGIC &&
-        bench_last_seq != 0U && c->fsm->estop == 0U &&
-        (uint32_t)(now - bench_t0) < tmo)
-        modes |= CHASSIS_DEBUG_MODE_BENCH;
+    {
+        uint8_t bench_active = (uint8_t)(chassis_bench.magic == CHASSIS_BENCH_MAGIC &&
+            bench_last_seq != 0U && c->fsm->estop == 0U &&
+            (uint32_t)(now - bench_t0) < tmo);
+        if (bench_active)
+        {
+            bench_was_active = 1U;
+            bench_release_active = 0U;
+        }
+        else if (bench_was_active)
+        {
+            /* 第一次超时: 锁存最后力矩. 急停直接清零, 其余按斜坡卸力. */
+            bench_was_active = 0U;
+            for (i = 0; i < 4; ++i)
+                bench_last_leg[i] = chassis_bench.leg[i];
+            for (i = 0; i < CHASSIS_WHEEL_NUM; ++i)
+                bench_last_wheel[i] = chassis_bench.wheel[i];
+            if (c->fsm->estop)
+            {
+                for (i = 0; i < 4; ++i)
+                    chassis_bench.leg[i] = 0.0f;
+                for (i = 0; i < CHASSIS_WHEEL_NUM; ++i)
+                    chassis_bench.wheel[i] = 0.0f;
+            }
+            else
+            {
+                bench_release_active = 1U;
+                bench_release_t0 = now;
+            }
+        }
+        if (bench_release_active)
+        {
+            uint32_t elapsed = (uint32_t)(now - bench_release_t0);
+            if (elapsed < BENCH_RELEASE_MS)
+            {
+                float scale = 1.0f - (float)elapsed / (float)BENCH_RELEASE_MS;
+                for (i = 0; i < 4; ++i)
+                    chassis_bench.leg[i] = bench_last_leg[i] * scale;
+                for (i = 0; i < CHASSIS_WHEEL_NUM; ++i)
+                    chassis_bench.wheel[i] = bench_last_wheel[i] * scale;
+                bench_active = 1U;
+            }
+            else
+            {
+                for (i = 0; i < 4; ++i)
+                    chassis_bench.leg[i] = 0.0f;
+                for (i = 0; i < CHASSIS_WHEEL_NUM; ++i)
+                    chassis_bench.wheel[i] = 0.0f;
+                bench_release_active = 0U;
+            }
+        }
+        if (bench_active)
+            modes |= CHASSIS_DEBUG_MODE_BENCH;
+    }
 
     /* ---- 腿长闭环 (H) ---- */
     tmo = chassis_legtest.timeout_ms;
@@ -106,6 +171,12 @@ uint8_t ChassisDebug_Poll(ChassisDebugCtx *c, float dt)
     {
         legtest_last_seq = chassis_legtest.seq;
         legtest_t0 = now;
+        /* 锁存当前摆角作为 H 测试的摆角参考: 腿长扫描时摆角保持不走. */
+        for (i = 0; i < CHASSIS_LEG_NUM; ++i)
+        {
+            float sw = c->estimator->joints.leg[i].swing;
+            legtest_sw_ref[i] = isfinite(sw) ? sw : 0.0f;
+        }
     }
     /* timeout_ms==0 表示持续保持腿长, 直到急停或再次发 H */
     if (tmo > 60000U)
@@ -202,8 +273,8 @@ void ChassisDebug_Apply(ChassisDebugCtx *c, uint8_t modes, uint32_t tick)
             DMMotorInstance *m = c->leg_motors[i];
             if (m != NULL && isfinite(tq) && tq != 0.0f)
             {
-                if (tq > 10.0f) tq = 10.0f;
-                if (tq < -10.0f) tq = -10.0f;
+                if (tq > 30.0f) tq = 30.0f;
+                if (tq < -30.0f) tq = -30.0f;
                 m->motor_settings.outer_loop_type = OPEN_LOOP;
                 m->motor_settings.close_loop_type = OPEN_LOOP;
                 DMMotorSetRef(m, tq);
@@ -245,6 +316,20 @@ void ChassisDebug_Apply(ChassisDebugCtx *c, uint8_t modes, uint32_t tick)
                                      chassis_legtest.leg_len[i], 0.002f);
         }
         memset(&u, 0, sizeof(u));
+        /* 摆角 PD 保持 (参考车腿长/摆角双环): 锁存参考, 不让弹簧 M_θ 把腿甩开 */
+        for (i = 0; i < CHASSIS_LEG_NUM; ++i)
+        {
+            float sw = c->estimator->joints.leg[i].swing;
+            float thd = c->estimator->joints.leg[i].swing_dot;
+            float m;
+            if (!isfinite(sw)) sw = legtest_sw_ref[i];
+            if (!isfinite(thd)) thd = 0.0f;
+            m = -(LEGTEST_SWING_KP * (sw - legtest_sw_ref[i])
+                  + LEGTEST_SWING_KD * thd);
+            if (m > LEGTEST_SWING_M_MAX) m = LEGTEST_SWING_M_MAX;
+            if (m < -LEGTEST_SWING_M_MAX) m = -LEGTEST_SWING_M_MAX;
+            u.leg_torque[i] = m;
+        }
         OutputMap_Apply(&c->estimator->joints, c->leg_ctrl, &u,
                         c->wheel_motors, c->leg_motors, 1U);
     }
@@ -355,6 +440,7 @@ typedef struct
     uint8_t init;
     float len[CHASSIS_LEG_NUM];
     float swing[CHASSIS_LEG_NUM];
+    float swing_rate_f[CHASSIS_LEG_NUM]; /* 40ms 低通, 压 DM 速率反馈高频极限环 */
     uint16_t push_cnt; /* 人手推腿让位计数 (0.2s 重新锁存) */
 } ChassisParkHold;
 static ChassisParkHold park;
@@ -380,6 +466,7 @@ uint8_t ChassisDebugParkHold(ChassisDebugCtx *c, uint32_t tick, uint8_t active)
         {
             park.len[i] = c->estimator->joints.leg[i].length;
             park.swing[i] = c->estimator->joints.leg[i].swing;
+            park.swing_rate_f[i] = 0.0f;
         }
         park.push_cnt = 0U;
         park.init = 1U;
@@ -435,13 +522,18 @@ uint8_t ChassisDebugParkHold(ChassisDebugCtx *c, uint32_t tick, uint8_t active)
     }
     for (i = 0; i < CHASSIS_LEG_NUM; i++)
     {
-        float f = c->leg_ctrl->force[i];
-        if (f > 30.0f) f = 30.0f;
-        if (f < -30.0f) f = -30.0f;
-        c->leg_ctrl->force[i] = f;
+        /* force 已包含 -gas_force 的气弹簧补偿。这里限的是"抵消弹簧后"
+         * 的净保持力 ±30N；若直接夹 force 会把 -100~-200N 的补偿削成
+         * -30N，气弹簧反而把腿推开，到长腿段弹簧反号形成来回振荡。 */
+        float spring = c->leg_ctrl->gas_force[i];
+        float hold = c->leg_ctrl->force[i] + spring;
+        if (hold > 30.0f) hold = 30.0f;
+        if (hold < -30.0f) hold = -30.0f;
+        c->leg_ctrl->force[i] = hold - spring;
     }
     {
         static ChassisVirtualInput_t u0;
+        const float alpha = 0.001f / (0.040f + 0.001f);
         memset(&u0, 0, sizeof(u0));
         for (i = 0; i < CHASSIS_LEG_NUM; i++)
         {
@@ -449,15 +541,18 @@ uint8_t ChassisDebugParkHold(ChassisDebugCtx *c, uint32_t tick, uint8_t active)
             float thd = c->estimator->joints.leg[i].swing_dot;
             float m;
             if (!isfinite(th)) th = park.swing[i];
-            if (!isfinite(thd)) thd = 0.0f;
-            m = 120.0f * (park.swing[i] - th) - 6.0f * thd;
+            if (isfinite(thd))
+                park.swing_rate_f[i] += (thd - park.swing_rate_f[i]) * alpha;
+            m = 120.0f * (park.swing[i] - th)
+                - 2.0f * park.swing_rate_f[i];
             if (m > 10.0f) m = 10.0f;
             if (m < -10.0f) m = -10.0f;
             u0.leg_torque[i] = m;
         }
-        if (OutputMap_Apply(&c->estimator->joints, c->leg_ctrl,
-                            &u0, c->wheel_motors, c->leg_motors,
-                            1U) == 0)
+        if ((c->estimator->rotary_active ? OutputMap_ApplyRotary
+                                         : OutputMap_Apply)
+                (&c->estimator->joints, c->leg_ctrl,
+                 &u0, c->wheel_motors, c->leg_motors, 1U) == 0)
             return 1U;
     }
     return 0U;

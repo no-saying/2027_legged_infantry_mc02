@@ -3,6 +3,7 @@
  * @brief Jump 子状态机 (阶段/计时骨架)
  */
 #include "fsm_jump.h"
+#include <math.h>
 
 #define MASK_JUMP   0x3FCU
 #define MASK_MATURE 0x3FFU
@@ -13,8 +14,13 @@ void FsmJump_Enter(FsmJump_t *j, ChassisCtx_t *ctx)
         return;
     j->phase = FSM_JUMP_INIT;
     j->time = 0.0f;
+    j->ds = 0.0f;
     if (ctx != 0)
+    {
+        float ds = ctx->ref.position_ref - ctx->state.s;
+        j->ds = isfinite(ds) ? fmaxf(-0.8f, fminf(0.8f, ds)) : 0.0f;
         ctx->ref.gain_mask = MASK_JUMP;
+    }
 }
 
 int FsmJump_Step(FsmJump_t *j, ChassisCtx_t *ctx,
@@ -79,6 +85,7 @@ int FsmJump_Step(FsmJump_t *j, ChassisCtx_t *ctx,
         ctx->ref.leg_swing[0] = ctx->state.theta_l[0];
         ctx->ref.leg_swing[1] = ctx->state.theta_l[1];
         ctx->ref.pitch = ctx->state.theta_b;
+        ctx->ref.position_ref = ctx->state.s + j->ds;
         ctx->ref.gain_mask = MASK_MATURE;
         return 1;
 

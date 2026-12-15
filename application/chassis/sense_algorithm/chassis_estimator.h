@@ -24,6 +24,7 @@ typedef struct
     SupportForce_t support;
     float position;       /* s, m */
     float trust;          /* 当前轮速信任 */
+    float still_time;     /* 静止锚定计时，Return/Reset 一并清零 */
     JointRotationTracker rotary_tracker;
     uint8_t rotary_active;
     uint8_t valid;
@@ -32,6 +33,13 @@ typedef struct
 
 void ChassisEstimator_Init(ChassisEstimator_t *est);
 void ChassisEstimator_Reset(ChassisEstimator_t *est);
+
+/* Mature Init: new longitudinal origin, retaining measured velocity/KF. */
+void ChassisEstimator_RebasePosition(ChassisEstimator_t *est, ChassisCtx_t *ctx);
+
+/* Recovery Return: rebase longitudinal motion, reset speed KF/history, but
+ * retain joint coordinates, attitude, contact and current output validity. */
+void ChassisEstimator_RecoveryReturn(ChassisEstimator_t *est, ChassisCtx_t *ctx);
 
 /**
  * @param airborne 1 = 腾空(检测层给出; 暂由调用方传 0)
