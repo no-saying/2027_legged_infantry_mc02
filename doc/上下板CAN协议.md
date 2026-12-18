@@ -8,13 +8,13 @@
 | ID | 方向 | 名称 | 周期 | 结构体 |
 |---|---|---|---|---|
 | 0x312 | 云台板 → 底盘板 | MOTION 运动指令 | 200 Hz | `Chassis_Ctrl_Motion_s` |
-| 0x313 | 云台板 → 底盘板 | HEADING 航向/模式 | 100 Hz | `Chassis_Ctrl_Heading_s` |
+| 0x313 | 云台板 → 底盘板 | HEADING 航向/模式 | 50 Hz | `Chassis_Ctrl_Heading_s` |
 | 0x314 | 云台板 → 底盘板 | AUX 辅助设置 | 50 Hz | `Chassis_Ctrl_Aux_s` |
 | 0x311 | 底盘板 → 云台板 | STATE 运动/姿态反馈 | 100 Hz | `Chassis_Fb_State_s` |
 | 0x315 | 底盘板 → 云台板 | LEG 腿部反馈 | 100 Hz | `Chassis_Fb_Leg_s` |
 | 0x316 | 底盘板 → 云台板 | STATUS 状态反馈 | 100 Hz | `Chassis_Fb_Status_s` |
 
-- 物理层：CAN1，1 Mbps，标准帧。
+- 物理层：CAN 标准帧（云台板 `hcan1` ↔ 底盘板 `hcan2`），1 Mbps；结构体 little-endian、总长 8 字节。
 - 保留字段写 0；接收方忽略。
 - 定点比例在各表注明。
 
@@ -38,7 +38,7 @@
 | 2 | uint8 | work_mode | `ChassisWorkMode_e`：0 Depart / 1 Follow / 2 Gyro |
 | 3 | uint8 | chassis_mode | `chassis_mode_e`：0 ZERO_FORCE / 1 ROTATE / 2 NO_FOLLOW / 3 FOLLOW |
 | 4 | uint8 | leg_mode | `chassis_mode_leg`：0 HANGOFF / 1 HANG / 2 JUMP |
-| 5 | uint8 | flags | bit0 超电使能；bit1 UI 初始化；bit2 腿电源；bit3 反向 |
+| 5 | uint8 | flags | bit0 超电使能；bit1 UI 初始化；bit2 腿电源；bit3 反向；bit4 云台 yaw 已对齐朝前/朝后 (YawFront ack) |
 | 6 | uint16 | reserved | 0 |
 
 > 工作模式由云台板的 `chassis_work_mode_req` 变量给出，操作手通道自行置位。
@@ -62,8 +62,8 @@
 |---|---|---|---|
 | 0 | int16 | vx_mmps | mm/s 实测 |
 | 2 | int16 | wz_mrads | 0.001 rad/s 实测 |
-| 4 | int16 | pitch_cdeg | 0.01°，抬头为正 |
-| 6 | int16 | roll_cdeg | 0.01° |
+| 4 | int16 | pitch_cdeg | 0.01°，取自 chassis `raw.imu.pitch`（ins_task 约定低头为正，注释"抬头为正"待核） |
+| 6 | int16 | pitch_rate_mrads | 0.001 rad/s，抬头为正（原 roll_cdeg 槽位；平衡步兵无横滚，改传俯仰角速度供云台基座前馈/补偿） |
 
 ### 0x315 LEG（8 B，100 Hz）
 
@@ -82,8 +82,26 @@
 | 2 | uint16 | limit_w | 功率限制 W |
 | 4 | uint8 | mode | `ChassisMode_e` |
 | 5 | uint8 | fault | `FaultLevel_e` |
-| 6 | uint8 | flags | bit0 armed；bit1 左触地；bit2 右触地；bit3 估计有效；bit4 控制就绪；bit5 交接完成 |
+| 6 | uint8 | flags | bit0 armed；bit1 左触地；bit2 右触地；bit3 估计有效；bit4 控制就绪；bit5 交接完成；bit6 倒地恢复 YawFront 请求云台 yaw 朝前/朝后 |
 | 7 | uint8 | supercap_pct | % |
+
+## 2.5 倒地恢复 YawFront（云台 yaw 朝前/朝后）
+
+文档 13.6 的 YawFront 阶段要求把云台 yaw 按就近原则转到朝前（0°）或朝后（±180°）。
+该步骤在底盘板 Recovery 状态机执行，云台电机在云台板，因此通过以下握手完成：
+
+1. 底盘板 `fsm_recovery.c` 处于 `FSM_RECOVERY_FALL_YAW_FRONT` 时，
+   `chassis_feedback.c` 在 0x316 STATUS.flags 置 **bit6 = `CHASSIS_STATUS_YAW_ALIGN_REQ`**；
+2. 云台板 `robot_cmd.c` `RecoveryYawFront()` 收到该位后，用
+   `chassis_cmd_send.offset_angle`（相对底盘 yaw，deg）选最近目标（0° 或 ±180°），
+   调整 `gimbal_cmd_send.yaw` 转向；到位（误差 ≤ 5°）时 0x313 HEADING.flags 置
+   **bit4 = `CHASSIS_HEADING_YAW_ALIGNED`**；
+3. 底盘板 `chassis_comm.c` 解析 0x313 flags 到 `chassis.gimbal_yaw_aligned`，
+   `fsm_recovery.c` 等到该位后进入 DrawBack；超时 1.5 s 兜底继续（云台板未接/失联不卡死）。
+   host 仿真中 `FsmRecoveryIo.gimbal_yaw_aligned == NULL` 视为直接通过。
+
+> 符号：当前 `YAW_ALIGN_ERR_SIGN = +1.0f`（`robot_cmd.c`），实车若发现转向相反改 -1.0f；
+> `offset_angle` 依赖 `YAW_CHASSIS_ALIGN_ECD` 标定（DM4310 编码器需重新标定）。
 
 ## 3. 超时与失效
 

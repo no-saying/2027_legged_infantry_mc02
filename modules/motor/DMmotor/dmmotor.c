@@ -289,7 +289,8 @@ DMMotorInstance *DMMotorInit(Motor_Init_Config_s *config)
         free(motor);
         return NULL;
     }
-    motor->can_id = config->can_init_config.tx_id & 0xffu;
+    /* 保留完整 CAN ID (DM2325 拨盘 ID=0x173 > 0xff, 原 &0xff 会截成 0x73). */
+    motor->can_id = config->can_init_config.tx_id;
 
     /* Default to the DM-2325 used by this project. */
     DMMotorSetDMType(motor, DM2325);

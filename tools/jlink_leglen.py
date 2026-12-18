@@ -16,12 +16,12 @@ ELF = ROOT / 'build' / 'Basic_Framework_MC02.elf'
 GDB = '/home/yeht/arm-gnu-toolchain-14.3.rel1-x86_64-arm-none-eabi/bin/arm-none-eabi-gdb'
 
 EXPRS = {
-    'len_l': "'chassis.c'::chassis.estimator.joints.leg[0].length",
-    'len_r': "'chassis.c'::chassis.estimator.joints.leg[1].length",
-    'ref_l': "'chassis.c'::chassis.ctx.ref.leg_len[0]",
-    'ref_r': "'chassis.c'::chassis.ctx.ref.leg_len[1]",
-    'force_l': "'chassis.c'::chassis.leg_ctrl.force[0]",
-    'force_r': "'chassis.c'::chassis.leg_ctrl.force[1]",
+    'len_l': "'chassis/chassis.c'::chassis.estimator.joints.leg[0].length",
+    'len_r': "'chassis/chassis.c'::chassis.estimator.joints.leg[1].length",
+    'ref_l': "'chassis/chassis.c'::chassis/chassis.ctx.ref.leg_len[0]",
+    'ref_r': "'chassis/chassis.c'::chassis/chassis.ctx.ref.leg_len[1]",
+    'force_l': "'chassis/chassis.c'::chassis.leg_ctrl.force[0]",
+    'force_r': "'chassis/chassis.c'::chassis.leg_ctrl.force[1]",
 }
 
 

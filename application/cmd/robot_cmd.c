@@ -12,6 +12,7 @@
 // bsp
 #include "bsp_dwt.h"
 #include "bsp_log.h"
+#include <math.h>
 
 // 私有宏,自动将编码器转换成角度值
 #define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_ECD * ECD_ANGLE_COEF_DJI) // 对齐时的角度,0-360
@@ -29,6 +30,12 @@ static CANCommInstance *cmd_can_comm3; // 0x314 辅助包
 Chassis_Fb_State_s g_chassis_fb_state;
 Chassis_Fb_Leg_s g_chassis_fb_leg;
 Chassis_Fb_Status_s g_chassis_fb_status;
+
+/* 底盘俯仰角速度 (rad/s, 抬头为正), 供云台 pitch 速度前馈补偿基座振荡 */
+float RobotCMD_GetChassisPitchRate(void)
+{
+    return (float)g_chassis_fb_state.pitch_rate_mrads * 0.001f;
+}
 
 /* 工作模式请求 (0 Depart / 1 Follow / 2 Gyro), 由操作手通道自行置位 */
 volatile uint8_t chassis_work_mode_req = 0U;
@@ -156,6 +163,42 @@ static void CalcOffsetAngle()
     else
         chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE + 360.0f;
 #endif
+}
+
+/* 倒地恢复 YawFront: 底盘 0x316 STATUS.flags YAW_ALIGN_REQ 请求把云台 yaw 按
+ * 就近原则转到朝前(0°)或朝后(±180°); 到位后 0x313 HEADING.flags YAW_ALIGNED
+ * 回报. 相对角取 chassis_cmd_send.offset_angle (deg, [-180,180]). */
+#define YAW_ALIGN_TOL_DEG   5.0f
+#define YAW_ALIGN_KP        0.3f
+#define YAW_ALIGN_ERR_SIGN  1.0f /* TODO: 实车若转向相反改 -1.0f */
+static uint8_t yaw_align_done = 0U;
+
+static void RecoveryYawFront(void)
+{
+    uint8_t req = (g_chassis_fb_status.flags & CHASSIS_STATUS_YAW_ALIGN_REQ) ? 1U : 0U;
+    if (!req || gimbal_cmd_send.gimbal_mode == GIMBAL_ZERO_FORCE)
+    {
+        yaw_align_done = 0U;
+        return;
+    }
+    {
+        float rel = chassis_cmd_send.offset_angle; /* deg */
+        float target = (fabsf(rel) <= 90.0f) ? 0.0f : ((rel > 0.0f) ? 180.0f : -180.0f);
+        float err = target - rel;
+        if (err > 180.0f) err -= 360.0f;
+        if (err < -180.0f) err += 360.0f;
+        if (fabsf(err) <= YAW_ALIGN_TOL_DEG)
+        {
+            yaw_align_done = 1U;
+            gimbal_cmd_send.yaw = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle;
+        }
+        else
+        {
+            yaw_align_done = 0U;
+            gimbal_cmd_send.yaw = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle
+                                  + YAW_ALIGN_ERR_SIGN * YAW_ALIGN_KP * err;
+        }
+    }
 }
 
 /**
@@ -545,14 +588,12 @@ static void EmergencyHandler()
         shoot_cmd_send.shoot_mode = SHOOT_OFF;
         shoot_cmd_send.friction_mode = FRICTION_OFF;
         shoot_cmd_send.load_mode = LOAD_STOP;
-        shoot_cmd_send.lid_mode = LID_OPEN;
         // LOGERROR("[CMD] emergency stop!");
     }
     if (rc_data[TEMP].rc.dial < -300 || robot_state == ROBOT_READY)
     {
         robot_state = ROBOT_READY;
         shoot_cmd_send.shoot_mode = SHOOT_ON;
-        shoot_cmd_send.lid_mode = LID_CLOSE;
         // LOGINFO("[CMD] reinstate, robot ready");
     }
 #endif
@@ -632,6 +673,8 @@ static void BuildHeadingPacket(void)
         chassis_tx_heading.flags |= CHASSIS_HEADING_LEG_SWITCH;
     if (chassis_cmd_3send.reverse_flag)
         chassis_tx_heading.flags |= CHASSIS_HEADING_REVERSE;
+    if (yaw_align_done)
+        chassis_tx_heading.flags |= CHASSIS_HEADING_YAW_ALIGNED;
     chassis_tx_heading.reserved = 0U;
 }
 
@@ -704,6 +747,7 @@ void RobotCMDTask()
             MouseKeySet();
     #endif // DEBUG
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
+    RecoveryYawFront();  /* 倒地恢复 YawFront: 底盘请求 -> 云台 yaw 朝前/朝后 */
 
     // 设置视觉发送数据,还需增加加速度和角速度数据
     // VisionSetFlag(chassis_fetch_data.enemy_color,,chassis_fetch_data.bullet_speed)

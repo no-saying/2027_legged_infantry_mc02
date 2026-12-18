@@ -22,7 +22,7 @@ from scipy.linalg import expm, solve_discrete_are
 
 SRC='/home/yeht/ZZU_LEG_CODE/model/mjcf/urdf总装_mujoco.xml'
 def model_macro(name):
-    header=open('application/chassis/model/model_generated.h',encoding='utf-8').read()
+    header=open('application/chassis/model/model_generated/model_generated.h',encoding='utf-8').read()
     match=re.search(rf'#define {name} ([0-9.eE+-]+)f',header)
     if not match: raise RuntimeError(f'cannot find generated model parameter: {name}')
     return float(match.group(1))
@@ -144,7 +144,7 @@ def build_xml(floor_z, bench_height=None, xml_path='/tmp/bal_scene.xml',
     open(xml_path,'w').write(t)
 
 def load_poly(name):
-    source = open('application/chassis/model/model_generated.c', encoding='utf-8').read()
+    source = open('application/chassis/model/model_generated/model_generated.c', encoding='utf-8').read()
     match = re.search(rf'const float {name}\[21\] = \{{([^}}]+)\}};', source)
     if not match:
         raise RuntimeError(f'cannot find generated coefficients: {name}')
@@ -268,7 +268,7 @@ class PID:
         return min(max(s.kp*e+s.ki*s.i-s.kd*dv,s.omn),s.omx)
 
 def load_poly3(name):
-    source=open('application/chassis/model/model_generated.c',encoding='utf-8').read()
+    source=open('application/chassis/model/model_generated/model_generated.c',encoding='utf-8').read()
     match=re.search(rf'const float {name}\[4\] = \{{([^}}]+)\}};',source)
     if not match: raise RuntimeError(f'cannot find generated geometry fit: {name}')
     return np.fromstring(match.group(1),sep=',')

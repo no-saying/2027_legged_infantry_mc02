@@ -73,7 +73,7 @@ ChassisTask():
 
 - 所有子模块为**占位文件**：只包含文件头说明与空实现，尚未加入调用链；
 - `chassis.c` 仍是旧逻辑，下一步先改成上述 11 步调度壳；
-- `chassis_power_control.c/h` 暂留在 chassis 根目录，待迁移到 `power/` 并改为输出降额系数 λ；
+- `power/power_model.c/.h` 与 `power/power_limit.c/.h` 已按文档实现 6/12 项功率模型、可用功率和降额系数 λ；`chassis_power_control.c/h` 保留为 UI/消息兼容发布入口；
 - `model_generated.h` 为空占位，需先建立 PC 端生成脚本。
 
 ## 实施顺序建议

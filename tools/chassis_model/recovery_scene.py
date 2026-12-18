@@ -18,12 +18,41 @@ from output_host import FirmwareOutput, active_state, Quad
 
 class RecoveryScene:
     def __init__(self, pitch=0., roll=0., yaw=0., lengths=(.115, .115),
-                 swings=(0., 0.)):
+                 swings=(0., 0.), platform_height=0.0,
+                 platform_half_x=0.6, platform_half_y=0.8, platform_front_y=0.4,
+                 step_up_height=0.0, step_up_front_y=0.55,
+                 step_up_depth=0.8, step_up_half_x=0.6,
+                 contact_debounce=False):
         with tempfile.TemporaryDirectory(prefix='recovery_scene_') as temp:
             path = str(Path(temp)/'scene.xml')
             sim.build_xml(0., xml_path=path, free_base=True, rotary_front=True)
+            if platform_height > 0.0 or step_up_height > 0.0:
+                text = Path(path).read_text()
+                geoms = ''
+                if platform_height > 0.0:
+                    half_h = 0.5 * platform_height
+                    center_y = platform_front_y - platform_half_y
+                    geoms += (f'\n    <geom name="step_platform" type="box" '
+                              f'size="{platform_half_x:.6f} {platform_half_y:.6f} {half_h:.6f}" '
+                              f'pos="0 {center_y:.6f} {half_h:.6f}" friction="1 0.01 0.001" '
+                              f'contype="1" conaffinity="1" solref="0.003 1" solimp="0.95 0.99 0.001" '
+                              f'rgba="0.45 0.5 0.55 0.8" />')
+                if step_up_height > 0.0:
+                    half_h = 0.5 * step_up_height
+                    center_y = step_up_front_y + 0.5 * step_up_depth
+                    geoms += (f'\n    <geom name="step_up" type="box" '
+                              f'size="{step_up_half_x:.6f} {0.5*step_up_depth:.6f} {half_h:.6f}" '
+                              f'pos="0 {center_y:.6f} {half_h:.6f}" friction="1 0.01 0.001" '
+                              f'contype="5" conaffinity="5" solref="0.003 1" solimp="0.95 0.99 0.001" '
+                              f'rgba="0.45 0.5 0.55 0.8" />')
+                text = text.replace('</worldbody>', geoms + '\n  </worldbody>', 1)
+                Path(path).write_text(text)
             self.model = mujoco.MjModel.from_xml_path(path)
         self.data = mujoco.MjData(self.model)
+        self.contact_debounce = bool(contact_debounce)
+        self._gdeb = [True, True]
+        self._goff = [0.0, 0.0]
+        self._gcon = [0.0, 0.0]
         self.output = FirmwareOutput()
         self.tracker = self.output.lib.HostRotaryCreate()
         if not self.tracker:
@@ -64,7 +93,7 @@ class RecoveryScene:
                 bottoms.append(z-r*np.sqrt(max(0.,1.-R[2,2]**2))-h*abs(R[2,2]))
             else:
                 raise ValueError('unhandled recovery contact geometry')
-        self.data.qpos[2] += .0005-min(bottoms)
+        self.data.qpos[2] += .0005-min(bottoms) + platform_height
         mujoco.mj_forward(self.model, self.data)
         self.wheels = [self.joint('wheel_'+s) for s in ('L','R')]
         self.wheel_geoms = [next(g for g in range(self.model.ngeom)
@@ -141,7 +170,7 @@ class RecoveryScene:
         specific_imu = np.array([specific[1], -specific[0], specific[2]])
         return st, q, qd, roll, [local[1],-local[0],local[2]], specific_imu, wheel, ground, support
 
-    def step(self, fsm=None):
+    def step(self, fsm=None, speed=0., yaw_rate=0., work_mode="depart", step=False, jump=False):
         rotary = fsm is not None and fsm.mode == 3
         if rotary and not getattr(self, 'rotary_mode', False):
             # Match ChassisEstimator_Update: unwrap from the fresh entry pose,
@@ -150,9 +179,47 @@ class RecoveryScene:
         values = self.sensors(rotary=rotary)
         self.rotary_mode = rotary
         st,q,qd,roll,gyro,acc,wheel,ground,support = values
+        ground_used = ground
+        flight_flag = False
+        if self.contact_debounce:
+            dt = sim.CONTROL_DT
+            static_load = (sim.mll + sim.mw + 0.5 * sim.mb) * sim.g
+            low = 0.2 * static_load
+            hi = 0.5 * static_load
+            ldot = (st['lLd'], st['lRd'])
+            llen = (st['lL'], st['lR'])
+            for i in range(2):
+                if self._gdeb[i]:
+                    if support[i] < low:
+                        self._goff[i] += dt
+                        if self._goff[i] >= 0.020:
+                            self._gdeb[i] = False
+                            self._goff[i] = 0.0
+                            self._gcon[i] = 0.0
+                            self._peak = [0.0, 0.0]
+                    else:
+                        self._goff[i] = 0.0
+                else:
+                    peak = getattr(self, '_peak', [0.0, 0.0])
+                    judge_a = ldot[i] < -0.05
+                    judge_b = (llen[i] < 0.34 - 0.03) and (peak[i] > 0.10) and (peak[i] - ldot[i] > 0.15)
+                    judge_c = support[i] > hi
+                    peak[i] = max(peak[i], ldot[i])
+                    self._peak = peak
+                    if judge_a or judge_b or judge_c:
+                        self._gcon[i] += dt
+                        if self._gcon[i] >= 0.010:
+                            self._gdeb[i] = True
+                            self._gcon[i] = 0.0
+                            self._goff[i] = 0.0
+                            self._peak[i] = 0.0
+                    else:
+                        self._gcon[i] = 0.0
+            ground_used = tuple(self._gdeb)
+            flight_flag = not (ground_used[0] and ground_used[1])
         result = None
         if fsm is not None:
-            fsm.events(ground=ground)
+            fsm.events(ground=ground_used, flight=flight_flag, step=step, jump=jump)
             fsm.observe(st,q,qd)
             fsm.attitude(roll,gyro,acc,wheel)
             gravity_row = self.data.xmat[self.base].reshape(3,3)[2]
@@ -160,13 +227,14 @@ class RecoveryScene:
             fsm.lib.HostFsmTiltValid(fsm.pointer, int(gravity_row[0]**2+gravity_row[2]**2 > .01 and
                                                       gravity_row[1]**2+gravity_row[2]**2 > .01))
             fsm.support(support)
-            result = fsm.step()
+            result = fsm.step(speed=speed, yaw_rate=yaw_rate, work_mode=work_mode)
             # The estimate was sampled before the FSM changed mode. Keep the
-            # continuous-angle map on the first Mature tick, as chassis.c does.
+            # continuous-angle map on the first Mature tick, as chassis/chassis.c does.
             output_rotary = result.mode == 3 or rotary
             self.output.apply(self.model,self.data,result.force,result.output,
                               rotary=output_rotary, q=q, qd=qd,
                               joint_tau=result.joint_tau if result.joint_tau_valid else None,
+                              joint_wheel=result.output[:2] if result.joint_tau_valid else None,
                               gas_force=sim.gas_spring_forces(self.model,self.data))
         else:
             self.data.ctrl[:] = 0.

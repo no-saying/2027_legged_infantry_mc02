@@ -59,7 +59,7 @@ const float lqr_ident_trim_swing[LQR_IDENT_GRID_N] = {0, 0};
 
 class IntegralTests(unittest.TestCase):
     def test_loaded_support_uses_each_legs_length_and_own_trim(self):
-        diagnostic=Path(__file__).resolve().parents[2] / 'doc/validation/lqr_swing_retune_20261216/lqr_scheduled.json'
+        diagnostic=Path(__file__).resolve().parents[2] / 'doc/validation/lqr_gimbal_20261217/lqr_scheduled.json'
         design=json.loads(diagnostic.read_text())
         grid=np.array(design['leg_length_grid_m'])
         support=np.array(design['support_force_trim_n'])
@@ -74,8 +74,8 @@ class IntegralTests(unittest.TestCase):
             np.testing.assert_allclose(actual,expected,atol=1.e-5,rtol=1.e-6)
 
     def test_scheduled_gain_and_no_integral_output_match_table(self):
-        diagnostic=Path(__file__).resolve().parents[2] / 'doc/validation/lqr_swing_retune_20261216/lqr_scheduled.json'
-        header=Path(__file__).resolve().parents[2] / 'application/chassis/model/lqr_ident_table.h'
+        diagnostic=Path(__file__).resolve().parents[2] / 'doc/validation/lqr_gimbal_20261217/lqr_scheduled.json'
+        header=Path(__file__).resolve().parents[2] / 'application/chassis/model/lqr_ident_table/lqr_ident_table.h'
         self.assertIn(hashlib.sha256(diagnostic.read_bytes()).hexdigest(), header.read_text())
         j=json.loads(diagnostic.read_text())
         grid=np.array(j['leg_length_grid_m']);gain=np.array(j['K'])
@@ -93,7 +93,7 @@ class IntegralTests(unittest.TestCase):
             t=(length-grid[idx])/(grid[idx+1]-grid[idx])
             expected_k=gain[idx]+t*(gain[idx+1]-gain[idx])
             # 固件对速度误差列另有运行时缩放 (手感调节), 见 balance_control.c。
-            source=Path(__file__).resolve().parents[2]/'application/chassis/balance_task/balance_control.c'
+            source=Path(__file__).resolve().parents[2]/'application/chassis/balance_task/balance_control/balance_control.c'
             scale=re.search(r'#define\s+LQR_SPEED_GAIN_SCALE\s+([0-9.]+)f',
                             source.read_text()).group(1)
             expected_k=np.array(expected_k,dtype=float)
@@ -162,13 +162,15 @@ class IntegralTests(unittest.TestCase):
         self.assertTrue(b.controller.int_on)
         self.assertGreater(b.controller.i_thb,0.)
 
-    def test_loaded_table_inhibits_auxiliary_integral(self):
+    def test_loaded_table_integral_setting_matches_firmware_header(self):
+        header = (Path(__file__).resolve().parents[2] /
+                  'application/chassis/model/lqr_ident_table/lqr_ident_table.h').read_text()
+        self.assertIn('#define LQR_IDENT_USE_AUX_INTEGRAL 1', header)
         b=FirmwareBalance();s=observation(th_b=.01,s_d=.01)
         for _ in range(600):
             b.command(s,0.,0.,[0.,0.],True)
-        self.assertTrue(b.controller.int_inhibit)
-        self.assertEqual((b.controller.int_on,b.controller.int_hold), (0,0))
-        self.assertEqual((b.controller.i_sd,b.controller.i_thb), (0.,0.))
+        self.assertFalse(b.controller.int_inhibit)
+        self.assertEqual(b.controller.int_on,1)
 
     def test_integral_correction_has_independent_limits(self):
         b=balance_with_test_gains(np.zeros((4,10)))

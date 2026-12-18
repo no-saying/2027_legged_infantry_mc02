@@ -8,6 +8,8 @@
 #include "leg_kinematics.h"
 #include "model_generated.h"
 #include "fault_detect.h"
+#include "liftoff_knn.h"
+#include "step_detect.h"
 
 float HostFsmRecoveryHandoverLength(void)
 {
@@ -31,15 +33,21 @@ typedef struct {
     uint8_t hard_stop;
     FaultDetect_t fault;
     uint8_t fault_detection;
+    uint8_t auto_step;
+    StepDetect_t step_detect;
     float position_origin; /* Ideal-sensor origin follows the real Return reset. */
+    float liftoff_conf;
+    uint8_t liftoff_streak;
 } HostFsm;
 
 typedef struct {
     ChassisRef_t reference;
     ChassisVirtualInput_t output;
-    float force[2], raw_output[4], command[2];
+    float force[2], gas_force[2], raw_output[4], command[2];
     float recovery_start_length[2], recovery_time, feedback_authority;
     float handover_alpha;
+    float liftoff_conf;
+    uint32_t liftoff;
     uint32_t mode, recovery_phase, recovery_t0, armed_mask;
     uint32_t output_valid, hard_stop, overtime;
     float joint_tau[4]; /* TURN_OVER 关节位置环 (active 顺序) */
@@ -48,6 +56,30 @@ typedef struct {
 } HostFsmResult;
 
 size_t HostFsmResultSize(void) { return sizeof(HostFsmResult); }
+
+int HostFsmStepPhase(void *ptr)
+{
+    HostFsm *p = (HostFsm *)ptr;
+    return p ? (int)p->fsm.step.phase : -1;
+}
+
+float HostFsmStepTime(void *ptr)
+{
+    HostFsm *p = (HostFsm *)ptr;
+    return p ? p->fsm.step.time : -1.0f;
+}
+
+int HostFsmJumpPhase(void *ptr)
+{
+    HostFsm *p = (HostFsm *)ptr;
+    return p ? (int)p->fsm.jump.phase : -1;
+}
+
+float HostFsmJumpTime(void *ptr)
+{
+    HostFsm *p = (HostFsm *)ptr;
+    return p ? p->fsm.jump.time : -1.0f;
+}
 
 int HostFsmFallStopReason(void *ptr)
 {
@@ -61,6 +93,16 @@ void HostFsmBalanceDebug(HostFsm *p, float K[40], float err[10], float ud[4], fl
     memcpy(err, p->balance.x_err, sizeof(p->balance.x_err));
     memcpy(ud, p->balance.u_d, sizeof(p->balance.u_d));
     memcpy(u, p->balance.u, sizeof(p->balance.u));
+}
+
+void HostFsmLesoDebug(HostFsm *p, float d[4], float com[4], int flags[2],
+                      float xhat[10])
+{
+    memcpy(d, p->balance.leso_d, sizeof(p->balance.leso_d));
+    memcpy(com, p->balance.leso_com, sizeof(p->balance.leso_com));
+    flags[0] = p->balance.leso_enabled;
+    flags[1] = p->balance.leso_init;
+    memcpy(xhat, p->balance.leso_x, sizeof(p->balance.leso_x));
 }
 
 void HostFsmMotionDebug(HostFsm *p, float values[20])
@@ -150,6 +192,7 @@ void *HostFsmCreate(int mode)
     HostFsm *p = calloc(1, sizeof(*p));
     if (!p) return NULL;
     FsmCore_Init(&p->fsm);
+    StepDetect_Init(&p->step_detect);
     StandupHandover_Reset(&p->handover);
     LegLengthCtrl_Init(&p->leg);
     BalanceControl_Init(&p->balance);
@@ -173,12 +216,17 @@ void *HostFsmCreate(int mode)
     };
     FsmStepIo step = {
         .raw=&p->raw, .estimator=&p->estimator, .ctx=&p->ctx, .detect=&p->detect,
-        .leg_ctrl=&p->leg, .virtual_input=&p->output
+        .leg_ctrl=&p->leg, .balance=&p->balance, .virtual_input=&p->output
+    };
+    FsmJumpIo jump = {
+        .raw=&p->raw, .estimator=&p->estimator, .ctx=&p->ctx, .detect=&p->detect,
+        .leg_ctrl=&p->leg, .balance=&p->balance, .virtual_input=&p->output
     };
     FsmMature_Bind(&p->fsm.mature, &mature);
     FsmRecovery_Bind(&p->fsm.recovery, &recovery);
     FsmFlight_Bind(&p->fsm.flight, &flight);
     FsmStep_Bind(&p->fsm.step, &step);
+    FsmJump_Bind(&p->fsm.jump, &jump);
     p->ctx.mode = p->fsm.mode = (ChassisMode_e)mode;
     p->ctx.last_mode = CHASSIS_MODE_RECOVERY;
     if (mode != CHASSIS_MODE_DEAD)
@@ -205,6 +253,12 @@ void HostFsmUseFaultDetect(HostFsm *p, int enabled)
 {
     p->fault_detection = enabled ? 1U : 0U;
     FaultDetect_Init(&p->fault);
+}
+
+void HostFsmSetAutoStep(HostFsm *p, int enabled)
+{
+    p->auto_step = enabled ? 1U : 0U;
+    StepDetect_Init(&p->step_detect);
 }
 
 void HostFsmHeight(HostFsm *p, float height, int initialize)
@@ -292,12 +346,14 @@ void HostFsmUp(HostFsm *p, const float up[3])
 
 
 void HostFsmEvents(HostFsm *p, int left_ground, int right_ground,
-                   int flight, int step, int recovery, int estop)
+                   int flight, int step, int recovery, int estop, int jump)
 {
     p->detect.on_ground[0] = left_ground;
     p->detect.on_ground[1] = right_ground;
     p->detect.need_flight = flight;
     p->detect.need_step = step;
+    p->detect.need_jump = jump;
+    p->detect.jump_allowed = jump;
     p->detect.step_allowed = 1;
     if (recovery) FsmCore_RequestRecovery(&p->fsm);
     FsmCore_RequestEstop(&p->fsm, estop);
@@ -310,19 +366,26 @@ static void snapshot(HostFsm *p, HostFsmResult *r)
     if (p->ctx.mode == CHASSIS_MODE_MATURE) r->output_valid = p->fsm.mature.output_valid;
     if (p->ctx.mode == CHASSIS_MODE_FLIGHT) r->output_valid = p->fsm.flight.output_valid;
     if (p->ctx.mode == CHASSIS_MODE_STEP) r->output_valid = p->fsm.step.output_valid;
+    if (p->ctx.mode == CHASSIS_MODE_JUMP) r->output_valid = p->fsm.jump.output_valid;
     if (p->ctx.mode == CHASSIS_MODE_RECOVERY) r->output_valid = p->fsm.recovery.output_valid;
     memset(&r->output, 0, sizeof(r->output));
     memset(r->force, 0, sizeof(r->force));
+    memset(r->gas_force, 0, sizeof(r->gas_force));
     if (r->output_valid && !p->hard_stop && !p->fsm.estop) {
         r->output = p->ctx.mode == CHASSIS_MODE_RECOVERY ? p->ctx.input : p->output;
         memcpy(r->force, p->leg.force, sizeof(r->force));
+        memcpy(r->gas_force, p->leg.gas_force, sizeof(r->gas_force));
     }
     memset(r->joint_tau, 0, sizeof(r->joint_tau));
-    r->joint_tau_valid = p->ctx.mode == CHASSIS_MODE_RECOVERY &&
-                         p->fsm.recovery.joint_tau_valid && r->output_valid &&
-                         !p->hard_stop && !p->fsm.estop;
+    r->joint_tau_valid = ((p->ctx.mode == CHASSIS_MODE_RECOVERY &&
+                           p->fsm.recovery.joint_tau_valid) ||
+                          (p->ctx.mode == CHASSIS_MODE_JUMP &&
+                           p->fsm.jump.joint_tau_valid)) &&
+                         r->output_valid && !p->hard_stop && !p->fsm.estop;
     if (r->joint_tau_valid) {
-        for (int j = 0; j < 4; ++j) r->joint_tau[j] = p->fsm.recovery.joint_tau[j];
+        const volatile float *src = (p->ctx.mode == CHASSIS_MODE_JUMP)
+            ? p->fsm.jump.joint_tau : p->fsm.recovery.joint_tau;
+        for (int j = 0; j < 4; ++j) r->joint_tau[j] = src[j];
     }
     memcpy(r->raw_output, p->balance.u, sizeof(r->raw_output));
     r->command[0] = p->ctx.command.speed;
@@ -334,6 +397,8 @@ static void snapshot(HostFsm *p, HostFsmResult *r)
     r->feedback_authority = StandupHandover_FeedbackAuthority(&p->handover);
     r->handover_alpha = p->handover.alpha;
     r->exit_bits = p->fsm.recovery.exit_bits;
+    r->liftoff_conf = p->liftoff_conf;
+    r->liftoff = p->detect.liftoff;
     r->mode = p->ctx.mode;
     r->armed_mask = p->fsm.mature.io.armed | (p->fsm.recovery.io.armed << 1) |
                    (p->fsm.flight.io.armed << 2) | (p->fsm.step.io.armed << 3);
@@ -354,6 +419,63 @@ void HostFsmStep(HostFsm *p, float speed, float yaw_rate, int work_mode,
     if (p->fault_detection && (p->tick % 5U) == 0U)
         FaultDetect_Update(&p->fault,&p->ctx.state,&p->estimator.joints,
             &p->raw.imu,&p->ctx.input,(uint8_t)p->ctx.mode,0.005f,&p->detect);
+    /* 50 Hz 离地 KNN: 与 chassis.c 相同特征和节拍; 输入取上一控制拍的
+     * 实际虚拟输入 (Recovery 写 ctx.input, 其余模式写 virtual_input)。 */
+    if (p->tick >= 20U && (p->tick % 20U) == 0U)
+    {
+        const ChassisVirtualInput_t *u =
+            (p->ctx.mode == CHASSIS_MODE_RECOVERY) ? &p->ctx.input : &p->output;
+        float feat[LIFTOFF_KNN_FEATURES];
+        feat[0] = p->ctx.state.theta_b;
+        feat[1] = p->ctx.state.theta_b_dot;
+        feat[2] = p->ctx.state.s_dot;
+        feat[3] = p->leg.force[LEG_SIDE_LEFT];
+        feat[4] = p->leg.force[LEG_SIDE_RIGHT];
+        feat[5] = u->wheel_torque[0];
+        feat[6] = u->wheel_torque[1];
+        feat[7] = u->leg_torque[0];
+        feat[8] = u->leg_torque[1];
+        feat[9] = 0.5f * (p->estimator.joints.leg[0].length +
+                          p->estimator.joints.leg[1].length);
+        feat[10] = p->estimator.support.force[LEG_SIDE_LEFT];
+        feat[11] = p->estimator.support.force[LEG_SIDE_RIGHT];
+        p->liftoff_conf = LiftoffKnn_Confidence(feat);
+        {
+            const float static_leg_load =
+                (MODEL_M_LEG_L + MODEL_M_WHEEL + 0.5f * MODEL_M_BODY) * 9.81f;
+            const float low =
+                LIFTOFF_KNN_SUPPORT_GATE_RATIO * static_leg_load;
+            const uint8_t support_low =
+                (p->estimator.support.valid &&
+                 p->estimator.support.force[0] < low &&
+                 p->estimator.support.force[1] < low) ? 1U : 0U;
+            if (LiftoffKnn_Detect(feat) && support_low)
+            {
+                if (p->liftoff_streak < LIFTOFF_KNN_CONFIRM_SAMPLES)
+                    p->liftoff_streak++;
+            }
+            else
+            {
+                p->liftoff_streak = 0U;
+            }
+        }
+        p->detect.liftoff =
+            (p->liftoff_streak >= LIFTOFF_KNN_CONFIRM_SAMPLES) ? 1U : 0U;
+    }
+    if (p->auto_step && (p->tick % 5U) == 0U)
+    {
+        float l0 = p->estimator.joints.leg[0].length;
+        float l1 = p->estimator.joints.leg[1].length;
+        float t0 = p->estimator.joints.leg[0].swing;
+        float t1 = p->estimator.joints.leg[1].swing;
+        float h_chassis = 0.5f * (l0 * cosf(t0) + l1 * cosf(t1)) + MODEL_R_WHEEL;
+        uint8_t allowed = (enabled && !p->hard_stop && !p->fsm.estop &&
+                           p->fsm.mature.io.armed) ? 1U : 0U;
+        StepDetect_Update(&p->step_detect, &p->ctx.state,
+                          &p->estimator.joints, p->ctx.command.speed,
+                          h_chassis, allowed, (uint8_t)p->ctx.mode, 0.005f,
+                          &p->detect);
+    }
     p->ctx.detect = p->detect;
     FsmCore_SetControlEnabled(&p->fsm, enabled && !p->hard_stop && !p->fsm.estop,
                               p->tick, p->now_ms);

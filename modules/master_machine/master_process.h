@@ -62,14 +62,22 @@ typedef enum
     VISION_MODE_BIG_BUFF = 2
 } Work_Mode_e;
 
-/* USB 接收: 底盘板解析 vx,az; 云台板解析 yaw,pitch[,fire] */
+/* USB 接收: 底盘板解析 vx,az; 云台板解析 yaw,pitch[,fire]
+ * 云台板自瞄模式 (GIMBAL_BOARD 且未定义 GIMBAL_DEBUG_ENABLE) 解析二进制帧
+ * VisionToGimbal (上位机单位为弧度 rad / rad/s / rad/s^2), 解析时已换算为度制
+ * (deg / deg/s / deg/s^2), 与 robot_cmd/gimbal 现有角度制一致. */
 typedef struct
 {
     Fire_Mode_e fire_mode;
     Target_State_e target_state;
     Target_Type_e target_type;
-    float yaw;
-    float pitch;
+    float yaw;       /* deg */
+    float pitch;     /* deg */
+    float yaw_vel;   /* deg/s, 自瞄轨迹 yaw 角速度 */
+    float yaw_acc;   /* deg/s^2, 自瞄轨迹 yaw 角加速度 */
+    float pitch_vel; /* deg/s, 自瞄轨迹 pitch 角速度 */
+    float pitch_acc; /* deg/s^2, 自瞄轨迹 pitch 角加速度 */
+    uint8_t aim_mode;/* VisionToGimbal.mode: 0 不控制 / 1 控云台不开火 / 2 控云台且开火 */
     uint8_t fire_tem;
     uint8_t estop;
     float v;
@@ -95,9 +103,11 @@ typedef struct
     Enemy_Color_e enemy_color;
     Work_Mode_e work_mode;
     Bullet_Speed_e bullet_speed;
-    float yaw;
-    float pitch;
-    float roll;
+    float yaw;       /* deg (INS 输出) */
+    float pitch;     /* deg */
+    float roll;      /* deg */
+    float yaw_vel;   /* deg/s (GimbalToVision 调试字段, 发送时换算为 rad/s) */
+    float pitch_vel; /* deg/s */
 } Vision_Send_s;
 
 typedef struct

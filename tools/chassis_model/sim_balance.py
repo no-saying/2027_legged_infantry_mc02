@@ -52,7 +52,7 @@ def _repo_file(*parts):
 
 
 def model_macro(name):
-    header=_repo_file('application','chassis','model','model_generated.h').read_text(encoding='utf-8')
+    header=_repo_file('application','chassis','model','model_generated','model_generated.h').read_text(encoding='utf-8')
     match=re.search(rf'#define {name} ([0-9.eE+-]+)f',header)
     if not match: raise RuntimeError(f'cannot find generated model parameter: {name}')
     return float(match.group(1))
@@ -194,7 +194,7 @@ def build_xml(floor_z, bench_height=None, xml_path='/tmp/bal_scene.xml',
     Path(xml_path).write_text(t,encoding='utf-8')
 
 def load_poly(name):
-    source = _repo_file('application','chassis','model','model_generated.c').read_text(encoding='utf-8')
+    source = _repo_file('application','chassis','model','model_generated','model_generated.c').read_text(encoding='utf-8')
     match = re.search(rf'const float {name}\[21\] = \{{([^}}]+)\}};', source)
     if not match:
         raise RuntimeError(f'cannot find generated coefficients: {name}')
@@ -203,8 +203,8 @@ def load_poly(name):
 
 def load_firmware_lqr_table():
     """Load the exact gain/trim tables compiled by lqr_gain.c."""
-    header=_repo_file('application','chassis','model','lqr_ident_table.h').read_text(encoding='utf-8')
-    source=_repo_file('application','chassis','model','lqr_ident_table.c').read_text(encoding='utf-8')
+    header=_repo_file('application','chassis','model','lqr_ident_table','lqr_ident_table.h').read_text(encoding='utf-8')
+    source=_repo_file('application','chassis','model','lqr_ident_table','lqr_ident_table.c').read_text(encoding='utf-8')
     n=int(re.search(r'#define LQR_IDENT_GRID_N\s+(\d+)',header).group(1))
     def array(name):
         match=re.search(rf'const float {name}\[.*?=\s*(.*?);',source,re.S)
@@ -223,7 +223,7 @@ def load_firmware_lqr_table():
 @lru_cache(maxsize=1)
 def firmware_lqr_integral_enabled():
     """Read the compile-time integral switch from the active firmware table."""
-    header=_repo_file('application','chassis','model','lqr_ident_table.h').read_text(encoding='utf-8')
+    header=_repo_file('application','chassis','model','lqr_ident_table','lqr_ident_table.h').read_text(encoding='utf-8')
     match=re.search(r'^#define LQR_IDENT_USE_AUX_INTEGRAL\s+(\d+)',header,re.M)
     if not match:
         raise RuntimeError('missing LQR_IDENT_USE_AUX_INTEGRAL in firmware table header')
@@ -233,10 +233,10 @@ def firmware_lqr_integral_enabled():
 @lru_cache(maxsize=1)
 def firmware_position_error_limit():
     """Keep the Python comparison path aligned with the firmware envelope."""
-    source=_repo_file('application','chassis','chassis_def.h').read_text(encoding='utf-8')
+    source=_repo_file('application','chassis','common','chassis_def.h').read_text(encoding='utf-8')
     match=re.search(r'^#define LQR_POSITION_ERROR_LIMIT\s+([0-9.eE+-]+)f',source,re.M)
     if not match:
-        raise RuntimeError('missing numeric LQR_POSITION_ERROR_LIMIT in chassis_def.h')
+        raise RuntimeError('missing numeric LQR_POSITION_ERROR_LIMIT in common/chassis_def.h')
     return float(match.group(1))
 
 
@@ -311,7 +311,7 @@ _gas_lib_ready=False
 
 @lru_cache(maxsize=1)
 def gas_spring_table():
-    source=_repo_file('application','chassis','balance_task','gas_spring.c').read_text(encoding='utf-8')
+    source=_repo_file('application','chassis','balance_task','gas_spring','gas_spring.c').read_text(encoding='utf-8')
     def arr(name):
         match=re.search(rf'{name}\[\]\s*=\s*\{{([^}}]+)\}};', source, re.S)
         if not match:
@@ -346,10 +346,10 @@ def gas_spring_forces(model, data):
     if any(j<0 for j in jids):
         return None
     lib=firmware_output.lib
-    if not _gas_lib_ready:
-        lib.LegKinematics_ForwardRotary.argtypes=[
-            ct.c_int,ct.c_float,ct.c_float,ct.POINTER(_GasLegVirtual)]
-        _gas_lib_ready=True
+    # 其他测试模块可能改写同一个 CDLL 的 argtypes, 每次调用都重新声明.
+    lib.LegKinematics_ForwardRotary.argtypes=[
+        ct.c_int,ct.c_float,ct.c_float,ct.POINTER(_GasLegVirtual)]
+    _gas_lib_ready=True
     forces=[0.0,0.0]
     for side,f,r in ((1,0,1),(0,2,3)):
         qf=float(data.qpos[model.jnt_qposadr[jids[f]]])
@@ -371,10 +371,10 @@ def apply_gas_spring(model, data):
     if any(j<0 for j in jids):
         return
     lib=firmware_output.lib
-    if not _gas_lib_ready:
-        lib.LegKinematics_ForwardRotary.argtypes=[
-            ct.c_int,ct.c_float,ct.c_float,ct.POINTER(_GasLegVirtual)]
-        _gas_lib_ready=True
+    # 其他测试模块可能改写同一个 CDLL 的 argtypes, 每次调用都重新声明.
+    lib.LegKinematics_ForwardRotary.argtypes=[
+        ct.c_int,ct.c_float,ct.c_float,ct.POINTER(_GasLegVirtual)]
+    _gas_lib_ready=True
     for side,f,r in ((1,0,1),(0,2,3)):
         qf=float(data.qpos[model.jnt_qposadr[jids[f]]])
         qr=float(data.qpos[model.jnt_qposadr[jids[r]]])
@@ -490,7 +490,7 @@ class PID:
         return min(max(s.kp*e+s.ki*s.i-s.kd*dv,s.omn),s.omx)
 
 def load_poly3(name):
-    source=_repo_file('application','chassis','model','model_generated.c').read_text(encoding='utf-8')
+    source=_repo_file('application','chassis','model','model_generated','model_generated.c').read_text(encoding='utf-8')
     match=re.search(rf'const float {name}\[4\] = \{{([^}}]+)\}};',source)
     if not match: raise RuntimeError(f'cannot find generated geometry fit: {name}')
     return np.fromstring(match.group(1),sep=',')
@@ -738,7 +738,7 @@ def run_bench_standup(K_tab, ud_tab, grid, bench_height=0.160,
     without resetting robot position, velocity, references, or controller state.
     handover_pushes contains (delay_s, duration_s, force_y_N) pulses relative to
     phase2 entry, applied at the base COM along world Y (positive is forward).
-    C balance + C handover defaults to executing chassis.c reference and output
+    C balance + C handover defaults to executing chassis/chassis.c reference and output
     restriction blocks on host. task_logic='latch_once' changes only position
     reference release; 'legacy_host' preserves the old simplified task port.
     The host stops at the firmware swing-recovery boundary because its recovery
@@ -1076,7 +1076,7 @@ def run_bench_standup(K_tab, ud_tab, grid, bench_height=0.160,
             phase_name='HANDOVER' if blend_alpha<1.0 else 'LQR_BAL'
         if firmware_handover and handover.started:
             if native_task is not None:
-                # chassis.c computes references BEFORE advancing handover alpha.
+                # chassis/chassis.c computes references BEFORE advancing handover alpha.
                 task_ref=native_task.references(handover,dt)
                 s_ref0=float(task_ref.position_ref)
                 lqr_pitch_ref=float(task_ref.pitch)

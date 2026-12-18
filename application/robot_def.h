@@ -23,6 +23,15 @@
 #define VISION_USE_VCP // 使用虚拟串口发送视觉数据
 //#define VISION_USE_UART // 使用串口发送视觉数据
 
+/* USB(VCP) 用途三类区分 (master_process.c):
+ *   CHASSIS_BOARD : 调试参数记录 (VOFA 遥测 + 台架命令)
+ *   GIMBAL_BOARD  : 云台板默认, 与自瞄上位机通信 (VisionToGimbal / GimbalToVision 二进制帧)
+ *   调试宏        : 云台板定义 GIMBAL_DEBUG_ENABLE 后, USB 改用于调试参数记录
+ *                   (文本 GIM / VIS 行, 台架调云台时用, 不接自瞄) */
+#ifndef GIMBAL_DEBUG_ENABLE
+#define GIMBAL_DEBUG_ENABLE 0
+#endif
+
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
 // 云台参数
 #define YAW_CHASSIS_ALIGN_ECD 6884 // 云台和底盘对齐指向相同方向时的电机编码器值,若对云台有机械改动需要修改
@@ -121,6 +130,7 @@ typedef enum
     FRICTION_ON,      // 摩擦轮开启
 } friction_mode_e;
 
+/* 弹舱盖枚举保留: 裁判系统交互数据 (modules/referee/rm_referee.h) 仍使用 */
 typedef enum
 {
     LID_OPEN = 0, // 弹舱盖打开
@@ -208,10 +218,12 @@ typedef struct
 #define CHASSIS_MOTION_JUMP_EN     0x08U
 
 /* HEADING.flags */
-#define CHASSIS_HEADING_SUPERCAP   0x01U
-#define CHASSIS_HEADING_UI_INIT    0x02U
-#define CHASSIS_HEADING_LEG_SWITCH 0x04U
-#define CHASSIS_HEADING_REVERSE    0x08U
+#define CHASSIS_HEADING_SUPERCAP    0x01U
+#define CHASSIS_HEADING_UI_INIT     0x02U
+#define CHASSIS_HEADING_LEG_SWITCH  0x04U
+#define CHASSIS_HEADING_REVERSE     0x08U
+/* 倒地恢复 YawFront: 云台 yaw 已按就近原则转到朝前/朝后 (0° 或 ±180°) */
+#define CHASSIS_HEADING_YAW_ALIGNED 0x10U
 
 /* STATUS.flags */
 #define CHASSIS_STATUS_ARMED       0x01U
@@ -220,6 +232,8 @@ typedef struct
 #define CHASSIS_STATUS_VALID       0x08U
 #define CHASSIS_STATUS_READY       0x10U
 #define CHASSIS_STATUS_HANDOVER    0x20U
+/* 倒地恢复 YawFront: 底盘请求云台 yaw 就近转到朝前/朝后 */
+#define CHASSIS_STATUS_YAW_ALIGN_REQ 0x40U
 
 /* 0x312 云台板->底盘板: 运动指令 (200 Hz) */
 typedef struct
@@ -260,8 +274,9 @@ typedef struct
 {
     int16_t vx_mmps;
     int16_t wz_mrads;
-    int16_t pitch_cdeg; /* 0.01 deg, 抬头为正 */
-    int16_t roll_cdeg;
+    int16_t pitch_cdeg;       /* 0.01 deg, 抬头为正 */
+    int16_t pitch_rate_mrads; /* 0.001 rad/s, 抬头为正 (占用原 roll_cdeg 槽位;
+                                 平衡步兵无横滚, 改传俯仰角速度供云台基座振荡前馈) */
 } Chassis_Fb_State_s;
 
 /* 0x315 LEG (100 Hz) */
@@ -301,7 +316,6 @@ typedef struct
     shoot_mode_e shoot_mode;
     uint8_t fair_flag;
     loader_mode_e load_mode;
-    lid_mode_e lid_mode;
     friction_mode_e friction_mode;
     Bullet_Speed_e bullet_speed; // 弹速枚举
     uint8_t rest_heat;
@@ -345,7 +359,6 @@ typedef struct
     shoot_mode_e shoot_mode;
     uint8_t fair_flag;
     loader_mode_e load_mode;
-    lid_mode_e lid_mode;
     friction_mode_e friction_mode;
     Bullet_Speed_e bullet_speed; // 弹速枚举
     uint8_t rest_heat;

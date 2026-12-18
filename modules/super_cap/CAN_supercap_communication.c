@@ -46,7 +46,7 @@ static void SuperCapStatusCallback(CANInstance *_instance)
         return;
     }
 
-    sc->CAN_SuperCapRXData.MaxDischargePowerW = le_u16(&d[0]);
+    sc->CAN_SuperCapRXData.MaxDischargePowerW = (float)le_u16(&d[0]) / 100.0f;
 
     base_raw = (int16_t)le_u16(&d[2]); // 负功率在无符号字段中回绕
     sc->CAN_SuperCapRXData.BasePowerW = (float)base_raw / 100.0f;
@@ -128,6 +128,26 @@ uint8_t get_supercap_online_state(void)
 uint32_t get_chassis_energy_from_supercap(void)
 {
     return (SuperCap == NULL) ? 0U : SuperCap->chassis_energy_in_gamming;
+}
+
+float get_supercap_motor_power(void)
+{
+    return (SuperCap == NULL) ? 0.0f : SuperCap->CAN_SuperCapRXData.MotorPowerW;
+}
+
+float get_supercap_base_power(void)
+{
+    return (SuperCap == NULL) ? 0.0f : SuperCap->CAN_SuperCapRXData.BasePowerW;
+}
+
+uint8_t get_supercap_power_online_state(void)
+{
+    uint32_t now;
+    if (SuperCap == NULL || SuperCap->CAN_SuperCapRXData.LastPowerTick == 0U)
+        return 0U;
+    now = HAL_GetTick();
+    return ((uint32_t)(now - SuperCap->CAN_SuperCapRXData.LastPowerTick) <= 1000U)
+               ? 1U : 0U;
 }
 
 /**

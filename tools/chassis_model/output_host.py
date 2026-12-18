@@ -64,10 +64,10 @@ void DMMotorEnable(DMMotorInstance *m);
     adapter = directory / 'adapter.c'
     # Replay the completed-handover support settings from the normal task entry.
     # Roll is constrained by this model, so its differential length offset is zero.
-    source = (chassis / 'chassis.c').read_text()
-    mature = (chassis / 'state_machine' / 'fsm_mature.c').read_text()
-    # 2026-12-10: 控制参数宏已移到 chassis_def.h.
-    params = (chassis / 'chassis_def.h').read_text()
+    source = (chassis / 'chassis/chassis.c').read_text()
+    mature = (chassis / 'state_machine/fsm_mature/fsm_mature.c').read_text()
+    # 2026-12-10: 控制参数宏已移到 common/chassis_def.h.
+    params = (chassis / 'common/chassis_def.h').read_text()
     support_start = '        float ff = STANDUP_GRAVITY_FF_SCALE;'
     support_end = '    if ((tick % 2U) == 0U)'
     if mature.count(support_start) != 1:
@@ -159,19 +159,24 @@ int HostRotaryOutputGas(const float q[4], const float qd[4], const float f[2],
                float motor[4], float wheel[2]) {
     return host_output_ex(q,qd,f,gas_force,gas_moment,u,enable,active,motor,wheel,1);
 }
-int HostJointOutput(const float q[4], const float qd[4], const float tau[4],
-                    float active[4], float motor[4], float wheel[2]) {
+int HostJointOutputWheel(const float q[4], const float qd[4], const float tau[4],
+                         const float wheel_in[2],
+                         float active[4], float motor[4], float wheel[2]) {
     JointState_t j;
     DJIMotorInstance w[2]={{0},{0}}, *wp[2]={&w[0],&w[1]};
     DMMotorInstance d[4]={0}, *dp[4]={&d[0],&d[1],&d[2],&d[3]};
-    const float wt[2]={0.f,0.f};
     joints_at_mode(q,qd,&j,1);
-    int ret=OutputMap_ApplyJointTorque(&j,tau,wt,wp,dp,1);
+    int ret=OutputMap_ApplyJointTorque(&j,tau,wheel_in,wp,dp,1);
     for (int i=0; i<4; ++i) motor[i]=d[i].torque;
     JointCalibration_MotorToActiveForce(motor,active);
     wheel[0]=w[0].torque*WHEEL_DIR_SIGN_LEFT;
     wheel[1]=w[1].torque*WHEEL_DIR_SIGN_RIGHT;
     return ret;
+}
+int HostJointOutput(const float q[4], const float qd[4], const float tau[4],
+                    float active[4], float motor[4], float wheel[2]) {
+    const float zero[2]={0.f,0.f};
+    return HostJointOutputWheel(q,qd,tau,zero,active,motor,wheel);
 }
 void *HostRotaryCreate(void) { return calloc(1,sizeof(JointRotationTracker)); }
 void HostRotaryReset(void *tracker) { JointRotationTracker_Reset(tracker); }
@@ -210,6 +215,9 @@ void HostLegSetIntegral(LegLengthCtrl_t *p, const float integral[2]) {
 void HostLegSetSupportTrim(LegLengthCtrl_t *p, const float force[2]) {
     for (int s=0; s<2; ++s) p->support_trim[s]=force[s];
 }
+void HostLegSetFFScale(LegLengthCtrl_t *p, float scale) {
+    p->gravity_ff_scale = scale;
+}
 void HostLegForce(LegLengthCtrl_t *p, const float q[4], const float qd[4],
                   const float ref[2], float pitch, float scale, float dt,
                   float force[2]) {
@@ -231,18 +239,18 @@ void HostLegTaskForce(LegLengthCtrl_t *p, const float q[4], const float qd[4],
         force[i]=LegLengthCtrl_Update(p,i,&j.leg[i],ref[i],dt);
 }
 '''.replace('/*TASK_SUPPORT*/', support))
-    sources = [adapter, chassis / 'balance_task/output_map.c',
-        chassis / 'balance_task/leg_length_ctrl.c',
-        chassis / 'balance_task/leg_gravity_ff.c',
-        chassis / 'balance_task/gas_spring.c',
-        chassis / 'model/leg_kinematics.c', chassis / 'model/model_generated.c',
-        chassis / 'model/leg_geometry.c',
-        chassis / 'sense_algorithm/joint_calibration.c', chassis / 'sense_algorithm/joint_state.c',
+    sources = [adapter, chassis / 'balance_task/output_map/output_map.c',
+        chassis / 'balance_task/leg_length_ctrl/leg_length_ctrl.c',
+        chassis / 'balance_task/leg_gravity_ff/leg_gravity_ff.c',
+        chassis / 'balance_task/gas_spring/gas_spring.c',
+        chassis / 'model/leg_kinematics/leg_kinematics.c', chassis / 'model/model_generated/model_generated.c',
+        chassis / 'model/leg_geometry/leg_geometry.c',
+        chassis / 'sense_algorithm/joint_calibration/joint_calibration.c', chassis / 'sense_algorithm/joint_state/joint_state.c',
         root / 'modules/algorithm/controller.c']
     command = ['cc', '-std=c99', '-Wall', '-Wextra', '-Werror',
                '-Wno-unused-function', '-shared', '-fPIC']
-    for path in (directory, chassis, chassis / 'balance_task', chassis / 'model',
-                 chassis / 'sense_algorithm', root / 'modules/algorithm'):
+    inc_dirs = sorted({p.parent for p in chassis.rglob('*.h') if 'rk3568' not in p.parts})
+    for path in [directory, root / 'modules/algorithm'] + inc_dirs:
         command += ['-I', str(path)]
     library = directory / 'output.so'
     subprocess.run(command + [str(p) for p in sources] + ['-o', str(library), '-lm'], check=True)
@@ -258,6 +266,8 @@ void HostLegTaskForce(LegLengthCtrl_t *p, const float q[4], const float qd[4],
     lib.HostRotaryOutputGas.restype = ct.c_int
     lib.HostJointOutput.argtypes = [Quad, Quad, Quad, Quad, Quad, Pair]
     lib.HostJointOutput.restype = ct.c_int
+    lib.HostJointOutputWheel.argtypes = [Quad, Quad, Quad, Pair, Quad, Quad, Pair]
+    lib.HostJointOutputWheel.restype = ct.c_int
     lib.HostRotaryCreate.restype = ct.c_void_p
     lib.HostRotaryReset.argtypes = [ct.c_void_p]
     lib.HostRotaryObserve.argtypes = [ct.c_void_p, Quad, Quad, ct.POINTER(ct.c_float), Quad]
@@ -277,6 +287,7 @@ void HostLegTaskForce(LegLengthCtrl_t *p, const float q[4], const float qd[4],
                                 ct.c_float, ct.c_float, ct.c_float, Pair]
     lib.HostLegTaskForce.argtypes = [ct.c_void_p, Quad, Quad, Pair,
                                     ct.c_float, ct.c_float, ct.c_float, Pair]
+    lib.HostLegSetFFScale.argtypes = [ct.c_void_p, ct.c_float]
     return lib
 
 
@@ -309,7 +320,7 @@ class FirmwareOutput:
         return dict(active=np.array(active), motor=np.array(motor), wheel=np.array(wheel))
 
     def apply(self, model, data, force, u, rotary=False, q=None, qd=None,
-              joint_tau=None, gas_force=None, gas_moment=None):
+              joint_tau=None, joint_wheel=None, gas_force=None, gas_moment=None):
         import mujoco
         if q is None or qd is None:
             q, qd = active_state(model, data)
@@ -318,8 +329,13 @@ class FirmwareOutput:
                                   gas_force=gas_force, gas_moment=gas_moment)
         else:
             active, motor, wheel = Quad(), Quad(), Pair()
-            ret = self.lib.HostJointOutput(Quad(*q), Quad(*qd), Quad(*joint_tau),
-                                           active, motor, wheel)
+            if joint_wheel is None:
+                ret = self.lib.HostJointOutput(Quad(*q), Quad(*qd), Quad(*joint_tau),
+                                               active, motor, wheel)
+            else:
+                ret = self.lib.HostJointOutputWheel(Quad(*q), Quad(*qd),
+                                                    Quad(*joint_tau), Pair(*joint_wheel),
+                                                    active, motor, wheel)
             if ret:
                 raise RuntimeError(f'OutputMap_ApplyJointTorque returned {ret}')
             result = dict(active=np.array(active), motor=np.array(motor), wheel=np.array(wheel))
@@ -358,6 +374,9 @@ class FirmwareLegLength:
     def set_support_trim(self, force):
         """Use the same loaded axial feedforward as the full Mature FSM."""
         self.lib.HostLegSetSupportTrim(self.pointer, Pair(*force))
+
+    def set_ff_scale(self, scale):
+        self.lib.HostLegSetFFScale(self.pointer, float(scale))
 
     def command(self, model, data, refs, pitch, gravity_scale=1., dt=.002,
                 task_support=False, handover_alpha=1.):

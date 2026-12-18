@@ -127,12 +127,12 @@ void HostMissing(int i, int instance) {
 int HostNullReady(void) { return SensorSnapshot_PowerReady(0); }
 ''')
         command = ['cc', '-std=c99', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC']
-        for directory in (temp, root/'modules/daemon', chassis,
-                          chassis/'sense_algorithm', chassis/'state_machine'):
+        inc_dirs = sorted({p.parent for p in chassis.rglob('*.h') if 'rk3568' not in p.parts})
+        for directory in [temp, root/'modules/daemon'] + inc_dirs:
             command += ['-I', str(directory)]
         command += [str(host), str(root/'modules/daemon/daemon.c'),
-                    str(chassis/'sense_algorithm/sensor_snapshot.c'),
-                    str(chassis/'state_machine/fsm_power.c'), '-lm', '-o', str(temp/'power.so')]
+                    str(chassis/'sense_algorithm/sensor_snapshot/sensor_snapshot.c'),
+                    str(chassis/'state_machine/fsm_power/fsm_power.c'), '-lm', '-o', str(temp/'power.so')]
         subprocess.run(command, check=True)
         cls.lib = ct.CDLL(str(temp/'power.so'))
         for name in ('HostReceive', 'HostTick10', 'HostStep', 'HostOnline',

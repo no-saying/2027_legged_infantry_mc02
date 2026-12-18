@@ -234,7 +234,7 @@ def run_case(name, balance, initial, duration, output, integral_enabled,
                 if tick % 2 == 0:
                     force = leg.command(ident.m, data, length_refs, st['th_b'],
                                         task_support=True, handover_alpha=handover.alpha)
-            # chassis.c assigns the full gain mask immediately before balance.
+            # chassis/chassis.c assigns the full gain mask immediately before balance.
             ref.gain_mask = 0x3ff
             position_ref, pitch_ref = ref.position_ref, ref.pitch
             swing_ref = list(ref.leg_swing)
@@ -327,7 +327,7 @@ def main():
     parser.add_argument('--duration', type=float, default=8.)
     parser.add_argument('--integral', action='store_true')
     parser.add_argument('--task', action='store_true',
-                        help='run chassis.c references, speed gate and output limits after handover')
+                        help='run chassis/chassis.c references, speed gate and output limits after handover')
     parser.add_argument('--handover-torque-duration', type=float,
                         help='host-only initial torque mismatch decay override in seconds')
     parser.add_argument('--gain-table', type=Path,
@@ -345,18 +345,18 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     source_paths = [
-        'application/chassis/chassis.c',
-        'application/chassis/balance_task/balance_control.c',
-        'application/chassis/balance_task/standup_handover.c',
-        'application/chassis/balance_task/standup_handover.h',
-        'application/chassis/balance_task/leg_length_ctrl.c',
-        'application/chassis/balance_task/output_map.c',
-        'application/chassis/model/lqr_gain.c',
-        'application/chassis/model/lqr_gain.h',
-        'application/chassis/model/lqr_ident_table.c',
-        'application/chassis/model/lqr_ident_table.h',
-        'application/chassis/model/model_generated.c',
-        'application/chassis/sense_algorithm/joint_calibration.c',
+        'application/chassis/chassis/chassis.c',
+        'application/chassis/balance_task/balance_control/balance_control.c',
+        'application/chassis/balance_task/standup_handover/standup_handover.c',
+        'application/chassis/balance_task/standup_handover/standup_handover.h',
+        'application/chassis/balance_task/leg_length_ctrl/leg_length_ctrl.c',
+        'application/chassis/balance_task/output_map/output_map.c',
+        'application/chassis/model/lqr_gain/lqr_gain.c',
+        'application/chassis/model/lqr_gain/lqr_gain.h',
+        'application/chassis/model/lqr_ident_table/lqr_ident_table.c',
+        'application/chassis/model/lqr_ident_table/lqr_ident_table.h',
+        'application/chassis/model/model_generated/model_generated.c',
+        'application/chassis/sense_algorithm/joint_calibration/joint_calibration.c',
         'tools/chassis_model/validate_lqr_k_candidates.py',
         'tools/chassis_model/task_host.py',
         'tools/chassis_model/output_host.py',
@@ -364,7 +364,7 @@ def main():
         'tools/chassis_model/handover_host.py',
         'tools/chassis_model/sim_balance.py',
     ]
-    # Control macros and laws moved out of chassis.c in the FSM refactor.
+    # Control macros and laws moved out of chassis/chassis.c in the FSM refactor.
     source_paths = sorted(set(source_paths) | {
         str(path.relative_to(root)) for path in (root/'application/chassis').rglob('*')
         if path.suffix in ('.c', '.h')})
@@ -387,8 +387,8 @@ def main():
         if name == 'firmware_current':
             candidates[name] = FirmwareBalance(include_task=args.task)
             gain_meta[name] = dict(directory='application/chassis/model',
-                c_sha256=source_hashes['application/chassis/model/lqr_ident_table.c'],
-                h_sha256=source_hashes['application/chassis/model/lqr_ident_table.h'])
+                c_sha256=source_hashes['application/chassis/model/lqr_ident_table/lqr_ident_table.c'],
+                h_sha256=source_hashes['application/chassis/model/lqr_ident_table/lqr_ident_table.h'])
             continue
         gain, meta = make_raw_gain(*SPECS[name], loaded, args.design_without_stiction,
                                    args.length)

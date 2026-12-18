@@ -154,7 +154,7 @@ class WorkspaceSweep:
             # 且 bias 被同一个目标角钳位架空。40 N·m 时用 kp=150、上限 0.267 rad
             # (150*0.267≈40 N·m), 保持 kp=150 的环路稳定裕度(实测 kp=200/kd=8
             # 在初始移动时出现 40 Hz 自激, 见 20261214 遥测)。0.267 rad 低于
-            # 固件 P-保持滑移判定 0.4 rad(chassis.c), 留约 0.13 rad 余量。
+            # 固件 P-保持滑移判定 0.4 rad(chassis/chassis.c), 留约 0.13 rad 余量。
             max_error = min(0.267, self.args.torque_limit / self.args.kp)
             target = max(actual[motor] - max_error, min(actual[motor] + max_error, target))
             max_step = math.radians(2) * 0.05

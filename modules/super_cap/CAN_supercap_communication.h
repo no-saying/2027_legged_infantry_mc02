@@ -80,7 +80,7 @@ typedef struct
 typedef struct
 {
     /* 0x2C7 */
-    uint16_t MaxDischargePowerW;   // 最大允许放电功率, W
+    float MaxDischargePowerW;      // 最大允许放电功率, W (原始值/100)
     float BasePowerW;              // 电池侧母线实测功率, W (有符号)
     int16_t SuperCapEnergy;        // 可用能量 0-100 %
     SuperCapStateEnum SuperCapState;
@@ -116,6 +116,11 @@ SuperCapStateEnum get_supercap_state(void);
 float get_battery_voltage_from_supercap(void);
 uint8_t get_supercap_energy(void);
 uint32_t get_chassis_energy_from_supercap(void);
+
+/* 0x2C9 电机侧总功率 / 0x2C7 电池侧功率 / 0x2C9 帧在线状态。 */
+float get_supercap_motor_power(void);
+float get_supercap_base_power(void);
+uint8_t get_supercap_power_online_state(void);
 
 /* 发送 0x2C8 功率目标 */
 void SuperCapSend(SuperCap_s *instance);

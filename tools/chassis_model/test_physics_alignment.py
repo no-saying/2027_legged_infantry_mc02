@@ -304,7 +304,7 @@ class AlignmentTests(unittest.TestCase):
             speed_ref=speed_ref)
         grid,gains,trim,_,_=sim.load_firmware_lqr_table()
         # 固件对速度误差列有运行时缩放 (手感), Python 对照同样乘上。
-        source=Path(__file__).resolve().parents[2]/'application/chassis/balance_task/balance_control.c'
+        source=Path(__file__).resolve().parents[2]/'application/chassis/balance_task/balance_control/balance_control.c'
         scale=float(re.search(r'#define\s+LQR_SPEED_GAIN_SCALE\s+([0-9.]+)f',
                               source.read_text()).group(1))
         gains=gains.copy()

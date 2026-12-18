@@ -529,9 +529,17 @@ const float lqr_ident_ud[2][4]={{VALUE,VALUE,-1.f,-1.f},{VALUE,VALUE,-1.f,-1.f}}
                     r = fsm.step()
                 self.assertEqual(r.armed_mask, 15)
                 self.assertTrue(r.output_valid)
-                self.assertEqual(list(r.output[:2]), [0., 0.])
                 if mode == 'flight':
-                    self.assertEqual(list(r.force), [80., 80.])
+                    self.assertEqual(list(r.output[:2]), [0., 0.])
+                else:
+                    # Step now uses wheel torque for backoff/balance and
+                    # wheel-assisted hooking; outputs must be finite.
+                    self.assertTrue(all(math.isfinite(v) for v in r.output))
+                if mode == 'flight':
+                    # 文档的 80 N 是净下推力；force 是执行器指令，物理气弹簧
+                    # 另加 gas_force，因此执行器指令应为 80 - gas_force。
+                    for f, g in zip(r.force, r.gas_force):
+                        self.assertAlmostEqual(f + g, 80., places=4)
                 r = fsm.step(enabled=False)
                 self.assertEqual(r.armed_mask, 0)
                 self.assertFalse(r.output_valid)

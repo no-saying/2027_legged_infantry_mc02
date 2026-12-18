@@ -15,7 +15,7 @@ q0 = close(q_ref.copy(), np.zeros(len(pq)))
 # 本脚本按 generate_model.py 当前约定使用 LEFT 对应的 active[2:4]；
 # generate_model.py 与固件文档的物理侧映射尚未统一, 此结果不能作侧别验收。
 def load_coeff(name):
-    source = open('application/chassis/model/model_generated.c', encoding='utf-8').read()
+    source = open('application/chassis/model/model_generated/model_generated.c', encoding='utf-8').read()
     match = re.search(rf'const float {name}\[21\] = \{{([^}}]+)\}};', source)
     if not match:
         raise RuntimeError(f'cannot find generated coefficients: {name}')

@@ -61,9 +61,9 @@ def _hostify(block):
 
 
 def write_task_adapter(directory, chassis_dir):
-    source = (chassis_dir / 'chassis.c').read_text()
-    # 2026-12-10: 控制参数宏已移到 chassis_def.h, 宏从这里读取.
-    params = (chassis_dir / 'chassis_def.h').read_text()
+    source = (chassis_dir / 'chassis/chassis.c').read_text()
+    # 2026-12-10: 控制参数宏已移到 common/chassis_def.h, 宏从这里读取.
+    params = (chassis_dir / 'common/chassis_def.h').read_text()
     match = re.search(r'#define\s+LQR_STATIC_SWING_BIAS\s+([^\s/]+)', params)
     swing_bias = match.group(1) if match else '0.0f'
     m2 = re.search(r'#define\s+LQR_TRIM_KI\s+([^\s/]+)', params)
@@ -74,9 +74,9 @@ def write_task_adapter(directory, chassis_dir):
     lean_gain = m4.group(1) if m4 else '0.08f'
     m5 = re.search(r'#define\s+LQR_SPEED_LEAN_MAX\s+([^\s/]+)', params)
     lean_max = m5.group(1) if m5 else '0.10f'
-    # LQR 平衡步在 state_machine/fsm_mature.c (2026-12-10 从 chassis.c 移入)
-    mature = (chassis_dir / 'state_machine' / 'fsm_mature.c').read_text()
-    guard = (chassis_dir / 'chassis_guard.c').read_text()
+    # LQR 平衡步在 state_machine/fsm_mature/fsm_mature.c (2026-12-10 从 chassis.c 移入)
+    mature = (chassis_dir / 'state_machine/fsm_mature/fsm_mature.c').read_text()
+    guard = (chassis_dir / 'chassis_guard/chassis_guard.c').read_text()
     references = _between(mature, '    /* Init 已按来路设置新原点及 Return 的位置差。',
                           '    /* 参考生成结束 */')
     gate_end = '    ctx->ref.position_ref = m->s_ref;'
@@ -97,7 +97,7 @@ def write_task_adapter(directory, chassis_dir):
                                else pitch_ref_rate)
     swing_ref_rate = re.search(r'#define\s+MATURE_SWING_REF_RATE\s+(\S+)', mature).group(1)
     cb = re.search(r'#define\s+CROSS_BANK_PITCH_BIAS_RAD\s+([^\r\n]+)',
-                   (chassis_dir/'sense_algorithm/cross_bank.h').read_text())
+                   (chassis_dir/'sense_algorithm/cross_bank/cross_bank.h').read_text())
     cross_bank_bias = cb.group(1).strip() if cb else '0.0f'
     recovery = _hostify(_between(guard, '    {\n        int bad = 0;',
                                  '    /* 判据结束 */'))
@@ -262,10 +262,10 @@ void HostTask_Debug(HostTask *task, float out[4]) {
     target = directory / 'task_adapter.c'
     target.write_text(adapter)
     (directory / 'chassis_source.sha256').write_text(
-        hashlib.sha256((chassis_dir / 'chassis.c').read_bytes()).hexdigest()+' '+
-        hashlib.sha256((chassis_dir / 'state_machine/fsm_mature.c').read_bytes())
+        hashlib.sha256((chassis_dir / 'chassis/chassis.c').read_bytes()).hexdigest()+' '+
+        hashlib.sha256((chassis_dir / 'state_machine/fsm_mature/fsm_mature.c').read_bytes())
         .hexdigest()+' '+
-        hashlib.sha256((chassis_dir / 'chassis_guard.c').read_bytes())
+        hashlib.sha256((chassis_dir / 'chassis_guard/chassis_guard.c').read_bytes())
         .hexdigest()+'\n')
     return target
 

@@ -20,7 +20,7 @@ from sim_balance import run_bench_standup
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / 'robustness_1ms'
-FIRMWARE = ROOT.parent.parent / 'application/chassis/model/lqr_ident_table.c'
+FIRMWARE = ROOT.parent.parent / 'application/chassis/model/lqr_ident_table/lqr_ident_table.c'
 
 
 class Capture:

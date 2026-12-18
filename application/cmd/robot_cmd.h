@@ -16,4 +16,10 @@ void RobotCMDTask();
 
 void chassisCANSendCommands();
 
+/**
+ * @brief 获取底盘俯仰角速度 (来自 0x311 反馈), 供云台基座振荡前馈
+ * @return rad/s, 抬头为正
+ */
+float RobotCMD_GetChassisPitchRate(void);
+
 #endif // !ROBOT_CMD_H

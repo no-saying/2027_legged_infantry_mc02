@@ -28,7 +28,7 @@ class Handover(ct.Structure):
 
 @lru_cache(maxsize=None)
 def load_handover(duration_s=None, rise_mps=None, torque_duration_s=None):
-    src = Path(__file__).resolve().parents[2] / 'application/chassis/balance_task/standup_handover.c'
+    src = Path(__file__).resolve().parents[2] / 'application/chassis/balance_task/standup_handover/standup_handover.c'
     options = []
     if duration_s is not None:
         options += ['-DSTANDUP_HANDOVER_DURATION_S=%0.6ff' % float(duration_s)]
@@ -42,8 +42,10 @@ def load_handover(duration_s=None, rise_mps=None, torque_duration_s=None):
                             + repr(options).encode()).hexdigest()[:16]
     directory = Path(tempfile.mkdtemp(prefix=f'standup_handover_{digest}_'))
     library = directory / 'handover.so'
+    root = Path(__file__).resolve().parents[2]
+    inc = root/'application/chassis/common'
     subprocess.run(['cc', '-std=c99', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
-                    *options, str(src), '-o', str(library), '-lm'], check=True)
+                    *options, '-I', str(inc), str(src), '-o', str(library), '-lm'], check=True)
     lib = ct.CDLL(str(library))
     lib.StandupHandover_Reset.argtypes = [ct.POINTER(Handover)]
     lib.StandupHandover_SetHeightTarget.argtypes = [ct.POINTER(Handover), ct.c_float]

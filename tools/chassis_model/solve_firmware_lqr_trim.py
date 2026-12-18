@@ -59,13 +59,16 @@ def replay(qpos, inputs, length, integral, horizon_ms=50, support_trim=None):
     }
 
 
-def solve(length, seed_path=None, horizon_ms=50):
+def solve(length, seed_path=None, horizon_ms=50, force_init=-10.0):
     if seed_path:
+        # Use the previous trim's pose only as the initial guess for the new
+        # plant equilibrium (mass/CoM/gas-spring aware solve), not as a fixed
+        # solution: old equilibrium is no longer valid after plant changes.
         with np.load(seed_path) as seed:
-            qpos, inputs = seed['qpos'].copy(), seed['inputs'].copy()
-            residual = seed['residual'].copy()
+            qpos_seed = seed['qpos'].copy()
+        qpos, inputs, residual = solve_mechanical(length, qpos_seed, force_init)
     else:
-        qpos, inputs, residual = solve_mechanical(length)
+        qpos, inputs, residual = solve_mechanical(length, None, force_init)
     data = mujoco.MjData(sim.m)
     data.qpos[:] = qpos
     mujoco.mj_forward(sim.m, data)
@@ -73,9 +76,14 @@ def solve(length, seed_path=None, horizon_ms=50):
     if max(abs(st['lL'] - length), abs(st['lR'] - length)) > .0005:
         raise ValueError('Loaded trim must be within the leg PID deadband')
     # Mature schedules the loaded axial trim then divides by world-leg cos.
-    # Store its scalar at this equilibrium, rather than learning the difference
-    # from the older mass-only feedforward in an identification-only integral.
-    support_trim = inputs[:2] * np.cos(np.array([st['thL'], st['thR']])-st['th_b'])
+    # inputs[:2] is the actuator virtual force; the physical gas spring adds
+    # gas_spring_force_l(length) outward. LegLengthCtrl subtracts spring_ff
+    # from the actuator force, so the support_trim that cancels gravity must
+    # include both actuator and spring: support_trim/cos = force + spring.
+    gas = np.array([sim.gas_spring_force_l(st['lL']),
+                    sim.gas_spring_force_l(st['lR'])])
+    support_trim = (inputs[:2] + gas) * np.cos(
+        np.array([st['thL'], st['thR']]) - st['th_b'])
     leg = FirmwareLegLength()
     leg.set_support_trim(support_trim)
     baseline = leg.command(sim.m, data, [length, length], st['th_b'])
@@ -101,13 +109,14 @@ def main():
     parser.add_argument('--length', type=float, default=.19)
     parser.add_argument('--seed', type=Path)
     parser.add_argument('--horizon-ms', type=int, default=50)
+    parser.add_argument('--force-init', type=float, default=-10.0)
     parser.add_argument('--output', type=Path,
                         default=Path(__file__).with_name('k_tuning_20261209') /
                         'firmware_trim_019')
     args = parser.parse_args()
     if args.horizon_ms < 50:
         parser.error('stationarity validation requires at least 50 ms')
-    qpos, trim, snapshot, report = solve(args.length, args.seed, args.horizon_ms)
+    qpos, trim, snapshot, report = solve(args.length, args.seed, args.horizon_ms, args.force_init)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     np.savez(args.output.with_suffix('.npz'), qpos=qpos, trim=trim,
              leg_state=np.frombuffer(snapshot, dtype=np.uint8))

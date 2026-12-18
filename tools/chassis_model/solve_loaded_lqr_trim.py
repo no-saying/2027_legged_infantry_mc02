@@ -14,14 +14,16 @@ from scipy.optimize import least_squares
 import identify_lqr_table as sim
 
 
-def solve(length, seed=None):
+def solve(length, seed=None, force_init=-10.0):
     q0 = sim.pose_at_free(length, 0., 0., 0.) if seed is None else seed.copy()
     fixed = [sim.jq(n) for n in ('base_y', 'base_yaw', 'wheel_L', 'wheel_R')]
     free = np.array([j for j in range(sim.m.nq) if j not in fixed])
     n = len(free)
-    x = np.r_[q0[free], [75., 75., -5., -5., 0., 0.]]
-    lo = np.r_[q0[free] - .3, [20., 20., -25., -25., -3., -3.]]
-    hi = np.r_[q0[free] + .3, [160., 160., 25., 25., 3., 3.]]
+    # 气弹簧物理外撑力 ~100~200N 已计入 plant, 电机虚拟力可能为负;
+    # 静态平衡求解必须允许负执行器力并扣掉 qfrc_applied 气弹簧项。
+    x = np.r_[q0[free], [force_init, force_init, -5., -5., 0., 0.]]
+    lo = np.r_[q0[free] - .3, [-300., -300., -25., -25., -3., -3.]]
+    hi = np.r_[q0[free] + .3, [300., 300., 25., 25., 3., 3.]]
     scales = np.r_[np.full(n, .05), [80., 80., 5., 5., 3., 3.]]
     steps = np.r_[np.full(n, 1e-5), [.01, .01, .002, .002, .002, .002]]
 
@@ -31,11 +33,14 @@ def solve(length, seed=None):
         data.qpos[free] = v[:n]
         sim.apply_ctrl(data, *v[n:])
         mujoco.mj_forward(sim.m, data)
+        sim.apply_gas_spring(sim.m, data)
         data.qacc[:] = 0.
         mujoco.mj_inverse(sim.m, data)
         st = sim.state(data)
-        return np.r_[data.qfrc_inverse - data.qfrc_actuator,
-                     100. * (st['lL'] - length), 100. * (st['lR'] - length)]
+        return np.r_[data.qfrc_inverse - data.qfrc_actuator -
+                     data.qfrc_applied,
+                     100. * (st['lL'] - length),
+                     100. * (st['lR'] - length)]
 
     def jacobian(v):
         columns = []
@@ -50,6 +55,7 @@ def solve(length, seed=None):
         steps[:n] = geometry_step
         if geometry_step == 2e-6:
             steps[n:] = [.03, .03, .003, .003, .003, .003]
+        # keep force-scale consistent with actuator range
         result = least_squares(residual, x, bounds=(lo, hi), jac=jacobian,
                                x_scale=scales, max_nfev=count,
                                ftol=1e-12, xtol=1e-12, gtol=1e-12)

@@ -78,9 +78,9 @@ def main():
                 rows=list(csv.DictReader(f))
             add_recovery_metrics(rows,result)
         chassis=ROOT.parents[1]/'application/chassis'
-        source_files=[chassis/'balance_task/balance_control.c',
-            chassis/'balance_task/standup_handover.c',chassis/'balance_task/standup_handover.h',
-            chassis/'chassis.c',chassis/'model/lqr_ident_table.c',chassis/'model/lqr_ident_table.h',
+        source_files=[chassis/'balance_task/balance_control/balance_control.c',
+            chassis/'balance_task/standup_handover/standup_handover.c',chassis/'balance_task/standup_handover/standup_handover.h',
+            chassis/'chassis/chassis.c',chassis/'model/lqr_ident_table/lqr_ident_table.c',chassis/'model/lqr_ident_table/lqr_ident_table.h',
             ROOT/'handover_host.py',ROOT/'sim_balance.py',ROOT/'identify_lqr_table.py']
         report['source_sha256']={str(p.relative_to(ROOT.parents[1])):
             hashlib.sha256(p.read_bytes()).hexdigest() for p in source_files}
@@ -107,10 +107,10 @@ def main():
              bias=(.03,.03,.15,.15),integral=False),
     ]
     chassis=ROOT.parents[1]/'application/chassis'
-    files=[chassis/'balance_task/balance_control.c',
-           chassis/'balance_task/standup_handover.c',
-           chassis/'balance_task/standup_handover.h',chassis/'chassis.c',
-           chassis/'model/lqr_ident_table.c',chassis/'model/lqr_ident_table.h',
+    files=[chassis/'balance_task/balance_control/balance_control.c',
+           chassis/'balance_task/standup_handover/standup_handover.c',
+           chassis/'balance_task/standup_handover/standup_handover.h',chassis/'chassis/chassis.c',
+           chassis/'model/lqr_ident_table/lqr_ident_table.c',chassis/'model/lqr_ident_table/lqr_ident_table.h',
            ROOT/'handover_host.py',ROOT/'sim_balance.py']
     report=dict(backend='Actual balance_control.c + lqr_gain.c + chassis_model.c + C handover; other loops ported to Python',
         control_period_s=CONTROL_DT,physics_timestep_s=PHYSICS_DT,

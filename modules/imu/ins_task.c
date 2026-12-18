@@ -20,6 +20,10 @@
 #include "general_def.h"
 #include "master_process.h"
 #include "arm_math.h"
+#include "robot_def.h"
+#ifdef GIMBAL_BOARD
+#include "shoot.h" /* Shoot_FrictionActive(): 摩擦轮运行时才做加速度低通 */
+#endif
 
 static INS_t INS;
 
@@ -197,9 +201,44 @@ void INS_Task(void)
         // 安装误差修正（保持不变）
         IMU_Param_Correction(&IMU_Param, INS.Gyro, INS.Accel);
 
+        /* 送 EKF 的加速度: 默认用原始值.
+         * 仅云台板 + 摩擦轮正在转 (指令开启或惯性旋转) 时, 用 20 Hz 一阶低通,
+         * 削弱 ~100 Hz 摩擦轮振动经 EKF 归一化混频产生的差频假姿态
+         * (见 doc/gimbal/云台控制方法及推导.md 第 8 节).
+         * 摩擦轮不转时不滤波: 20 Hz 低通会给真实姿态变化引入相位滞后
+         * (如 5 Hz 运动约 0.24 rad), 底盘板也不需要. */
+        float ekf_accel[3] = {INS.Accel[X], INS.Accel[Y], INS.Accel[Z]};
+#ifdef GIMBAL_BOARD
+        {
+            static float acc_lpf[3];
+            static uint8_t acc_lpf_init = 0;
+            if (Shoot_FrictionActive())
+            {
+                const float rc = 1.0f / (2.0f * 3.1415926535f * 20.0f); /* 20 Hz */
+                float alpha = dt / (rc + dt);
+                if (!acc_lpf_init)
+                {
+                    acc_lpf[X] = ekf_accel[X];
+                    acc_lpf[Y] = ekf_accel[Y];
+                    acc_lpf[Z] = ekf_accel[Z];
+                    acc_lpf_init = 1;
+                }
+                for (uint8_t i = 0; i < 3; ++i)
+                {
+                    acc_lpf[i] += alpha * (ekf_accel[i] - acc_lpf[i]);
+                    ekf_accel[i] = acc_lpf[i];
+                }
+            }
+            else
+            {
+                acc_lpf_init = 0; /* 摩擦轮停后重新起滤时以当前原始值为初值, 避免旧状态跳变 */
+            }
+        }
+#endif
+
         // EKF更新四元数（核心姿态解算）
-        IMU_QuaternionEKF_Update(INS.Gyro[X], INS.Gyro[Y], INS.Gyro[Z], 
-                                 INS.Accel[X], INS.Accel[Y], INS.Accel[Z], dt);
+        IMU_QuaternionEKF_Update(INS.Gyro[X], INS.Gyro[Y], INS.Gyro[Z],
+                                 ekf_accel[X], ekf_accel[Y], ekf_accel[Z], dt);
 
         memcpy(INS.q, QEKF_INS.q, sizeof(QEKF_INS.q));
 

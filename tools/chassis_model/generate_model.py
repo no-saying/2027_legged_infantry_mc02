@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate application/chassis/model/model_generated.h from the MuJoCo model.
+"""Generate application/chassis/model/model_generated/model_generated.h from the MuJoCo model.
 
 Inputs:
   - MJCF: /home/yeht/ZZU_LEG_CODE/model/mjcf/urdf总装_mujoco.xml
@@ -334,7 +334,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mjcf', type=Path, default=DEFAULT_MJCF)
     parser.add_argument('--out', type=Path,
-                        default=ROOT / 'application/chassis/model/model_generated.h')
+                        default=ROOT / 'application/chassis/model/model_generated/model_generated.h')
     parser.add_argument('--lmin', type=float, default=0.100)
     parser.add_argument('--lmax', type=float, default=0.330)
     parser.add_argument('--grid', type=int, default=9)
