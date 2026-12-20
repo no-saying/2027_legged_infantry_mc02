@@ -17,12 +17,17 @@ static const float q_ref_active[4] = {
     2.24642859f    /* 当前 rocker_L1_joint , 左侧 rear 主动坐标 */
 };
 
-/* 电机顺序 [ID2, ID4, ID1, ID3] 下的参考编码器 */
+/* 电机顺序 [ID2, ID4, ID1, ID3] 下的参考编码器。
+ * 2026-12-19 以右腿为基准同步左腿长度/摆角(保持原模型零位), 该零位与
+ * LQR 线性化/重力前馈/配平表一致, 不能单独平移。
+ * 2026-12-20 曾把当前姿态重新定义为摆角 0°, 连右腿一起改了参考零位
+ * (约 7.7°), 导致 gravity sin(theta)/cos(theta)、LQR 配平和 Recovery
+ * 重力前馈全部偏 7.7°: LQR 前冲并卸力, Recovery 腿上下摆撑不住, 已回退. */
 static const float e_ref_motor[4] = {
-    -0.972126f,  /* ID2 */
-    0.352674f,   /* ID4 */
-    0.304643f,   /* ID1 */
-    -1.525330f   /* ID3 */
+    -0.972126f,    /* ID2: 右前 */
+    0.352674f,     /* ID4: 右后 */
+    0.313129106f,  /* ID1: 左前 (左腿同步到右腿) */
+    -1.54949197f   /* ID3: 左后 */
 };
 
 /* ZZU motor_to_active_position (active = A * motor) */

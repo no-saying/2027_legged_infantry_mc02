@@ -38,7 +38,7 @@ typedef enum
     BASE = 8
 } Target_Type_e;
 
-typedef enum
+typedef enum __attribute__((packed))
 {
     BULLET_SPEED_NONE = 0,
     BIG_AMU_10 = 10,
@@ -192,6 +192,13 @@ typedef struct
     float dmimu_roll;
     float dmimu_pitch;
     float dmimu_yaw;
+    float com_mass;
+    float com_x;
+    float com_y;
+    float com_pitch_trim;
+    float com_swing_trim;
+    float com_confidence;
+    uint8_t com_valid;
 } Chassis_Host_Feedback_s;
 
 #pragma pack()
@@ -205,6 +212,8 @@ void VisionSetAltitude(float yaw, float pitch, float roll);
 void VisionRefree_SetAltitude(float battery, float life, float color, float bullet, float game_mode);
 void Vision_Refree_Send(void);
 void Vision_Send_All(void);
+/* USB 调试模式: 返回当前是否有新鲜的角度目标 (yaw/pitch, deg) */
+uint8_t VisionUsbGimbalTargetActive(float *yaw_deg, float *pitch_deg);
 
 /* 底盘估计/状态机 -> 主机遥测 */
 void ChassisGetHostFeedback(Chassis_Host_Feedback_s *out);

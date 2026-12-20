@@ -154,6 +154,20 @@ void DMMotorSetLimits(DMMotorInstance *motor, const DM_Motor_Limit_s *limits)
         motor->limits = *limits;
 }
 
+float DMMotorGetUnwrappedPosition(const DMMotorInstance *motor)
+{
+    if (motor == NULL)
+        return 0.0f;
+    /* position/total_round updated together in the CAN ISR. */
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    float pos = motor->measure.position +
+                (float)motor->measure.total_round * (2.0f * motor->limits.p_max);
+    if (primask == 0U)
+        __enable_irq();
+    return pos;
+}
+
 /* 解析 MIT 模式反馈帧 (bytes 1-5: position/velocity/torque) */
 static void DMMotorDecode(CANInstance *motor_can)
 {
@@ -289,7 +303,7 @@ DMMotorInstance *DMMotorInit(Motor_Init_Config_s *config)
         free(motor);
         return NULL;
     }
-    /* 保留完整 CAN ID (DM2325 拨盘 ID=0x173 > 0xff, 原 &0xff 会截成 0x73). */
+    /* 保留完整 CAN ID (原 &0xff 会把 >0xff 的 ID 截断, 反馈回显按完整 ID 匹配). */
     motor->can_id = config->can_init_config.tx_id;
 
     /* Default to the DM-2325 used by this project. */

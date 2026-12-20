@@ -16,6 +16,7 @@ typedef struct
     float output_scale; /* 输出力平滑缩放 (DrawBack 起始软启动), 默认 1 */
     float gravity_scale;      /* 重力前馈开关 + PID 负载刚度缩放 */
     float gravity_ff_scale;   /* 单独缩放重力前馈 (不改变 PID 负载刚度) */ /* 1=正常落地支撑; 0=架空测试(无体重压在腿上) */
+    float mass_scale;         /* 在线质量辨识: 缩放重力前馈质量 (默认 1) */
     float support_trim[CHASSIS_LEG_NUM]; /* >0: 加载配平轴向力；0: 质量模型前馈 */
     /* 车体俯仰角 (模型约定, 抬头为正, rad), 由调用方每拍更新。
      * 重力沿腿的分量取决于腿相对世界系的夹角 = 摆角 - 车体俯仰;

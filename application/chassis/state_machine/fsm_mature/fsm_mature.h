@@ -41,6 +41,7 @@ typedef struct
     const uint8_t *recovery_completed;      /* 起身完成 (调试路径无交接) */
     volatile float *dbg_v_ground;           /* Ozone 观测量 */
     volatile float *dbg_v_body;
+    const uint16_t *leg_target_mm; /* 遥控 LS 手动腿长目标 (mm, 0=不覆盖), 可空 */
     uint32_t tick;                          /* 1 kHz 节拍 (500 Hz 分频) */
     uint8_t armed;                          /* arm + 状态有效 */
 } FsmMatureIo;
@@ -67,6 +68,7 @@ typedef struct
     uint8_t handover_started_prev;
     uint16_t handover_soft_cnt;
     float roll_integral;
+    float roll_off; /* 限速后的横滚差动腿长偏置 (m), 防小陀螺/转向时突跳 */
     uint16_t land_tick; /* 落地缓冲剩余拍数 (文档 13.7(3), 300 ms) */
     uint8_t is_landing; /* Flight/Jump 返回后的落地缓冲标志 */
 
@@ -80,6 +82,11 @@ typedef struct
     float yaw_rate_prev;  /* 上一拍偏航角速度参考 (求角加速度) */
     float swing_derate;   /* 大摆角降权系数 (1=不降) */
     uint8_t shaped_init;
+
+    /* 打滑降额系数: 只作用于轮矩位置/速度跟踪项, 姿态恢复项满权限。
+     * 由 estimator->trust 映射, 下限 LQR_SLIP_TRACK_MIN_SCALE,
+     * 仅在 Mature 双轮承重且滑移观测已热身时启用, 其余情况复位 1。 */
+    float slip_track_gain;
 
     uint8_t output_valid; /* 本拍 virtual_input 已由 LQR 算好 */
 } FsmMature_t;

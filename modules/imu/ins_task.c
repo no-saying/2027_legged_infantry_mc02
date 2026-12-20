@@ -198,6 +198,24 @@ void INS_Task(void)
         INS.Gyro[Z] = raw_gyro[Z];
 #endif
 
+        /* 云台板上板 IMU 相对车体绕 Z 轴转了 90°: 传感器 X/Y 与车体 X/Y 互换.
+         * 统一到车体系 (X 前 / Y 左 / Z 上):
+         *   body X = -raw Y, body Y = raw X, body Z = raw Z
+         * 映射后 roll/pitch 轴互换, yaw 轴不变; 后续 Pitch/Roll、四元数、
+         * 重力前馈以及 Gyro[1] 俯仰角速度均使用同一车体坐标约定. */
+#ifdef GIMBAL_BOARD
+        {
+            float ax = INS.Accel[X], ay = INS.Accel[Y], az = INS.Accel[Z];
+            float gx = INS.Gyro[X], gy = INS.Gyro[Y], gz = INS.Gyro[Z];
+            INS.Accel[X] = -ay;
+            INS.Accel[Y] = ax;
+            INS.Accel[Z] = az;
+            INS.Gyro[X] = -gy;
+            INS.Gyro[Y] = gx;
+            INS.Gyro[Z] = gz;
+        }
+#endif
+
         // 安装误差修正（保持不变）
         IMU_Param_Correction(&IMU_Param, INS.Gyro, INS.Accel);
 
@@ -275,7 +293,9 @@ void INS_Task(void)
             INS.Roll = roll_x;
         }
         INS.Gyro[2] = QEKF_INS.Gyro[2];
-        INS.YawTotalAngle = -QEKF_INS.YawTotalAngle;
+        /* yaw 约定: 顺时针为负 (逆时针为正), 与 INS.Yaw 同号, 便于多圈目标
+         * 连续跟踪; 跨 ±180° 的圈数累计由 QEKF_INS.YawTotalAngle 完成. */
+        INS.YawTotalAngle = QEKF_INS.YawTotalAngle;
 
         VisionSetAltitude(INS.Yaw, INS.Pitch, INS.Roll);
     }

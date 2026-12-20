@@ -91,7 +91,7 @@ class FsmTests(unittest.TestCase):
         fsm.lib.HostFsmMatureEvents(fsm.pointer, 0, 0, 1)
         for _ in range(30):
             r = fsm.step()
-        self.assertAlmostEqual(r.reference.pitch-baseline, math.radians(2), places=6)
+        self.assertAlmostEqual(r.reference.pitch-baseline, -math.radians(2), places=6)
 
     def test_direct_speed_commands_and_one_metre_integration_guard_are_symmetric(self):
         for sign in (-1.,1.):
@@ -129,7 +129,7 @@ class FsmTests(unittest.TestCase):
         fsm.lib.HostFsmSeedMotionHistory(fsm.pointer)
         r = None
         for _ in range(1200):
-            fsm.observe(state(s=2.4,s_d=.8,phi=.7,th_b=-.12,
+            fsm.observe(state(s=2.4,s_d=.05,phi=.7,th_b=-.12,
                               thL=.03,thR=-.02,lL=.12,lR=.12), Q)
             r = fsm.step(work_mode='gyro')
             if r.mode == MODES['mature']:
@@ -297,6 +297,31 @@ class FsmTests(unittest.TestCase):
             fsm.step()
         fsm.lib.HostFsmBalanceDebug(fsm.pointer,k,err,ud,u)
         self.assertAlmostEqual(abs(err[1]), 1., places=6)
+
+    def test_mature_slip_trust_scales_only_tracking_and_releases_slowly(self):
+        def run(trust):
+            fsm=FirmwareFsm(fall_seq=True)
+            fsm.observe(state(), Q)
+            fsm.step()  # Mature Init runs RecoveryReturn, resetting the estimator.
+            fsm.observe(state(s=.02,s_d=.4,th_b=.015,thL=.02,thR=-.03,
+                              thLd=.04,thRd=-.01,pr=-.02), Q)
+            fsm.set_slip_override(True,trust,.2)
+            return fsm,fsm.step(speed=.2)
+        _,full=run(1.)
+        slip,low=run(0.)
+        self.assertEqual(full.mode,MODES['mature'])
+        self.assertEqual(low.mode,MODES['mature'])
+        self.assertTrue(low.output_valid)
+        self.assertAlmostEqual(full.slip_track_scale,1.,places=6)
+        self.assertAlmostEqual(low.slip_track_scale,.4,places=6)
+        for i in (2,3):
+            self.assertAlmostEqual(full.output[i],low.output[i],places=6)
+        self.assertGreater(abs(full.output[0]-low.output[0])+abs(full.output[1]-low.output[1]),1e-4)
+        # trust 恢复后按 1/s 缓放: 0.3 s 从 0.4 升到约 0.7
+        slip.set_slip_override(True,1.,.2)
+        for _ in range(300):
+            r=slip.step(speed=.2)
+        self.assertAlmostEqual(r.slip_track_scale,.7,delta=.01)
 
     def test_recovery_reentry_relatches_mature_attitude_reference(self):
         fsm = FirmwareFsm('mature', fall_seq=True)
@@ -489,7 +514,11 @@ const float lqr_ident_ud[2][4]={{VALUE,VALUE,-1.f,-1.f},{VALUE,VALUE,-1.f,-1.f}}
         fsm.use_fault_detect()
         fsm.observe(state(th_b=.8), Q)
         fsm.attitude(0., (0.,0.,0.), (0.,0.,9.81), (0.,0.))
-        self.assertEqual(fsm.step().mode, MODES['recovery'])
+        r = fsm.step()
+        # Falls go to DEAD with zero output; recovery is operator-triggered.
+        self.assertEqual(r.mode, MODES['dead'])
+        self.assertFalse(r.output_valid)
+        self.assertEqual(list(r.output), [0.]*4)
         fsm.events(estop=True)
         r = fsm.step()
         self.assertEqual(r.mode, MODES['dead'])
@@ -503,6 +532,20 @@ const float lqr_ident_ud[2][4]={{VALUE,VALUE,-1.f,-1.f},{VALUE,VALUE,-1.f,-1.f}}
         r = fsm.step()
         self.assertEqual(r.mode, MODES['dead'])
         self.assertFalse(r.output_valid)
+
+    def test_recovery_request_works_from_dead_after_estop(self):
+        fsm=FirmwareFsm('mature',fall_seq=True)
+        fsm.observe(state(),Q)
+        fsm.step()
+        fsm.events(estop=True)
+        r=fsm.step()
+        self.assertEqual(r.mode,MODES['dead'])
+        # Released E-stop + explicit R request must enter Recovery even though
+        # the post-estop dead posture stays below the automatic stand-up gate.
+        fsm.events(estop=False,recovery=True)
+        r=fsm.step()
+        self.assertEqual(r.mode,MODES['recovery'])
+        self.assertTrue(r.output_valid or r.recovery_phase in (0,5,6,7,11))
 
     def test_experimental_recovery_never_hands_over_without_support(self):
         fsm = FirmwareFsm('recovery', fall_seq=True)
@@ -589,6 +632,68 @@ const float lqr_ident_ud[2][4]={{VALUE,VALUE,-1.f,-1.f},{VALUE,VALUE,-1.f,-1.f}}
                                    r.reference.yaw_rate_ref*.001, delta=5.e-8)
             previous = r.reference.yaw_ref
         self.assertAlmostEqual(r.reference.yaw_rate_ref, 0.)
+
+
+    def test_manual_leg_target_is_rate_limited_and_clear_holds(self):
+        fsm = FirmwareFsm('mature', fall_seq=True)
+        fsm.observe(state(), Q)
+        r = fsm.step()
+        base = r.reference.leg_len[0]
+        fsm.set_leg_target_mm(120)
+        r = fsm.step()
+        # MANUAL_LEG_TRACK_RATE = 0.08 m/s at 1 ms => 0.08 mm per tick.
+        self.assertAlmostEqual(r.reference.leg_len[0], base - .00008, places=6)
+        for _ in range(10):
+            r = fsm.step()
+        self.assertAlmostEqual(r.reference.leg_len[0], base - .00088, places=6)
+        held = r.reference.leg_len[0]
+        # Clearing the remote LS target must not jump: handover height ref was
+        # synchronized while manual tracking was active.
+        fsm.set_leg_target_mm(0)
+        r = fsm.step()
+        self.assertAlmostEqual(r.reference.leg_len[0], held, delta=2e-5)
+        # Max target clamps to LEG_KIN_LEN_MAX and still slews at manual rate.
+        fsm.set_leg_target_mm(340)
+        r = fsm.step()
+        self.assertAlmostEqual(r.reference.leg_len[0], held + .00008, places=6)
+
+    def test_manual_step_request_enters_step_from_mature(self):
+        fsm = FirmwareFsm('mature', fall_seq=True)
+        fsm.observe(state(), Q)
+        r = fsm.step()
+        self.assertEqual(r.mode, MODES['mature'])
+        fsm.events(ground=(True, True))
+        fsm.request_step()
+        r = fsm.step()
+        self.assertEqual(r.mode, MODES['step'])
+
+    def test_estop_release_does_not_auto_recover(self):
+        fsm = FirmwareFsm('mature', fall_seq=True)
+        fsm.observe(state(), Q)
+        fsm.step()
+        fsm.events(estop=True)
+        self.assertEqual(fsm.step().mode, MODES['dead'])
+        # Upright re-enable goes back to MATURE without entering RECOVERY.
+        fsm.events(estop=False)
+        modes = set()
+        for _ in range(300):
+            r = fsm.step()
+            modes.add(r.mode)
+        self.assertNotIn(MODES['recovery'], modes)
+        self.assertEqual(r.mode, MODES['mature'])
+        # Fallen re-enable stays DEAD until an explicit recovery request.
+        fsm = FirmwareFsm('mature', fall_seq=True)
+        fsm.observe(state(), Q)
+        fsm.step()
+        fsm.events(estop=True)
+        self.assertEqual(fsm.step().mode, MODES['dead'])
+        fsm.observe(state(th_b=.8), Q)
+        fsm.events(estop=False)
+        for _ in range(300):
+            r = fsm.step()
+        self.assertEqual(r.mode, MODES['dead'])
+        fsm.events(estop=False, recovery=True)
+        self.assertEqual(fsm.step().mode, MODES['recovery'])
 
 
 if __name__ == '__main__':

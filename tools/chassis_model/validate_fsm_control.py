@@ -76,14 +76,21 @@ def source_hashes(root):
 
 
 def support_measurement(data, st):
-    """Ideal actuator-based support input, as in the existing loaded validator."""
+    """Ideal actuator+gas-spring support input for the liftoff/support gate.
+
+    Mirrors support_force.c: motor generalized force plus passive gas spring
+    (applied in qfrc_applied), then N = F_l cos(th) - M_theta sin(th)/l.
+    Actuator torque alone is negative while the gas spring carries most of
+    the load, which previously tripped the simulation liftoff KNN at rest.
+    """
     result = []
     for side, names in (('L', ('thigh_L','rocker_L1_joint ')),
                         ('R', ('thigh_R','rocker_R1_joint'))):
         dofs = ident.m.jnt_dofadr[[ident.jid(name) for name in names]]
         jac = np.array([[st['al'+side],st['at'+side]], [st['bl'+side],st['bt'+side]]])
-        axial, moment = np.linalg.solve(jac, data.qfrc_actuator[dofs])
-        result.append(axial*np.cos(st['th'+side])+moment*np.sin(st['th'+side])/st['l'+side])
+        tau = data.qfrc_actuator[dofs] + data.qfrc_applied[dofs]
+        axial, moment = np.linalg.solve(jac, tau)
+        result.append(axial*np.cos(st['th'+side])-moment*np.sin(st['th'+side])/st['l'+side])
     return result
 
 

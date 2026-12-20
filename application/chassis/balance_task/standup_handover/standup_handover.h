@@ -31,7 +31,7 @@ typedef struct
 #define STANDUP_HANDOVER_HEIGHT_M   0.190f
 /* 地面恢复回摆末段的短腿承重目标；台架抬升仍用上面的 190 mm。 */
 #ifndef RECOVERY_HANDOVER_LENGTH_M
-#define RECOVERY_HANDOVER_LENGTH_M 0.120f
+#define RECOVERY_HANDOVER_LENGTH_M 0.110f
 #endif
 #ifndef STANDUP_HANDOVER_RISE_MPS
 #define STANDUP_HANDOVER_RISE_MPS   0.030f

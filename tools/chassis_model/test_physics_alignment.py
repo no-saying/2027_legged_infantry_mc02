@@ -283,7 +283,7 @@ class AlignmentTests(unittest.TestCase):
     def test_identification_basis_matches_firmware_error(self):
         native = FirmwareBalance()
         st = sim.state(pose())
-        st.update(s=.001, s_d=.002, phi=.003, phi_d=.004, thL=.005,
+        st.update(s=.001, s_d=.002, phi=.05, phi_d=.06, thL=.005,
                   thLd=.006, thR=.007, thRd=.008, th_b=.009, pr=.010)
         native.command(st, 0., 0., [0., 0.], integral_enabled=False)
         np.testing.assert_allclose(native.controller.x_err, firmware_state_vector(st), atol=1e-8)
@@ -308,7 +308,11 @@ class AlignmentTests(unittest.TestCase):
         scale=float(re.search(r'#define\s+LQR_SPEED_GAIN_SCALE\s+([0-9.]+)f',
                               source.read_text()).group(1))
         gains=gains.copy()
+        # 新表已把轮矩行反射对称化烘进调度节点，固件不做运行时增益后处理。
         gains[:,:,1]*=scale
+        yaw_scale=float(re.search(r'#define\s+LQR_LEG_YAW_GAIN_SCALE\s+([0-9.]+)f',
+                                  source.read_text()).group(1))
+        gains[:,2:,2:4]*=yaw_scale
         actual=sim.bench_lqr_command(gains,trim,grid,st,position_ref,
             pitch_ref,swing_ref,dict(on=False,hold=0,isd=0.,ithb=0.),
             apply_soft_limit=False,integral_enabled=False,

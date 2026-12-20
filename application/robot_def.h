@@ -17,8 +17,8 @@
 
 /* 开发板类型定义,烧录时注意不要弄错对应功能;修改定义后需要重新编译,只能存在一个定义!
  * 双板架构: 底盘板 + 云台板 (不再支持单板 ONE_BOARD). */
-#define CHASSIS_BOARD //底盘板
-//#define GIMBAL_BOARD // 云台板
+//#define CHASSIS_BOARD //底盘板
+#define GIMBAL_BOARD // 云台板
 //ENABLE_ROLL_90_ROTATION
 #define VISION_USE_VCP // 使用虚拟串口发送视觉数据
 //#define VISION_USE_UART // 使用串口发送视觉数据
@@ -27,18 +27,24 @@
  *   CHASSIS_BOARD : 调试参数记录 (VOFA 遥测 + 台架命令)
  *   GIMBAL_BOARD  : 云台板默认, 与自瞄上位机通信 (VisionToGimbal / GimbalToVision 二进制帧)
  *   调试宏        : 云台板定义 GIMBAL_DEBUG_ENABLE 后, USB 改用于调试参数记录
- *                   (文本 GIM / VIS 行, 台架调云台时用, 不接自瞄) */
+ *                   (GIM/VIS/GID 文本行 + 角度/GT 直接力矩/USB 目标可绕过遥控离线禁用,
+ *                   台架辨识用, 不接自瞄) */
 #ifndef GIMBAL_DEBUG_ENABLE
-#define GIMBAL_DEBUG_ENABLE 0
+#define GIMBAL_DEBUG_ENABLE 1
 #endif
 
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
 // 云台参数
-#define YAW_CHASSIS_ALIGN_ECD 6884 // 云台和底盘对齐指向相同方向时的电机编码器值,若对云台有机械改动需要修改
+/* 云台和底盘指向相同时的 yaw 电机反馈角 (DM4310 输出轴角度, rad).
+ * yaw 电机符号约定: 顺时针为负, 逆时针为正.
+ * 2026-12-20 实测对正位置: measure.position = -2.89278793 rad. */
+#define YAW_CHASSIS_ALIGN_RAD -2.89278793f
+#define YAW_CHASSIS_ALIGN_ECD 6884 // 旧 GM6020 编码器对齐值 (保留兼容, 当前 DM4310 路径不用)
 #define YAW_ECD_GREATER_THAN_4096 1 // ALIGN_ECD值是否大于4096,是为1,否为0;用于计算云台偏转角度
 #define PITCH_HORIZON_ECD 3412      // 云台处于水平位置时编码器值,若对云台有机械改动需要修改
-#define PITCH_MAX_ANGLE 9.5           // 云台竖直方向最大角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
-#define PITCH_MIN_ANGLE -30           // 云台竖直方向最小角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
+/* IMU pitch 约定: 低头为正, 抬头为负 -> 允许范围 [-15°, +30°]. */
+#define PITCH_MAX_ANGLE 30.0f         // 低头最大 +30°
+#define PITCH_MIN_ANGLE -15.0f        // 抬头最小 -15°
 // 发射参数
 #define ONE_BULLET_DELTA_ANGLE 36    // 发射一发弹丸拨盘转动的距离,由机械设计图纸给出
 #define REDUCTION_RATIO_LOADER 49.0f // 拨盘电机的减速比,英雄需要修改为3508的19.0f
@@ -88,7 +94,7 @@ typedef enum
  * @brief 后续考虑修改为云台跟随底盘,而不是让底盘去追云台,云台的惯量比底盘小.
  *
  */
-typedef enum
+typedef enum __attribute__((packed))
 {
     CHASSIS_ZERO_FORCE = 0,    // 电流零输入
     CHASSIS_ROTATE,            // 小陀螺模式
@@ -102,7 +108,7 @@ typedef enum
     CHASSIS_JUMP, // 跳跃模式
 }chassis_mode_leg;
 
-typedef enum
+typedef enum __attribute__((packed))
 {
     peek_none,
     peek_left,
@@ -115,7 +121,8 @@ typedef enum
     GIMBAL_FREE_MODE,      // 云台自由运动模式,即与底盘分离(底盘此时应为NO_FOLLOW)反馈值为电机total_angle;似乎可以改为全部用IMU数据?
     GIMBAL_GYRO_MODE,      // 云台陀螺仪反馈模式,反馈值为陀螺仪pitch,total_yaw_angle,底盘可以为小陀螺和跟随模式
     GIMBAL_DEBUG_MODE,
-    GIMBAL_NAV_MODE
+    GIMBAL_NAV_MODE,
+    GIMBAL_RECOVERY_MODE   // 底盘 Recovery: 不用 IMU 反馈, yaw 电机编码器保持 0/±180, pitch 保持进入时电机位置
 } gimbal_mode_e;
 
 // 发射模式设置
@@ -124,7 +131,7 @@ typedef enum
     SHOOT_OFF = 0,
     SHOOT_ON,
 } shoot_mode_e;
-typedef enum
+typedef enum __attribute__((packed))
 {
     FRICTION_OFF = 0, // 摩擦轮关闭
     FRICTION_ON,      // 摩擦轮开启
@@ -175,12 +182,23 @@ typedef struct
     /* data */ 
 } CAP_Ctrl_Chassis_s;
 
+/* 工作模式枚举 (与 chassis_def.h 共用同一套定义, 供云台板/底盘板调试显示) */
+#ifndef CHASSIS_WORK_MODE_ENUM_DEFINED
+#define CHASSIS_WORK_MODE_ENUM_DEFINED
+typedef enum __attribute__((packed))
+{
+    CHASSIS_WORK_DEPART = 0, /* 底盘航向独立, 绝对航向 */
+    CHASSIS_WORK_FOLLOW,     /* 跟随云台 */
+    CHASSIS_WORK_GYRO,       /* 小陀螺, 绝对航向 */
+} ChassisWorkMode_e;
+#endif
+
 /* ----------------CMD应用发布的控制数据,应当由gimbal/chassis/shoot订阅---------------- */
 /**
  * @brief 对于双板情况,遥控器和pc在云台,裁判系统在底盘
  *
  */
-// cmd发布的底盘控制数据,由chassis订阅
+// cmd发布的底盘控制数据,由chassis订阅 (解析后的状态全部使用 enum, Ozone 可直接显示名称)
 typedef struct
 {
     float vx;            // 前进方向速度 m/s
@@ -189,13 +207,13 @@ typedef struct
     float offset_angle;  // 底盘和归中位置的夹角 rad
     chassis_mode_e chassis_mode;
     uint16_t chassis_power_limit; // W
-    int friction_mode;
-    int bullet_speed;
+    friction_mode_e friction_mode;
+    Bullet_Speed_e bullet_speed;
     uint16_t cap_power;
     uint8_t estop;        // 云台板急停位
     uint8_t jump_request; // 手动跳跃请求 (13.8)
     uint8_t jump_enable;  // 跳跃功能开关
-    uint8_t work_mode;    // ChassisWorkMode_e 请求
+    ChassisWorkMode_e work_mode; // 工作模式请求
 } Chassis_Ctrl_Cmd_s;
 
 
@@ -216,6 +234,9 @@ typedef struct
 #define CHASSIS_MOTION_ZERO_FORCE  0x02U
 #define CHASSIS_MOTION_JUMP_REQ    0x04U
 #define CHASSIS_MOTION_JUMP_EN     0x08U
+/* 遥控 SD 边沿触发的一次性动作请求 (0x312 flags bit4/5) */
+#define CHASSIS_MOTION_RECOVERY_REQ 0x10U
+#define CHASSIS_MOTION_STEP_REQ     0x20U
 
 /* HEADING.flags */
 #define CHASSIS_HEADING_SUPERCAP    0x01U
@@ -224,6 +245,9 @@ typedef struct
 #define CHASSIS_HEADING_REVERSE     0x08U
 /* 倒地恢复 YawFront: 云台 yaw 已按就近原则转到朝前/朝后 (0° 或 ±180°) */
 #define CHASSIS_HEADING_YAW_ALIGNED 0x10U
+
+/* 0x316 STATUS.mode 的 ChassisMode_e 值 (云台板只用到的) */
+#define CHASSIS_STATUS_MODE_RECOVERY 3U
 
 /* STATUS.flags */
 #define CHASSIS_STATUS_ARMED       0x01U
@@ -249,19 +273,19 @@ typedef struct
 typedef struct
 {
     int16_t yaw_rel_cdeg; /* 云台 yaw 相对角, 0.01 deg (Follow 的航向基准) */
-    uint8_t work_mode;    /* ChassisWorkMode_e: 0 Depart / 1 Follow / 2 Gyro */
-    uint8_t chassis_mode; /* chassis_mode_e 0..3 */
-    uint8_t leg_mode;     /* chassis_mode_leg 0..2 */
+    ChassisWorkMode_e work_mode; /* 0 Depart / 1 Follow / 2 Gyro */
+    chassis_mode_e chassis_mode; /* 0..3 */
+    uint8_t reserved;     /* 原 leg_mode 槽位, 已废弃, 写 0 */
     uint8_t flags;        /* CHASSIS_HEADING_* */
-    uint16_t reserved;
+    uint16_t leg_target_mm; /* 遥控 LS 手动腿长目标 mm, 0 = 不覆盖 */
 } Chassis_Ctrl_Heading_s;
 
 /* 0x314 云台板->底盘板: 辅助设置 (50 Hz) */
 typedef struct
 {
-    uint8_t friction_mode;  /* friction_mode_e */
-    uint8_t peek_mode;      /* chassis_peek_mode */
-    uint8_t bullet_speed;   /* Bullet_Speed_e */
+    friction_mode_e friction_mode;
+    chassis_peek_mode peek_mode;
+    Bullet_Speed_e bullet_speed;
     uint8_t reserved;
     uint16_t power_limit_w; /* W */
     uint16_t hang_height_mm;

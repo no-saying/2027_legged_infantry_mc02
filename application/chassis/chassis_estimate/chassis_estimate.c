@@ -76,6 +76,12 @@ void ChassisEstimate_Update(Chassis_t *c, float dt)
     ChassisEstimator_Update(&c->estimator, &c->raw, airborne,
                             CHASSIS_RECOVERY_FALL_SEQ && c->ctx.mode == CHASSIS_MODE_RECOVERY,
                             dt, &c->ctx.state);
+    if (c->ctx.mode == CHASSIS_MODE_MATURE)
+        ComObserver_Update(&c->estimator.com, &c->ctx.state, &c->estimator.joints,
+                           &c->estimator.support, &c->raw.imu,
+                           c->estimator.trust, dt);
+    else
+        ComObserver_Reset(&c->estimator.com);
 
     /* 腿长环的重力前馈需要腿相对世界系的夹角 = 摆角 + 车体俯仰 */
     c->leg_ctrl.body_pitch = c->ctx.state.theta_b;

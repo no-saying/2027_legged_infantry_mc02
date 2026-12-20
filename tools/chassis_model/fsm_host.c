@@ -3,6 +3,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "fsm_core.h"
 #include "work_mode.h"
 #include "leg_kinematics.h"
@@ -38,6 +39,10 @@ typedef struct {
     float position_origin; /* Ideal-sensor origin follows the real Return reset. */
     float liftoff_conf;
     uint8_t liftoff_streak;
+    uint8_t slip_inputs_ready;
+    uint8_t slip_override;
+    uint8_t body_support; /* non-wheel robot/body contact with world */
+    uint16_t leg_target_mm; /* remote LS manual leg length target, 0=off */
 } HostFsm;
 
 typedef struct {
@@ -53,6 +58,11 @@ typedef struct {
     float joint_tau[4]; /* TURN_OVER 关节位置环 (active 顺序) */
     int joint_tau_valid;
     uint32_t exit_bits; /* DrawBack 交接门位图 */
+    float slip_trust;
+    float slip_track_scale;
+    uint32_t slip_active;
+    float com_mass, com_x, com_y, com_pitch_trim, com_swing_trim, com_force_diff, com_confidence;
+    uint32_t com_valid;
 } HostFsmResult;
 
 size_t HostFsmResultSize(void) { return sizeof(HostFsmResult); }
@@ -203,7 +213,8 @@ void *HostFsmCreate(int mode)
         .leg_ctrl=&p->leg, .balance=&p->balance, .virtual_input=&p->output,
         .handover=&p->handover, .observation=&p->observation, .hard_stop=&p->hard_stop,
         .recovery_completed=&p->fsm.recovery.completed,
-        .dbg_v_ground=&p->v_ground, .dbg_v_body=&p->v_body
+        .dbg_v_ground=&p->v_ground, .dbg_v_body=&p->v_body,
+        .leg_target_mm=&p->leg_target_mm
     };
     FsmRecoveryIo recovery = {
         .raw=&p->raw, .estimator=&p->estimator, .ctx=&p->ctx, .detect=&p->detect,
@@ -259,6 +270,43 @@ void HostFsmSetAutoStep(HostFsm *p, int enabled)
 {
     p->auto_step = enabled ? 1U : 0U;
     StepDetect_Init(&p->step_detect);
+}
+
+void HostFsmSetLegTargetMm(HostFsm *p, int mm)
+{
+    if (p == 0) return;
+    if (mm < 0) mm = 0;
+    if (mm > 1000) mm = 1000;
+    p->leg_target_mm = (uint16_t)mm;
+}
+
+void HostFsmRequestStep(HostFsm *p)
+{
+    if (p != 0) FsmCore_RequestStep(&p->fsm);
+}
+
+/* Deterministic slip-trust injection for host unit tests; 0 returns to real estimator. */
+void HostFsmSetBodySupport(HostFsm *p, int supported)
+{
+    if (p != 0)
+        p->body_support = supported ? 1U : 0U;
+}
+
+void HostFsmSetSlipOverride(HostFsm *p, int enabled, float trust, float warmup)
+{
+    p->slip_override = enabled ? 1U : 0U;
+    if (p->slip_override) {
+        if (!isfinite(trust)) trust = 1.0f;
+        if (trust < 0.0f) trust = 0.0f;
+        if (trust > 1.0f) trust = 1.0f;
+        if (!isfinite(warmup) || warmup < 0.0f) warmup = 0.0f;
+        p->estimator.trust = trust;
+        p->estimator.slip.warmup_t = warmup;
+        p->estimator.slip.ready = 1;
+        p->estimator.slip.wheel[0].ready = 1;
+        p->estimator.slip.wheel[1].ready = 1;
+        p->estimator.valid = warmup >= 0.15f ? 1U : 0U;
+    }
 }
 
 void HostFsmHeight(HostFsm *p, float height, int initialize)
@@ -324,6 +372,7 @@ void HostFsmSupport(HostFsm *p, const float force[2])
 
 void HostFsmAttitude(HostFsm *p, const float roll_gyro_accel[7], const float wheel[2])
 {
+    int i, ok = 1;
     p->raw.imu.roll = roll_gyro_accel[0];
     p->raw.imu.tilt_valid = 1U;
     memcpy(p->raw.imu.gyro, roll_gyro_accel+1, sizeof(p->raw.imu.gyro));
@@ -335,6 +384,48 @@ void HostFsmAttitude(HostFsm *p, const float roll_gyro_accel[7], const float whe
     p->ctx.sensor.pitch = p->raw.imu.pitch;
     memcpy(p->raw.wheel_omega, wheel, sizeof(p->raw.wheel_omega));
     p->observation.roll = p->raw.imu.roll;
+    for (i = 0; i < 3; ++i)
+        if (!isfinite(p->raw.imu.gyro[i]) || !isfinite(p->raw.imu.accel_b[i]))
+            ok = 0;
+    if (!isfinite(p->raw.imu.roll) || !isfinite(p->raw.imu.pitch) ||
+        !isfinite(p->raw.imu.yaw) || !isfinite(wheel[0]) || !isfinite(wheel[1]))
+        ok = 0;
+    p->slip_inputs_ready = ok ? 1U : 0U;
+}
+
+/* Mirror ChassisEstimate: wheel odometry + slip observer from ideal sensors. */
+static void host_update_slip(HostFsm *p, float dt)
+{
+    IMUState_t imu;
+    float cp, sp, sr, cr, ax, ay, az;
+    if (p->slip_override || !p->slip_inputs_ready)
+        return;
+    if (!p->estimator.joints.leg[0].valid ||
+        !p->estimator.joints.leg[1].valid)
+        return;
+    imu = p->raw.imu;
+    cp = cosf(imu.pitch); sp = sinf(imu.pitch);
+    sr = sinf(imu.roll);  cr = cosf(imu.roll);
+    ax = imu.accel_b[0]; ay = imu.accel_b[1]; az = imu.accel_b[2];
+    imu.accel_n[0] = cp * ax + sp * sr * ay + sp * cr * az;
+    imu.accel_n[2] = -sp * ax + cp * sr * ay + cp * cr * az - 9.81f;
+    imu.accel_n[1] = cr * ay - sr * az;
+    imu.valid = 1U;
+    /* CAD 轮关节 qvel 与固件 raw.wheel_omega 的符号约定相反
+     * (WheelOdometry 内部会再乘 WHEEL_DIR_SIGN_LEFT/RIGHT)。 */
+    {
+        float wheel_omega[2] = {-p->raw.wheel_omega[0],
+                                -p->raw.wheel_omega[1]};
+        WheelOdometry_Update(&p->estimator.joints, wheel_omega,
+                             &imu, dt, &p->estimator.odom);
+    }
+    SlipObserver_Step(&p->estimator.slip,
+                      p->estimator.odom.left, p->estimator.odom.right,
+                      p->estimator.odom.ax, p->estimator.odom.ay,
+                      imu.yaw, p->estimator.odom.lateral,
+                      p->estimator.odom.valid, dt);
+    p->estimator.trust = SlipObserver_Trust(&p->estimator.slip);
+    p->estimator.valid = p->estimator.odom.valid;
 }
 
 void HostFsmTiltValid(HostFsm *p, int valid) { p->raw.imu.tilt_valid = valid ? 1U : 0U; }
@@ -357,6 +448,25 @@ void HostFsmEvents(HostFsm *p, int left_ground, int right_ground,
     p->detect.step_allowed = 1;
     if (recovery) FsmCore_RequestRecovery(&p->fsm);
     FsmCore_RequestEstop(&p->fsm, estop);
+}
+
+void HostFsmFeedCom(void *ptr, const float force_l[2], const float moment[2],
+                    const float accel_n[3], float trust)
+{
+    HostFsm *p = (HostFsm *)ptr;
+    if (!p || !force_l || !moment || !accel_n)
+        return;
+    for (int i = 0; i < 2; ++i) {
+        p->estimator.joints.leg[i].force_l = force_l[i];
+        p->estimator.joints.leg[i].moment_theta = moment[i];
+        p->estimator.joints.leg[i].valid = 1U;
+    }
+    for (int i = 0; i < 3; ++i)
+        p->raw.imu.accel_n[i] = accel_n[i];
+    p->raw.imu.valid = 1U;
+    if (!isfinite(trust)) trust = 0.95f;
+    ComObserver_Update(&p->estimator.com, &p->ctx.state, &p->estimator.joints,
+                       &p->estimator.support, &p->raw.imu, trust, 0.001f);
 }
 
 static void snapshot(HostFsm *p, HostFsmResult *r)
@@ -399,6 +509,18 @@ static void snapshot(HostFsm *p, HostFsmResult *r)
     r->exit_bits = p->fsm.recovery.exit_bits;
     r->liftoff_conf = p->liftoff_conf;
     r->liftoff = p->detect.liftoff;
+    r->slip_trust = p->estimator.trust;
+    r->slip_track_scale = p->balance.track_scale;
+    r->slip_active = (uint32_t)p->estimator.slip.active |
+                     ((uint32_t)p->estimator.slip.linear_active << 1);
+    r->com_mass = p->estimator.com.mass;
+    r->com_x = p->estimator.com.x_com;
+    r->com_y = p->estimator.com.y_com;
+    r->com_pitch_trim = p->estimator.com.pitch_trim;
+    r->com_swing_trim = p->estimator.com.swing_trim;
+    r->com_force_diff = p->estimator.com.leg_force_diff;
+    r->com_confidence = p->estimator.com.confidence;
+    r->com_valid = p->estimator.com.valid;
     r->mode = p->ctx.mode;
     r->armed_mask = p->fsm.mature.io.armed | (p->fsm.recovery.io.armed << 1) |
                    (p->fsm.flight.io.armed << 2) | (p->fsm.step.io.armed << 3);
@@ -421,7 +543,7 @@ void HostFsmStep(HostFsm *p, float speed, float yaw_rate, int work_mode,
             &p->raw.imu,&p->ctx.input,(uint8_t)p->ctx.mode,0.005f,&p->detect);
     /* 50 Hz 离地 KNN: 与 chassis.c 相同特征和节拍; 输入取上一控制拍的
      * 实际虚拟输入 (Recovery 写 ctx.input, 其余模式写 virtual_input)。 */
-    if (p->tick >= 20U && (p->tick % 20U) == 0U)
+    if (p->tick >= 20U && (p->tick % 20U) == 0U && !p->body_support)
     {
         const ChassisVirtualInput_t *u =
             (p->ctx.mode == CHASSIS_MODE_RECOVERY) ? &p->ctx.input : &p->output;
@@ -462,6 +584,11 @@ void HostFsmStep(HostFsm *p, float speed, float yaw_rate, int work_mode,
         p->detect.liftoff =
             (p->liftoff_streak >= LIFTOFF_KNN_CONFIRM_SAMPLES) ? 1U : 0U;
     }
+    else if (p->body_support)
+    {
+        p->liftoff_streak = 0U;
+        p->detect.liftoff = 0U;
+    }
     if (p->auto_step && (p->tick % 5U) == 0U)
     {
         float l0 = p->estimator.joints.leg[0].length;
@@ -483,6 +610,7 @@ void HostFsmStep(HostFsm *p, float speed, float yaw_rate, int work_mode,
                                   p->ctx.mode == CHASSIS_MODE_RECOVERY))
         StandupHandover_Observe(&p->handover, &p->observation,
             (0.5f * MODEL_M_BODY + MODEL_M_LEG_L + MODEL_M_WHEEL) * 9.81f, dt);
+    host_update_slip(p, dt);
     float position_before_return = p->ctx.state.s;
     const uint8_t was_mature = p->ctx.mode == CHASSIS_MODE_MATURE;
     const uint8_t was_init = p->fsm.mature.phase == FSM_MATURE_INIT;

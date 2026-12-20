@@ -32,15 +32,19 @@ typedef enum
     CHASSIS_MODE_JUMP,         /* 主动跳跃 */
     CHASSIS_MODE_FLIGHT,       /* 被动腾空 */
     CHASSIS_MODE_STEP,         /* 上台阶 (Onestep/Twostep) */
+    CHASSIS_MODE_ZERO_FORCE,   /* 遥控 ZERO_FORCE 硬停: 零输出, 不等同故障/急停 DEAD */
 } ChassisMode_e;
 
 /* 工作模式 (文档 13.11, 与主控制模式正交) */
-typedef enum
+#ifndef CHASSIS_WORK_MODE_ENUM_DEFINED
+#define CHASSIS_WORK_MODE_ENUM_DEFINED
+typedef enum __attribute__((packed))
 {
     CHASSIS_WORK_DEPART = 0, /* 底盘航向独立, 绝对航向 */
     CHASSIS_WORK_FOLLOW,     /* 跟随云台 */
     CHASSIS_WORK_GYRO,       /* 小陀螺, 绝对航向 */
 } ChassisWorkMode_e;
+#endif
 
 /* 上台阶类型 */
 typedef enum
@@ -225,6 +229,11 @@ typedef struct
 /* 稳定后伸腿速率 (m/s) */
 #ifndef LEG_RAISE_RATE
 #define LEG_RAISE_RATE STANDUP_HANDOVER_RISE_MPS
+#endif
+/* 遥控 LS 手动腿长目标在底盘侧的限速 (m/s): 云台板只下发目标, 底盘自行
+ * 限制追踪速度, 最大/最小腿长切换不会突跳。0.08 m/s ≈ 全程 3 s。 */
+#ifndef MANUAL_LEG_TRACK_RATE
+#define MANUAL_LEG_TRACK_RATE 0.15f
 #endif
 /* 起身阶段重力前馈主开关。抬升/保持阶段必须托住车重 (每腿 ~79N):
  * 前馈关掉时, 位置环 + 助力在 ~60N/腿 就顶不动车 (整车 158N/2 腿),
@@ -427,16 +436,19 @@ typedef struct
  * 未乘周期); 本工程 PID 乘 dt, kd 按周期重取 0.03(与起身一致)。积分项
  * 去掉稳态 roll 偏置, 但 ki 取小避免与 LQR/腿长环打架。 */
 #ifndef MATURE_ROLL_KP
-#define MATURE_ROLL_KP 0.5f
+#define MATURE_ROLL_KP 0.30f
 #endif
 #ifndef MATURE_ROLL_KI
-#define MATURE_ROLL_KI 0.1f
+#define MATURE_ROLL_KI 0.05f
 #endif
 #ifndef MATURE_ROLL_KD
-#define MATURE_ROLL_KD 0.03f
+#define MATURE_ROLL_KD 0.04f
 #endif
 #ifndef MATURE_ROLL_MAX
-#define MATURE_ROLL_MAX 0.12f   /* 论文限幅 ±0.12 m */
+#define MATURE_ROLL_MAX 0.030f  /* 单腿横滚差动上限 m: 限幅过大会把左右腿长拉成劈叉 */
+#endif
+#ifndef MATURE_ROLL_I_MAX
+#define MATURE_ROLL_I_MAX 0.015f /* 横滚积分上限 m, 防止稳态小滚转/传感器偏置长期风卷成腿长不对称 */
 #endif
 
 /* 转向载荷转移前馈 (论文 13.14 式161): 在左右虚拟腿推力上叠加反号项，
@@ -483,6 +495,13 @@ typedef struct
 #define CHASSIS_STANDUP_IN_RECOVERY 1
 #endif
 
+/* 实车底盘是否要求云台板链路保活: 1 = 云台板 0x313 失联/未接入即失能底盘,
+ * 直到云台板再发消息 (使能源也改为云台板链路, 不再依赖底盘板自身 USB B,1)。
+ * 台架单底盘 USB 调试时置 0 恢复旧行为 (USB B,1 使能)。 */
+#ifndef CHASSIS_REQUIRE_GIMBAL_LINK
+#define CHASSIS_REQUIRE_GIMBAL_LINK 1
+#endif
+
 /* Mature 纵向新层总开关 (2026-12-10):
  * 0 = 台架老测法: 速度指令直通、无摆腿前馈/防翻/大摆角降权/防劈叉,
  *     只验证 LQR 表本身的输出方向与效果;
@@ -505,16 +524,38 @@ typedef struct
 
 /* Mature 防劈叉环 (左右摆角差 -> 差动摆矩, 文档 13.14) */
 #ifndef MATURE_SPLIT_ENABLE
-#define MATURE_SPLIT_ENABLE 0 /* yaw 修正后劈叉根因消失; 以后需要再开 */
+#define MATURE_SPLIT_ENABLE 1 /* LQR 负责常态 yaw/差模; 仅在摆角差大越限时由保护环兜底 */
 #endif
 #ifndef MATURE_SPLIT_KP
-#define MATURE_SPLIT_KP 60.0f  /* N·m/rad */
+#define MATURE_SPLIT_KP 200.0f /* N·m/rad: 强同步, yaw只允许小差角辅助转向 */
 #endif
 #ifndef MATURE_SPLIT_KD
-#define MATURE_SPLIT_KD 2.0f   /* N·m/(rad/s) */
+#define MATURE_SPLIT_KD 10.0f  /* N·m/(rad/s), 强阻尼 */
 #endif
 #ifndef MATURE_SPLIT_MAX
 #define MATURE_SPLIT_MAX 15.0f /* N·m */
+#ifndef MATURE_SPLIT_START
+#define MATURE_SPLIT_START 0.020f /* rad (~1.15°): 只允许很小差角辅助转向 */
+#endif
+/* 小陀螺离心补偿: 旋转使腿摆差模(剪刀)受到离心负刚度, 随 ω² 增加
+ * 防劈叉环的刚度/阻尼, 并随转速收紧死区, 避免高速自转腿摆差变大. */
+#ifndef MATURE_SPIN_SPLIT_KP
+#define MATURE_SPIN_SPLIT_KP 2.0f /* N·m/rad per (rad/s)^2 */
+#endif
+#ifndef MATURE_SPIN_SPLIT_KD
+#define MATURE_SPIN_SPLIT_KD 0.6f /* N·m/(rad/s) per (rad/s)^2 */
+#endif
+#ifndef MATURE_SPIN_SPLIT_OMEGA2_MAX
+#define MATURE_SPIN_SPLIT_OMEGA2_MAX 16.0f /* (rad/s)^2, 对应 4 rad/s */
+#endif
+/* yaw 误差门控防劈叉: 有 yaw 误差(转向/纠偏)时允许左右腿差模参与控制,
+ * yaw 误差接近 0 才要求腿摆同步; 中间平滑过渡. */
+#ifndef MATURE_SPLIT_YAW_SYNC_RAD
+#define MATURE_SPLIT_YAW_SYNC_RAD 0.03f /* ~1.7°: 死区内同步保护满权重 */
+#endif
+#ifndef MATURE_SPLIT_YAW_FREE_RAD
+#define MATURE_SPLIT_YAW_FREE_RAD 0.10f /* ~5.7°: 超过则完全交给 LQR+yaw */
+#endif
 #endif
 
 /* 0: 台架起身; 1: 六自由度仿真中的倒地恢复候选。

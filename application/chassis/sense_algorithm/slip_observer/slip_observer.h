@@ -14,18 +14,18 @@
 #define SIMPLE_SLIP_V_ENTER        0.22f
 #define SIMPLE_SLIP_A_ENTER        1.5f
 #define SIMPLE_SLIP_YAW_V_ENTER    0.22f
-#define SIMPLE_SLIP_ENTER_T        0.050f
+#define SIMPLE_SLIP_ENTER_T        0.030f
 #define SIMPLE_SLIP_WHEEL_V_ENTER  0.32f
 #define SIMPLE_SLIP_FAST_V         0.70f
-#define SIMPLE_SLIP_FAST_T         0.012f
+#define SIMPLE_SLIP_FAST_T         0.008f
 #define SIMPLE_SLIP_EXIT_T         0.150f
 #define SIMPLE_SLIP_IMU_HORIZON    0.60f
 
-#define WHEEL_OBSTACLE_V_ENTER     0.30f
-#define WHEEL_OBSTACLE_V_EXIT      0.16f
-#define WHEEL_OBSTACLE_V_MIN       0.10f
-#define WHEEL_OBSTACLE_A_ENTER     6.0f
-#define WHEEL_OBSTACLE_ENTER_T     0.020f
+#define WHEEL_OBSTACLE_V_ENTER     0.22f /* 慢速压小弹丸: 单轮失配降低门限 */
+#define WHEEL_OBSTACLE_V_EXIT      0.10f
+#define WHEEL_OBSTACLE_V_MIN       0.06f
+#define WHEEL_OBSTACLE_A_ENTER     4.0f
+#define WHEEL_OBSTACLE_ENTER_T     0.010f
 #define WHEEL_OBSTACLE_EXIT_T      0.150f
 
 typedef struct

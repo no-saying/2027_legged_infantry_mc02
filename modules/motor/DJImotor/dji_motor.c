@@ -270,13 +270,21 @@ void DJIMotorSetFrictionFF(DJIMotorInstance *motor, const DJI_FrictionFF_s *ff)
 
 void DJIMotorSetGearbox(DJIMotorInstance *motor, DJI_Gearbox_e gearbox)
 {
-    if (motor)
-        motor->gearbox = (gearbox == DJI_GEARBOX_NEW) ? DJI_GEARBOX_NEW : DJI_GEARBOX_ORIGINAL;
+    if (!motor)
+        return;
+    if (gearbox == DJI_GEARBOX_NEW)
+        motor->gearbox = DJI_GEARBOX_NEW;
+    else if (gearbox == DJI_GEARBOX_DIRECT)
+        motor->gearbox = DJI_GEARBOX_DIRECT;
+    else
+        motor->gearbox = DJI_GEARBOX_ORIGINAL;
 }
 
 float DJIMotorOutputReductionRatio(const DJIMotorInstance *motor)
 {
     if (!motor || motor->motor_type != M3508)
+        return 1.0f;
+    if (motor->gearbox == DJI_GEARBOX_DIRECT)
         return 1.0f;
     return motor->gearbox == DJI_GEARBOX_NEW ? DJI_M3508_NEW_RATIO : DJI_M3508_OLD_RATIO;
 }
@@ -285,6 +293,8 @@ float DJIMotorMaxTorqueNm(const DJIMotorInstance *motor)
 {
     if (!motor || motor->motor_type != M3508)
         return 0.0f;
+    if (motor->gearbox == DJI_GEARBOX_DIRECT)
+        return DJI_M3508_DIRECT_MAX_TORQUE_NM;
     return motor->gearbox == DJI_GEARBOX_NEW ? DJI_M3508_NEW_MAX_TORQUE_NM
                                              : DJI_M3508_OLD_MAX_TORQUE_NM;
 }

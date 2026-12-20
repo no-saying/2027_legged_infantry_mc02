@@ -219,5 +219,8 @@ void DMMotorSaveParams(DMMotorInstance *motor);
 
 /* Override limits when the motor firmware/configuration differs from defaults. */
 void DMMotorSetLimits(DMMotorInstance *motor, const DM_Motor_Limit_s *limits);
+/* Absolute continuous output-shaft angle (rad), compensating the +/-p_max
+ * 16-bit feedback wrap using total_round. */
+float DMMotorGetUnwrappedPosition(const DMMotorInstance *motor);
 
 #endif // !DMMOTOR_H

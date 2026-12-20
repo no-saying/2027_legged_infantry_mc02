@@ -16,6 +16,9 @@ static uint8_t is_atomic(ChassisMode_e mode)
 static void enter_mode(FsmCore_t *fsm, ChassisCtx_t *ctx,
                        const ChassisDetect_t *detect, ChassisMode_e mode)
 {
+    /* 进入任何新动作都从满轮矩权限开始; 打滑降额只属于 Mature 稳态。 */
+    if (fsm->mature.io.balance != 0)
+        fsm->mature.io.balance->track_scale = 1.0f;
     switch (mode)
     {
     case CHASSIS_MODE_MATURE:
@@ -38,6 +41,9 @@ static void enter_mode(FsmCore_t *fsm, ChassisCtx_t *ctx,
         FsmStep_Enter(&fsm->step, ctx,
                       (detect != 0) ? detect->step_type : CHASSIS_STEP_ONESTEP);
         break;
+    case CHASSIS_MODE_ZERO_FORCE:
+        /* 仅零输出停机, 子状态清理由 ChassisClearControlState 在上升沿完成 */
+        break;
     default:
         break;
     }
@@ -55,7 +61,9 @@ void FsmCore_Init(FsmCore_t *fsm)
     FsmFlight_Enter(&fsm->flight, 0);
     FsmStep_Enter(&fsm->step, 0, CHASSIS_STEP_ONESTEP);
     fsm->estop = 0U;
+    fsm->zero_force = 0U;
     fsm->recovery_request = 0U;
+    fsm->step_request = 0U;
     fsm->mode = CHASSIS_MODE_DEAD;
     fsm->mode_time = 0.0f;
     fsm->initialized = 1U;
@@ -71,11 +79,25 @@ void FsmCore_RequestEstop(FsmCore_t *fsm, uint8_t estop)
         fsm->overtime = 0U;
 }
 
+void FsmCore_RequestZeroForce(FsmCore_t *fsm, uint8_t zero_force)
+{
+    if (fsm == 0)
+        return;
+    fsm->zero_force = zero_force ? 1U : 0U;
+}
+
 void FsmCore_RequestRecovery(FsmCore_t *fsm)
 {
     if (fsm == 0)
         return;
     fsm->recovery_request = 1U;
+}
+
+void FsmCore_RequestStep(FsmCore_t *fsm)
+{
+    if (fsm == 0)
+        return;
+    fsm->step_request = 1U;
 }
 
 ChassisMode_e FsmCore_Mode(const FsmCore_t *fsm)
@@ -102,6 +124,7 @@ void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
     ChassisMode_e mode, target;
     uint8_t forced, done = 0;
     uint8_t abnormal = 0U;
+    uint8_t manual_step = 0U;
 
     if (fsm == 0 || ctx == 0 || detect == 0)
         return;
@@ -165,27 +188,49 @@ void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
     fsm->events.need_step = 0U;
 #endif
 
+#if CHASSIS_FSM_SPECIAL_ACTIONS
+    /* 遥控器手动上台阶请求: 仅在 Mature 控制相位且检测层允许时生效。 */
+    manual_step = (fsm->step_request && detect->step_allowed &&
+                   fsm->mature.phase == FSM_MATURE_CTRL) ? 1U : 0U;
+#endif
     forced = (fsm->estop || fsm->events.abnormal) ? 1U : 0U;
 
     /* ---- 13.2 第一层: 电源状态 ---- */
     target = FsmPower_Step(&fsm->power, healthy, forced, dt, now_ms, mode);
 
     /* ---- 13.4/13.5 第二层: 仲裁与转移合法性 ---- */
-    if (fsm->estop || fsm->events.abnormal || target == CHASSIS_MODE_DEAD)
+    if (fsm->estop || fsm->events.abnormal)
     {
-        /* Highest / Level1: 强制打断权, 任何模式、任何子阶段;
-         * 电源层因不健康返回 Dead 时也必须生效, 不能被下层仲裁覆盖 */
+        /* Highest / Level1: 真急停/故障强制打断, 任何模式、任何子阶段。 */
         target = CHASSIS_MODE_DEAD;
     }
-    else if (mode == CHASSIS_MODE_DEAD || mode == CHASSIS_MODE_RESURRECTION)
+    else if (fsm->zero_force)
+    {
+        /* 遥控/RS ZERO_FORCE 硬停: 独立于故障 DEAD 的零输出状态。 */
+        target = CHASSIS_MODE_ZERO_FORCE;
+    }
+    else if (target == CHASSIS_MODE_DEAD)
+    {
+        /* 电源层不健康 (IMU/电机离线) 返回 DEAD */
+        target = CHASSIS_MODE_DEAD;
+    }
+    else if (mode == CHASSIS_MODE_DEAD || mode == CHASSIS_MODE_RESURRECTION ||
+             mode == CHASSIS_MODE_ZERO_FORCE)
     {
 #if CHASSIS_STANDUP_IN_RECOVERY
         /* 13.5(4): Dead -> Mature 必须经过 Recovery。
          * 架空/台架保护: 轮子全离地且姿态接近直立时不是倒地, 保持 DEAD,
          * 否则恢复环会在空中驱动腿 (架空姿态和倒地姿态在旧逻辑里一样)。
          * 至少一轮触地、或俯仰/横滚超过 0.65 rad (有限倒姿) 时仍正常进
-         * Recovery, 因此地面起身和真实倒地不受影响。 */
-        if (target == CHASSIS_MODE_MATURE)
+         * Recovery, 因此地面起身和真实倒地不受影响。
+         * 显式恢复请求 (例如急停解除后操作手单独发 R) 必须能从 DEAD/
+         * RESURRECTION 直接进入 Recovery; 否则急停后姿态满足架空保护时
+         * 会永远停在 DEAD, 按恢复键也无效。 */
+        if (fsm->recovery_request && target != CHASSIS_MODE_DEAD)
+        {
+            target = CHASSIS_MODE_RECOVERY;
+        }
+        else if (target == CHASSIS_MODE_MATURE)
         {
             uint8_t contact = (uint8_t)(detect->on_ground[0] ||
                                         detect->on_ground[1]);
@@ -195,9 +240,18 @@ void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
              * 两腿摆角很大, 不能按"直立架空"一直锁在 DEAD. */
             float leg_tilt = fmaxf(fabsf(ctx->state.theta_l[0]),
                                    fabsf(ctx->state.theta_l[1]));
-            target = (detect->liftoff ||
-                      (!contact && tilt < 0.65f && leg_tilt < 0.65f))
-                         ? CHASSIS_MODE_DEAD : CHASSIS_MODE_RECOVERY;
+            float leg_diff = fabsf(ctx->state.theta_l[0] -
+                                   ctx->state.theta_l[1]);
+            /* 重新使能不再自动起身: 只有显式 recovery_request 才进
+             * RECOVERY。姿态接近直立(触地且小倾角/小摆角/左右腿不劈叉)
+             * 时直接进 MATURE 恢复平衡; 倒地/劈叉/架空一律留在 DEAD,
+             * 等操作手 SD 0->353 显式恢复。
+             * (此前倒地会直接回 RECOVERY, 失能后重新使能会把车再次拉起)。 */
+            uint8_t upright = (uint8_t)(contact && tilt < 0.60f &&
+                                        leg_tilt < 0.60f &&
+                                        leg_diff < 0.60f &&
+                                        !detect->liftoff);
+            target = upright ? CHASSIS_MODE_MATURE : CHASSIS_MODE_DEAD;
         }
 #endif
     }
@@ -230,17 +284,18 @@ void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
         /* A finite fallen posture needs ground recovery, even if one wheel
          * simultaneously reports airborne. Hard faults/estop/health have
          * already won arbitration above. */
-        /* 倒地恢复与特种动作开关解耦: FALL_SEQ 打开时, 有限倒姿一律进 Recovery */
+        /* 倒地不再自动进入 Recovery: 统一进 DEAD 断输出，
+         * Recovery 只能由操作手 SD 0->353 手动触发/重发。 */
 #if CHASSIS_RECOVERY_FALL_SEQ
         if (detect->fault == FAULT_FALLEN)
-            target = CHASSIS_MODE_RECOVERY;
+            target = CHASSIS_MODE_DEAD;
         else
 #endif
         if (fsm->events.need_jump)
             target = CHASSIS_MODE_JUMP;
         else if (fsm->events.need_flight)
             target = CHASSIS_MODE_FLIGHT;
-        else if (fsm->events.need_step)
+        else if (fsm->events.need_step || manual_step)
             target = CHASSIS_MODE_STEP;
 #if CHASSIS_STANDUP_IN_RECOVERY
         else if (fsm->recovery_request)
@@ -248,8 +303,9 @@ void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
 #endif
     }
 
-    /* 恢复请求只在一个调度周期内有效 (操作手每拍重新请求) */
+    /* 一次性请求只在一个调度周期内有效 */
     fsm->recovery_request = 0U;
+    fsm->step_request = 0U;
 
     /* ---- 13.5 状态转移 + 退出清理 ---- */
     if (target != mode)

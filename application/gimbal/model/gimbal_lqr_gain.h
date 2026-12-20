@@ -20,7 +20,7 @@ typedef struct
     GimbalAxisLqr_t pitch;
 } GimbalLqrTable_t;
 
-/* TODO: 由 tools/gimbal_model/ 脚本生成数值 */
+/* 2026-12-19: 抗击打整定: ωn=20 rad/s, ζ=0.9 -> k_pos=400, k_vel=36 (见 gimbal_lqr_gain.c) */
 const GimbalLqrTable_t *GimbalLqrGain_Get(void);
 
 #endif /* GIMBAL_LQR_GAIN_H */

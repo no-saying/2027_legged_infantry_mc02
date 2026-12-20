@@ -13,6 +13,8 @@
 #include "gimbal_internal.h"
 
 void GimbalControl_Init(void);
+/* 清除积分器 (模式切换/调试/急停时调用, 防止旧积分产生突跳力矩) */
+void GimbalControl_Reset(void);
 
 /**
  * @brief 每拍计算力矩指令: ctx->state/ref/base → ctx->torque_cmd

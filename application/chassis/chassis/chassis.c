@@ -218,7 +218,7 @@ void ChassisInit(void)
         rio.estimator = &chassis.estimator;
         rio.ctx = &chassis.ctx;
         rio.detect = &chassis.detect;
-        rio.gimbal_yaw_aligned = &chassis.gimbal_yaw_aligned;
+        rio.gimbal_yaw_aligned = &chassis.comm.gimbal_yaw_aligned;
         rio.observation = &handover_observation;
         rio.handover = &standup_handover;
         rio.leg_ctrl = &chassis.leg_ctrl;
@@ -244,6 +244,7 @@ void ChassisInit(void)
         mio.recovery_completed = &chassis.fsm.recovery.completed;
         mio.dbg_v_ground = &chassis_dbg.v_ground;
         mio.dbg_v_body = &chassis_dbg.v_body;
+        mio.leg_target_mm = &chassis.comm.manual_leg_target_mm;
         mio.tick = 0U;
         mio.armed = 0U;
         FsmMature_Bind(&chassis.fsm.mature, &mio);
@@ -450,6 +451,22 @@ static void StandupStartSideEffects(void)
         AlarmSetStatus(chassis.buzzer, ALARM_ON);
 }
 
+/* 失能时清空所有控制子状态, 保证重新使能时:
+ *  - 不残留上一段 recovery/交接/摆腿的进度;
+ *  - 不因 standup_handover.started / recovery.completed 残留而误走交接输出;
+ *  - 手动腿长目标归零, 避免链路恢复后用陈旧的 LS 目标。 */
+static void ChassisClearControlState(void)
+{
+    FsmMature_Reset(&chassis.fsm.mature);
+    FsmRecovery_Enter(&chassis.fsm.recovery, &chassis.ctx);
+    FsmJump_Enter(&chassis.fsm.jump, &chassis.ctx);
+    FsmFlight_Enter(&chassis.fsm.flight, &chassis.ctx);
+    FsmStep_Enter(&chassis.fsm.step, &chassis.ctx, CHASSIS_STEP_ONESTEP);
+    StandupHandover_Reset(&standup_handover);
+    chassis.comm.manual_leg_target_mm = 0U;
+    chassis.swing_recover = 0U;
+}
+
 
 
 void ChassisGetHostFeedback(Chassis_Host_Feedback_s *out)
@@ -509,8 +526,8 @@ static void ChassisPowerLimitUpdate(Chassis_t *c)
         buffer_energy_j = (float)c->referee->PowerHeatData.buffer_energy;
         buffer_valid = 1U;
     }
-    if (p_ref <= 0.0f && c->cmd.chassis_power_limit > 0U)
-        p_ref = (float)c->cmd.chassis_power_limit;
+    if (p_ref <= 0.0f && c->comm.cmd.chassis_power_limit > 0U)
+        p_ref = (float)c->comm.cmd.chassis_power_limit;
     if (p_ref <= 0.0f)
         p_ref = POWER_LIMIT_DEFAULT_REFEREE_W;
 
@@ -549,7 +566,6 @@ void ChassisTask(void)
     float dt = DWT_GetDeltaT(&dwt_cnt);
     uint8_t healthy;
     uint8_t dbg_lqr_active = 0U;
-    uint8_t arm_rising = 0U;
 
     /* 原始调度周期诊断: 钳位前记录, USB 遥测可见 */
     DWT_Ensure();
@@ -569,14 +585,32 @@ void ChassisTask(void)
 
     {
         static uint8_t last_arm_hs;
+        static uint8_t last_estop_state;
+        static uint8_t last_zero_force_state;
         uint8_t estop = 0U;
+        uint8_t zero_force = 0U;
 #if CHASSIS_DEBUG_ENABLE
         estop = ChassisDebugUsb_Estop();
 #endif
-        /* 操作手重新发 B,1 (arm 0->1) = 对安全硬停的确认, 解除锁存 */
+
+#if CHASSIS_REQUIRE_GIMBAL_LINK
+        /* 实车: 底盘使能源 = 云台板链路。收到过 0x313 且链路新鲜(200ms)、
+         * 云台板未发 ZERO_FORCE、无显式急停位时才 arm。台架 (未接入云台板,
+         * mode_rx_seen=0) 仍由 USB B,1 控制 chassis_balance_arm。 */
+        if (chassis.comm.mode_rx_seen)
+        {
+            uint32_t age = (uint32_t)(HAL_GetTick() - chassis.comm.cmd_last_ms);
+            chassis_balance_arm =
+                (age <= 200U &&
+                 chassis.comm.cmd.chassis_mode != CHASSIS_ZERO_FORCE &&
+                 !chassis.comm.cmd.estop) ? 1U : 0U;
+        }
+#endif
+
+        /* 使能上升沿: 只清状态/解锁, 不自动起身 (起身/恢复需显式 SD 0->353
+         * 或倒地检测)。操作手重新 arm 同时确认安全硬停。 */
         if (chassis_balance_arm && !last_arm_hs)
         {
-            arm_rising = 1U;
             chassis_hard_stop = 0U;
             flight_grace_until = HAL_GetTick() + 10000U;
 #if CHASSIS_DEBUG_ENABLE
@@ -586,31 +620,70 @@ void ChassisTask(void)
         }
         last_arm_hs = chassis_balance_arm;
 
-        /* 指令急停只在指令新鲜时生效 (200ms)。原来 chassis_cmd_received 是
+        /* 链路/指令急停 (200ms 看门狗)。原来 chassis_cmd_received 是
          * 永不清除的锁存位, 收到过一次 ZERO_FORCE (枚举值 0, 也是默认值)
          * 之后 estop 会永久为 1 -> 状态机永远 DEAD, 实车表现为"跑到一半
          * 突然失能/反复恢复"。 */
         {
-            uint32_t age = (uint32_t)(HAL_GetTick() - chassis.cmd_last_ms);
-            /* 云台板模式包失联 200 ms -> 急停 (只在确实收到过包后生效,
-             * 台架单底盘 USB 调试不受影响) */
-            if (chassis.mode_rx_seen && age > 200U)
+            uint32_t age = (uint32_t)(HAL_GetTick() - chassis.comm.cmd_last_ms);
+#if CHASSIS_REQUIRE_GIMBAL_LINK
+            /* 实车: 云台板模式包失联/从未收到 -> 真急停 DEAD */
+            if (age > 200U)
                 estop = 1U;
-            else if (chassis.cmd.chassis_mode == CHASSIS_ZERO_FORCE && age <= 200U)
+            else if (chassis.comm.mode_rx_seen &&
+                     chassis.comm.cmd.chassis_mode == CHASSIS_ZERO_FORCE)
+                zero_force = 1U;
+#else
+            /* 台架: 只在确实收到过包后才按失联急停, 单底盘 USB 调试不受影响 */
+            if (chassis.comm.mode_rx_seen && age > 200U)
                 estop = 1U;
+            else if (chassis.comm.mode_rx_seen && age <= 200U &&
+                     chassis.comm.cmd.chassis_mode == CHASSIS_ZERO_FORCE)
+                zero_force = 1U;
+#endif
         }
-        /* 云台板显式急停位 */
-        if (chassis.cmd.estop)
+        /* 云台板显式急停位 -> 真急停 DEAD */
+        if (chassis.comm.cmd.estop)
             estop = 1U;
         /* 安全硬停锁存 -> 强制急停 (FSM 进 DEAD, MotorSafeHold 失能电机) */
         if (chassis_hard_stop)
             estop = 1U;
         FsmCore_RequestEstop(&chassis.fsm, estop);
+        FsmCore_RequestZeroForce(&chassis.fsm, zero_force);
+
+        /* 失能/ZERO_FORCE 上升沿: 清空控制子状态。重新使能不会残留上一段
+         * recovery/交接进度, 也不会自动回到之前的 recovery。 */
+        if ((estop && !last_estop_state) ||
+            (zero_force && !last_zero_force_state))
+            ChassisClearControlState();
+        last_estop_state = estop;
+        last_zero_force_state = zero_force;
     }
 
 
     /* 1 kHz: 传感器快照 + 估计层 (chassis_estimate.c) */
     ChassisEstimate_Update(&chassis, dt);
+
+    /* 腿摆角硬限位 ±90°: 只针对 Mature (平衡/measure) 阶段, 防止正常平衡
+     * 时腿摆到水平以上打到云台/车架。Recovery/ Flight / Step / Jump 本身
+     * 有各自动作摆角规划与保护, 超 ±90° 是正常动作范围, 不能在那些阶段
+     * 触发硬停 (否则倒地恢复无法翻身/收腿)。只对在线腿反馈判断, 断线由
+     * power_ready=0 保持 DEAD, 不拿陈旧角度锁死 hard_stop。 */
+    if (chassis.ctx.mode == CHASSIS_MODE_MATURE)
+    {
+        int li;
+        for (li = 0; li < CHASSIS_LEG_NUM; ++li)
+        {
+            const LegState_t *lg = &chassis.estimator.joints.leg[li];
+            if (!chassis.raw.leg_online[li])
+                continue;
+            if (!isfinite(lg->swing) || fabsf(lg->swing) > 1.5707963f)
+            {
+                chassis_hard_stop = 1U;
+                break;
+            }
+        }
+    }
 
     /* 大摆角/过死点判据 (chassis_guard.c) */
     ChassisGuard_Update(&chassis);
@@ -666,13 +739,13 @@ void ChassisTask(void)
 
     /* 正式 CAN 命令优先；未接入云台板时使用 USB 台架命令。
      * 两条路径都只写原始命令，参考整形/位置积分由 Mature 统一完成。 */
-    chassis.ctx.command.speed = chassis.mode_rx_seen ? chassis.cmd.vx : 0.0f;
-    chassis.ctx.command.yaw_rate = chassis.mode_rx_seen ? chassis.cmd.wz : 0.0f;
+    chassis.ctx.command.speed = chassis.comm.mode_rx_seen ? chassis.comm.cmd.vx : 0.0f;
+    chassis.ctx.command.yaw_rate = chassis.comm.mode_rx_seen ? chassis.comm.cmd.wz : 0.0f;
 #if CHASSIS_DEBUG_ENABLE
-    if (!chassis.mode_rx_seen)
+    if (!chassis.comm.mode_rx_seen)
         ChassisDebugUsb_ApplyCommand(&chassis.ctx);
 #endif
-    WorkMode_Update(&chassis.ctx, chassis.cmd.offset_angle,
+    WorkMode_Update(&chassis.ctx, chassis.comm.cmd.offset_angle,
                     chassis.ctx.command.yaw_rate, dt);
 #if CHASSIS_POWER_LIMIT_ENABLE
     ChassisPowerLimitUpdate(&chassis);
@@ -758,20 +831,12 @@ void ChassisTask(void)
     {
 #if CHASSIS_STANDUP_IN_RECOVERY
         static ChassisMode_e last_mode;
-        /* 重新 arm 在本拍仲裁前请求起身，避免先输出一拍旧 LQR。 */
-        if (chassis.ctx.mode == CHASSIS_MODE_MATURE && arm_rising)
-            FsmCore_RequestRecovery(&chassis.fsm);
 #endif
         chassis.ctx.detect = chassis.detect;
 #if CHASSIS_STANDUP_IN_RECOVERY
-        /* arm 上升沿: 在 Recovery 待命时重新进入恢复, 重置 t0 和入口快照。
-         * 否则上电待命超过 STANDUP_TIMEOUT_MS 后第一次 arm 会立刻触发
-         * 起身超时硬停 (实测复位后隔几分钟再 arm 必现)。 */
-        if (chassis.ctx.mode == CHASSIS_MODE_RECOVERY && arm_rising)
-        {
-            FsmRecovery_Enter(&chassis.fsm.recovery, &chassis.ctx);
-            StandupStartSideEffects();
-        }
+        /* 重新使能 (arm 上升沿) 不再自动请求起身: 起身/恢复是显式动作
+         * (SD 0->353 或倒地 FAULT_FALLEN), 失能后重新使能只恢复 MATURE 平衡,
+         * 不自动把车重新拉回 Recovery。 */
 #endif
         FsmCore_Step(&chassis.fsm, &chassis.ctx, &chassis.detect, healthy, dt,
                      HAL_GetTick());

@@ -81,6 +81,9 @@ typedef struct
  */
 CANInstance *CANRegister(CAN_Init_Config_s *config);
 
+/* 在所有模块完成 CANRegister(过滤器配置) 后统一启动 FDCAN/CAN 外设 */
+void CANServiceStart(void);
+
 /* 调试用: 各总线 bus-off 次数与最近一次恢复时间, 可在 Ozone 中 watch */
 extern volatile uint32_t can_busoff_count[DEVICE_CAN_CNT];
 extern volatile uint32_t can_busoff_last_ms;

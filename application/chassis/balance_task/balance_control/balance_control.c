@@ -93,7 +93,7 @@
 #define LQR_SPEED_GAIN_SCALE 1.0f
 #endif
 #ifndef LQR_LEG_YAW_GAIN_SCALE
-#define LQR_LEG_YAW_GAIN_SCALE 1.0f /* 腿摆矩行 yaw 列缩放: 0 时 yaw 只由轮差速控制 */
+#define LQR_LEG_YAW_GAIN_SCALE 1.0f /* yaw 与平衡一起由完整 LQR 解耦控制; 小 yaw 用死区抑制 */
 #endif
 
 /* 虚拟腿矩输出符号: 与论文式 (26) 一致, Tbl>0 -> θ 增大 (腿后摆)。
@@ -105,6 +105,33 @@
 #endif
 
 #define LQR_INT_DT LQR_IDENT_CONTROL_PERIOD_S
+
+/* yaw 误差死区: 无跟随/Depart 模式下参考航向固定, 抑制小幅 yaw 漂移/
+ * 采样噪声反复驱动左右轮差速。 */
+#ifndef LQR_YAW_DEADBAND_RAD
+#define LQR_YAW_DEADBAND_RAD 0.02f       /* rad, 约 1.15 deg */
+#endif
+#ifndef LQR_YAW_RATE_DEADBAND_RADPS
+#define LQR_YAW_RATE_DEADBAND_RADPS 0.03f /* rad/s, 约 1.7 deg/s */
+#endif
+
+/* 重心偏置两级积分: LESO 快速抵消大扰动; 辅助积分在静止/低速稳态与
+ * LESO 并存, 按俯仰误差大小分两档增益:
+ *   大误差 (CoM 偏置明显) -> 快积分快速建立补偿;
+ *   小误差 (残余漂移)     -> 慢积分微调.
+ * 只在近静止时启用, 避免行驶/落地与 LESO 双积分冲突. */
+#ifndef LQR_LESO_INT_GAIN_SCALE
+#define LQR_LESO_INT_GAIN_SCALE 0.35f /* 小误差慢积分增益比例 */
+#endif
+#ifndef LQR_LESO_INT_FAST_SCALE
+#define LQR_LESO_INT_FAST_SCALE 1.0f  /* 大误差快积分增益比例 */
+#endif
+#ifndef LQR_LESO_INT_FAST_ERR
+#define LQR_LESO_INT_FAST_ERR 0.05f   /* rad (~2.9°): 超过判为大重心偏置 */
+#endif
+#ifndef LQR_LESO_INT_SPEED_GATE
+#define LQR_LESO_INT_SPEED_GATE 0.10f /* m/s: 仅静止/低速时启用辅助积分 */
+#endif
 
 #if defined(LQR_IDENT_HAS_LESO) && LQR_IDENT_HAS_LESO
 #ifndef LQR_IDENT_USE_LESO
@@ -153,6 +180,7 @@ void BalanceControl_Init(BalanceControl_t *bc)
     {
         bc->speed_err_limit = 1.0f; /* 默认不额外钳位; 交接期由调用方收紧 */
         bc->wheel_limit = LQR_WHEEL_TORQUE_MAX;
+        bc->track_scale = 1.0f;
     }
 }
 
@@ -243,6 +271,8 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
     static float x[10], xr[10], err[10], feedback[4];
     int i, j;
     uint8_t leso_active = 0U;
+    float int_gain_sd = LQR_INT_GAIN_SD;
+    float int_gain_thb = LQR_INT_GAIN_THB;
 #if defined(LQR_IDENT_HAS_LESO) && LQR_IDENT_HAS_LESO
     static float leso_A[10][10], leso_B[10][4], leso_Lx[10][10], leso_Ld[4][10];
     static float leso_nx[10], leso_nd[4], leso_err[10], leso_u[4];
@@ -290,6 +320,7 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
         memset(bc->leso_com, 0, sizeof(bc->leso_com));
     }
 #else
+    (void)leso_active;
     bc->leso_enabled = 0U;
     bc->leso_init = 0U;
 #endif
@@ -393,7 +424,13 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
         float e = x[i] - xr[i];
         float lim = error_clamp[i];
         if (i == 2)
+        {
             e = wrap_pi(e);
+            if (fabsf(e) < LQR_YAW_DEADBAND_RAD)
+                e = 0.0f;
+        }
+        if (i == 3 && fabsf(e) < LQR_YAW_RATE_DEADBAND_RADPS)
+            e = 0.0f;
         if (i == 1)
         {
             /* 调用方在交接阶段及完成后的短时间内收紧速度误差至 0.12。
@@ -409,18 +446,33 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
         bc->x_err[i] = e;
     }
 
-    for (i = 0; i < 4; i++)
     {
-        float sum = 0.0f;
-        for (j = 0; j < 10; j++)
-            sum += bc->K[i][j] * err[j];
-        feedback[i] = i < 2 ? -sum :
-            -LQR_LEG_MOMENT_SIGN * sum * LQR_LEG_ROW_SCALE;
+        float track_scale = bc->track_scale;
+        if (!isfinite(track_scale) || track_scale < 0.0f)
+            track_scale = 1.0f;
+        if (track_scale > 1.0f)
+            track_scale = 1.0f;
+        for (i = 0; i < 4; i++)
+        {
+            float sum = 0.0f, track_sum = 0.0f;
+            for (j = 0; j < 10; j++)
+            {
+                float term = bc->K[i][j] * err[j];
+                if (i < 2 && j < 2)
+                    track_sum += term;
+                else
+                    sum += term;
+            }
+            if (i < 2)
+                sum += track_scale * track_sum;
+            feedback[i] = i < 2 ? -sum :
+                -LQR_LEG_MOMENT_SIGN * sum * LQR_LEG_ROW_SCALE;
 #if defined(LQR_IDENT_USE_TRIM_FEEDFORWARD) && LQR_IDENT_USE_TRIM_FEEDFORWARD
-        /* 加载配平表采用 u = u_trim - K(x-x_ref)，参考姿态由调用方给出。
-         * u_trim 与输出使用同一虚拟输入坐标，进入积分抗饱和判断前叠加。 */
-        feedback[i] += bc->u_d[i];
+            /* 加载配平表采用 u = u_trim - K(x-x_ref)，参考姿态由调用方给出。
+             * u_trim 与输出使用同一虚拟输入坐标，进入积分抗饱和判断前叠加。 */
+            feedback[i] += bc->u_d[i];
 #endif
+        }
     }
 
     /* 稳态积分: 迟滞 + 保持计数 + 虚拟输出抗饱和 */
@@ -440,10 +492,24 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
         float thbd = fabsf(err[9]);
         float swd = fmaxf(fabsf(err[5]), fabsf(err[7]));
         float sw = fmaxf(fabsf(err[4]), fabsf(err[6]));
-        if (bc->int_inhibit || leso_active)
+        int_gain_sd = LQR_INT_GAIN_SD;
+        int_gain_thb = LQR_INT_GAIN_THB;
+        if (leso_active)
         {
-            /* LESO 已包含扰动积分状态；再跑旧辅助积分会形成双积分器，
-             * 所以 LESO 启用时暂停旧辅助积分。 */
+            float sc = (fabsf(eth) > LQR_LESO_INT_FAST_ERR)
+                           ? LQR_LESO_INT_FAST_SCALE
+                           : LQR_LESO_INT_GAIN_SCALE;
+            int_gain_sd *= sc;
+            int_gain_thb *= sc;
+        }
+        /* LESO 负责快扰动; 仅静止/低速稳态允许辅助积分与 LESO 并存:
+         * 大俯仰误差走快增益, 小误差走慢增益微调. */
+        uint8_t leso_slow_int = (uint8_t)(
+            leso_active &&
+            isfinite(state->s_dot) && fabsf(state->s_dot) < LQR_LESO_INT_SPEED_GATE &&
+            isfinite(ref->speed_ref) && fabsf(ref->speed_ref) < LQR_LESO_INT_SPEED_GATE);
+        if (bc->int_inhibit || (leso_active && !leso_slow_int))
+        {
             bc->int_on = 0U;
             bc->int_hold = 0U;
             bc->i_sd = bc->i_thb = 0.0f;
@@ -480,13 +546,23 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
         }
         if (bc->int_on)
         {
-            float next_sd = clampf(bc->i_sd + esd * LQR_INT_DT,
-                                  -LQR_INT_LIMIT_SD, LQR_INT_LIMIT_SD);
+            float track_scale = bc->track_scale;
+            if (!isfinite(track_scale) || track_scale < 0.0f)
+                track_scale = 1.0f;
+            if (track_scale > 1.0f)
+                track_scale = 1.0f;
             float next_thb = clampf(bc->i_thb + eth * LQR_INT_DT,
                                    -LQR_INT_LIMIT_THB, LQR_INT_LIMIT_THB);
-            bc->i_sd = integral_candidate(bc->i_sd, next_sd, LQR_INT_GAIN_SD,
-                1.0f, feedback[0], feedback[1], LQR_WHEEL_TORQUE_MAX);
-            bc->i_thb = integral_candidate(bc->i_thb, next_thb, LQR_INT_GAIN_THB,
+            /* 打滑期间冻结速度积分, 防止轮子空转时 i_sd 继续累积;
+             * 俯仰积分仍由腿摆/姿态误差决定, 不受轮子打滑影响。 */
+            if (track_scale >= 0.999f)
+            {
+                float next_sd = clampf(bc->i_sd + esd * LQR_INT_DT,
+                                      -LQR_INT_LIMIT_SD, LQR_INT_LIMIT_SD);
+                bc->i_sd = integral_candidate(bc->i_sd, next_sd, int_gain_sd,
+                    1.0f, feedback[0], feedback[1], LQR_WHEEL_TORQUE_MAX);
+            }
+            bc->i_thb = integral_candidate(bc->i_thb, next_thb, int_gain_thb,
                 LQR_LEG_MOMENT_SIGN, feedback[2], feedback[3], LQR_LEG_TORQUE_MAX);
         }
     }
@@ -495,15 +571,22 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
     {
         if (i < 2)
         {
-            /* 完整状态反馈、表中启用的配平前馈及独立速度积分。 */
+            /* 完整姿态反馈、表中启用的配平前馈及独立速度积分。
+             * 速度积分同样属于驱动跟踪项, 打滑降额时一起缩放;
+             * 其累积已在打滑期间冻结。 */
+            float track_scale = bc->track_scale;
+            if (!isfinite(track_scale) || track_scale < 0.0f)
+                track_scale = 1.0f;
+            if (track_scale > 1.0f)
+                track_scale = 1.0f;
             bc->u[i] = feedback[i];
-            bc->u[i] -= LQR_INT_GAIN_SD * bc->i_sd;
+            bc->u[i] -= track_scale * int_gain_sd * bc->i_sd;
         }
         else
         {
             /* 腿矩两行采用整套 K 的耦合反馈及表中启用的配平前馈。 */
             bc->u[i] = feedback[i] -
-                LQR_LEG_MOMENT_SIGN * LQR_INT_GAIN_THB * bc->i_thb;
+                LQR_LEG_MOMENT_SIGN * int_gain_thb * bc->i_thb;
         }
 #if defined(LQR_IDENT_HAS_LESO) && LQR_IDENT_HAS_LESO
         if (leso_active)
@@ -558,6 +641,25 @@ int BalanceControl_Update(BalanceControl_t *bc, const ChassisState_t *state,
         LQRTrimLegs_Get(l_avg, l_avg, leso_trimswing);
         LQRUd_Get(l_avg, l_avg, leso_utrim);
         memset(leso_xtrim, 0, sizeof(leso_xtrim));
+        /* 偏航角/角速度的配平状态取当前参考, 不能固定为 0: 观测器内部状态
+         * 基底 x[2] = -phi, x[3] = +phi_dot; 若 trim 固定为 0, 任何非零
+         * 偏航角 (如起身后车体朝 -90°) 都会被 LESO 当成偏差, 经 Ld 积累成
+         * 虚假的偏航轮矩扰动, 导致稳态偏航漂移和左右腿剪刀式发散。
+         * 参考角先折到当前 phi 最近的分支 (±π 处 phi 会跳变 2π, trim
+         * 同步平移后 x-xtrim 连续, LESO 的状态偏差不受影响)。 */
+        {
+            float yaw_trim = ref->yaw_ref;
+            if (!isfinite(yaw_trim)) yaw_trim = 0.0f;
+            if (isfinite(state->phi))
+            {
+                while (yaw_trim - state->phi > 3.14159265f)
+                    yaw_trim -= 6.28318531f;
+                while (yaw_trim - state->phi < -3.14159265f)
+                    yaw_trim += 6.28318531f;
+            }
+            leso_xtrim[2] = -yaw_trim;
+        }
+        leso_xtrim[3] = ref->yaw_rate_ref;
         leso_xtrim[4] = leso_trimswing[0];
         leso_xtrim[6] = leso_trimswing[1];
         leso_xtrim[8] = trim_pitch;

@@ -64,6 +64,7 @@ typedef struct
     float roll;       /* rad (仅调试显示) */
     float yaw;        /* rad (仅调试显示) */
     float pitch_dot;  /* rad/s, 抬头为正 (0x311) */
+    float yaw_dot;    /* rad/s, 逆时针为正 (0x311 wz_mrads) */
 } GimbalBaseAttitude_t;
 
 /* 控制模式沿用 robot_def.h 的 gimbal_mode_e, 此处不重复定义 */

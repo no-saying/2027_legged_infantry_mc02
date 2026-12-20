@@ -14,6 +14,7 @@
 #include "slip_observer.h"
 #include "speed_kf.h"
 #include "support_force.h"
+#include "com_observer.h"
 
 typedef struct
 {
@@ -22,6 +23,7 @@ typedef struct
     SlipObserver slip;
     SpeedKF_t kf;
     SupportForce_t support;
+    ComObserver_t com;    /* 在线质心/质量辨识 */
     float position;       /* s, m */
     float trust;          /* 当前轮速信任 */
     float still_time;     /* 静止锚定计时，Return/Reset 一并清零 */

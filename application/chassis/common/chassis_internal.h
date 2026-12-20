@@ -45,6 +45,26 @@
 #include <math.h>
 #include <string.h>
 
+/* 云台板 -> 底盘板通信解析结果: 原始三包 + 合并后的命令 + 通信状态。
+ * 统一放 Chassis_t.comm 下, Ozone 展开一个结构体即可看全部通信状态。 */
+typedef struct
+{
+    Chassis_Ctrl_Cmd_s cmd;            /* 合并后的底盘控制命令 (vx/vy/wz 等) */
+    Chassis_Ctrl_Motion_s motion;      /* 0x312 运动指令原始包 */
+    Chassis_Ctrl_Heading_s heading;    /* 0x313 航向/模式原始包 */
+    Chassis_Ctrl_Aux_s aux;            /* 0x314 辅助设置原始包 */
+    chassis_peek_mode peek_mode;       /* 峰值模式命令 (来自 0x314) */
+    uint8_t supercap_enable;           /* 超级电容使能 (来自 0x313 flags) */
+    uint8_t switch_enable;             /* 腿部电源开关 (来自 0x313 flags) */
+    uint8_t mode_rx_seen;              /* 收到过 0x313 模式包 (用于超时判断) */
+    uint8_t gimbal_yaw_aligned;        /* 0x313 HEADING.flags: 云台 YawFront 已对齐 */
+    uint8_t motion_flags_prev;         /* 上一帧 0x312 flags, 用于一次性请求边沿检测 */
+    uint16_t manual_leg_target_mm;     /* 0x313 leg_target_mm, 0=不覆盖腿长参考 */
+    float hang_height;                 /* 悬挂/抬升模式设定高度 (m, 来自 0x314) */
+    uint32_t cmd_last_ms;              /* 最近一次收到 0x313 (或本地 cmd) 的时间 */
+    uint32_t motion_last_ms;           /* 最近一次收到 0x312 运动包的时间 */
+} ChassisCommState_t;
+
 /* 底盘全局上下文: 电机实例、通信命令/反馈、估计层与控制层状态。
  * 只有 ChassisInit() 写指针类成员, 其余每拍读写。 */
 typedef struct
@@ -53,21 +73,12 @@ typedef struct
     DJIMotorInstance *wheel_motors[HUBS_NUMBER]; /* 0-左, 1-右 */
     DMMotorInstance *leg_motors[4];              /* ID1..ID4 */
 
-    /* 命令与反馈 */
-    Chassis_Ctrl_Cmd_s cmd;            /* 合并后的底盘控制命令 (vx/vy/wz 等) */
+    /* 通信解析状态与反馈 */
+    ChassisCommState_t comm;           /* 0x312/0x313/0x314 解析结果 (详见结构体) */
     Chassis_Power_Data_s power_cmd;    /* 功率限制给定, 来自超级电容/功率控制 */
     Chassis_Upload_Data_s feedback;    /* 上传给云台板/下位机的底盘反馈 */
     Gimbal_Upload_Data_s gimbal_feedback; /* 云台反馈 (yaw 跟随用) */
-    chassis_mode_leg leg_mode;         /* 腿模式命令 (来自 cmd_4) */
-    chassis_peek_mode peek_mode;       /* 峰值模式命令 (来自 cmd_3) */
-    uint8_t supercap_enable;           /* 超级电容使能 (来自 cmd_3) */
-    uint8_t switch_enable;             /* 腿部电源开关 (来自 cmd_4) */
     uint8_t feedback_time;             /* 旧版反馈分频, 当前无引用 */
-    float hang_height;                 /* 悬挂/抬升模式设定高度 (m, 来自 cmd_4) */
-    uint32_t cmd_last_ms;              /* 最近一次收到模式包 (0x314) 的时间 */
-    uint32_t motion_last_ms;           /* 最近一次收到运动包 (0x312) 的时间 */
-    uint8_t mode_rx_seen;              /* 收到过 0x313 模式包 (用于超时判断) */
-    uint8_t gimbal_yaw_aligned;        /* 0x313 HEADING.flags: 云台 YawFront 已对齐 */
 
     attitude_t *imu_data;              /* INS 姿态结果 (全局实例指针) */
     referee_info_t *referee;           /* 裁判系统原始数据 */
@@ -81,9 +92,6 @@ typedef struct
     Publisher_t *pub;                  /* 底盘反馈发布者 */
     MTF01_Recv_s *mtf01;               /* MTF01 测距/光流 */
     CANCommInstance *can_comm[3];      /* 与云台板通信: 0=运动 1=航向 2=辅助 */
-    Chassis_Ctrl_Motion_s cmd_motion;  /* 0x312 运动指令缓存 */
-    Chassis_Ctrl_Heading_s cmd_heading;/* 0x313 航向/模式缓存 */
-    Chassis_Ctrl_Aux_s cmd_aux;        /* 0x314 辅助设置缓存 */
 #endif
     /* 估计/检测/状态机 */
     SensorRaw_t raw;               /* 每拍传感器快照 (IMU/轮速/关节) */

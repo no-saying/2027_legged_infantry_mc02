@@ -27,7 +27,7 @@
 | 0 | int16 | vx_mmps | mm/s | 前进速度指令（线上沿用云台板遥控符号，底盘取反后使用） |
 | 2 | int16 | vy_mmps | mm/s | 横移速度指令（同上） |
 | 4 | int16 | wz_mrads | 0.001 rad/s | 旋转角速度指令，逆时针为正 |
-| 6 | uint8 | flags | — | bit0 急停；bit1 零力；bit2 手动跳跃请求；bit3 跳跃使能 |
+| 6 | uint8 | flags | — | bit0 急停；bit1 零力；bit2 手动跳跃请求；bit3 跳跃使能；bit4 翻倒自救请求（SD 0->353 上升沿一次性脉冲）；bit5 上台阶请求（SD 0->671 上升沿一次性脉冲） |
 | 7 | uint8 | seq | — | 递增序号，诊断用 |
 
 ### 0x313 HEADING（8 B，100 Hz）
@@ -37,9 +37,9 @@
 | 0 | int16 | yaw_rel_cdeg | 云台 yaw 相对角，0.01°；Follow 模式（13.11）的航向基准，与 offset_angle 同源 |
 | 2 | uint8 | work_mode | `ChassisWorkMode_e`：0 Depart / 1 Follow / 2 Gyro |
 | 3 | uint8 | chassis_mode | `chassis_mode_e`：0 ZERO_FORCE / 1 ROTATE / 2 NO_FOLLOW / 3 FOLLOW |
-| 4 | uint8 | leg_mode | `chassis_mode_leg`：0 HANGOFF / 1 HANG / 2 JUMP |
+| 4 | uint8 | reserved | 原 leg_mode，已废弃，固定 0 |
 | 5 | uint8 | flags | bit0 超电使能；bit1 UI 初始化；bit2 腿电源；bit3 反向；bit4 云台 yaw 已对齐朝前/朝后 (YawFront ack) |
-| 6 | uint16 | reserved | 0 |
+| 6 | uint16 | leg_target_mm | 遥控 LS 手动腿长目标 mm（0=不覆盖） |
 
 > 工作模式由云台板的 `chassis_work_mode_req` 变量给出，操作手通道自行置位。
 

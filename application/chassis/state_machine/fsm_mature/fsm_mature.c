@@ -27,6 +27,16 @@
 #define MATURE_SWING_REF_RATE 1.0f  /* 交接时实测摆角可到 20°, 5rad/s 会在 0.07s 内把腿甩到反向 */
 #endif
 
+/* 打滑时轮矩速度/位置跟踪项的最小比例: trust=1 -> 1.0, trust=0 -> 下限。
+ * 保留足够驱动权限避免低速跟踪完全消失, 但把空转趋势压下来;
+ * 姿态项 (俯仰/摆角) 不参与缩放。恢复时按斜率缓放, 避免抓地瞬间突跳。 */
+#ifndef LQR_SLIP_TRACK_MIN_SCALE
+#define LQR_SLIP_TRACK_MIN_SCALE 0.40f
+#endif
+#ifndef LQR_SLIP_TRACK_RELEASE_RATE
+#define LQR_SLIP_TRACK_RELEASE_RATE 1.0f /* 1/s, 1.0 -> 0.6s 从下限恢复到满权限 */
+#endif
+
 void FsmMature_Bind(FsmMature_t *m, const FsmMatureIo *io)
 {
     if (m == 0 || io == 0)
@@ -61,6 +71,7 @@ void FsmMature_Reset(FsmMature_t *m)
     m->handover_started_prev = 0U;
     m->handover_soft_cnt = 0U;
     m->roll_integral = 0.0f;
+    m->roll_off = 0.0f;
     m->land_tick = 0U;
     m->is_landing = 0U;
     m->speed_shaped = 0.0f;
@@ -70,6 +81,9 @@ void FsmMature_Reset(FsmMature_t *m)
     m->yaw_rate_prev = 0.0f;
     m->swing_derate = 1.0f;
     m->shaped_init = 0U;
+    m->slip_track_gain = 1.0f;
+    if (m->io.balance != 0)
+        m->io.balance->track_scale = 1.0f;
     SwingFeedforward_Reset(&m->swing_ff);
     AntiFlip_Init(&m->anti_flip);
     for (i = 0; i < CHASSIS_LEG_NUM; ++i)
@@ -237,6 +251,8 @@ static void mature_position_reference(FsmMature_t *m, float dt)
         }
         {
             float pitch_target = trim_pitch;
+            if (estimator->com.valid && estimator->com.confidence > 0.20f)
+                pitch_target += estimator->com.pitch_trim;
             if (!LQR_IDENT_USE_LOADED_TRIM)
                 pitch_target += LQR_STATIC_PITCH_BIAS;
             if (ctx->detect.cross_bank[0] || ctx->detect.cross_bank[1])
@@ -323,6 +339,9 @@ static void mature_position_reference(FsmMature_t *m, float dt)
                         LQR_STATIC_SWING_BIAS + m->theta_trim;
                     if (LQR_IDENT_USE_LOADED_TRIM)
                         target = trim_swing_leg[i];
+                    /* 摆角通道增益大, CoM 的 swing_trim 只保留遥测,
+                     * 不作为快参考直接叠加; 重心偏置由慢 pitch 配平 + LESO 吸收. */
+                    /* target += estimator->com.swing_trim; */
                     /* 15.2/15.3: 前馈摆角与静态配平合成 */
                     target += m->theta_ffd;
                     if (target > 0.45f) target = 0.45f;
@@ -350,10 +369,32 @@ static void mature_handover_height(FsmMature_t *m, float dt)
     ChassisCtx_t *ctx = m->io.ctx;
     StandupHandover *handover = m->io.handover;
     const StandupHandoverObservation *observation = m->io.observation;
+    uint16_t manual_mm = (m->io.leg_target_mm != 0) ? *m->io.leg_target_mm : 0U;
     int i;
 
     StandupHandover_Update(handover, observation, dt);
-    if (handover->started)
+    if (manual_mm > 0U)
+    {
+        /* 遥控 LS 直接给腿长目标 (与高度参考统一为腿长量), 底盘侧用
+         * MANUAL_LEG_TRACK_RATE 自行限速, 避免最大/最小腿长切换突跳。 */
+        float manual_len = (float)manual_mm * 0.001f;
+        const float max_step = MANUAL_LEG_TRACK_RATE * dt;
+        manual_len = fmaxf(LEG_KIN_LEN_MIN, fminf(LEG_KIN_LEN_MAX, manual_len));
+        for (i = 0; i < CHASSIS_LEG_NUM; ++i)
+        {
+            float delta = manual_len - ctx->ref.leg_len[i];
+            delta = fmaxf(-max_step, fminf(max_step, delta));
+            ctx->ref.leg_len[i] += delta;
+            if (handover->started)
+            {
+                /* 同步交接高度参考, 避免手动目标撤销时参考跳变。 */
+                handover->height_ref[i] =
+                    ctx->ref.leg_len[i] * cosf(observation->swing[i]);
+                handover->height_rate[i] = 0.0f;
+            }
+        }
+    }
+    else if (handover->started)
     {
         const float max_step = LEG_RAISE_RATE * dt;
         for (i = 0; i < CHASSIS_LEG_NUM; ++i)
@@ -369,7 +410,6 @@ static void mature_handover_height(FsmMature_t *m, float dt)
         /* 缓交阶段 (alpha<1) 与完整 LQR 的高度参考相同, 无需切换 */
     }
 }
-
 static void mature_leg_support(FsmMature_t *m, uint32_t tick)
 {
     const SensorRaw_t *raw = m->io.raw;
@@ -383,34 +423,23 @@ static void mature_leg_support(FsmMature_t *m, uint32_t tick)
      * 旧表返回 0，腿长环保留原质量模型前馈。 */
     LQRSupport_Get(estimator->joints.leg[0].length,
                    estimator->joints.leg[1].length, leg_ctrl->support_trim);
+    leg_ctrl->mass_scale = 1.0f;
+    if (estimator->com.valid && estimator->com.confidence > 0.20f)
+        leg_ctrl->mass_scale = estimator->com.mass_scale;
 
     /* LQR 阶段的腿长支撑: LQR 的 4 个输入只有轮矩和摆矩, 车重必须
-     * 由腿长环的轴向力托住。之前这里不调用 LegLengthCtrl, force 停留
-     * 在交接瞬间的旧值，会使交接后支撑跟踪失效。参考从各腿实测值
-     * 限速升高，前馈与腿长闭环共同提供支撑。DM 断电日志不作故障依据。 */
-    {
-        /* 保留当前起身基线的过冲衰减：超过参考 0~30 mm 时，前馈
-         * 线性降到零，取左右较小缩放。全腿长调 K 未放宽此保护。 */
-        float ff = STANDUP_GRAVITY_FF_SCALE;
-        for (i = 0; i < CHASSIS_LEG_NUM; i++)
-        {
-            float over = estimator->joints.leg[i].length -
-                         ctx->ref.leg_len[i];
-            if (over > 0.0f)
-            {
-                float sc = 1.0f - over / 0.030f;
-                if (sc < 0.0f) sc = 0.0f;
-                if (sc < ff) ff = sc;
-            }
-        }
-        leg_ctrl->gravity_scale = ff;
-    }
+     * 由腿长环的轴向力托住。参考从各腿实测值限速升高，前馈与腿长闭环
+     * 共同提供支撑。DM 断电日志不作故障依据。
+     *
+     * MATURE 是承重站立工况，支撑前馈固定为 1，不再按腿长超参考量
+     * 削减 gravity_scale：该位置反馈同时改变 PID 刚度(0.25~1x)、
+     * 阻尼和前馈力，会和腿长环组成慢外环，实车出现腿长持续振荡并
+     * 逐渐带偏 pitch。腿长跟踪交给固定增益 PID+积分/breakaway。 */
+    leg_ctrl->gravity_scale = STANDUP_GRAVITY_FF_SCALE;
     leg_ctrl->vel_ref = 0.0f;
-    /* LQR 阶段腿长环恢复权限 (此前三项全 0, 腿一被腿矩压下去
-     * 就出不来折叠段, 实测 K 表腿矩 +3.6 N·m 时腿长掉到 128mm):
-     * - extend_assist: 误差 >3mm 时软加最多 22N, 到 3mm 内自动消失;
-     * - breakaway: 低于折叠门限且未到目标时帮助伸出；合法短腿目标
-     *   不应持续触发 90 N 的“脱困力”。 */
+    /* LQR 阶段需要抬腿/承重顶升：恢复 extend_assist，但助力爬升已改为
+     * 25mm 软斜坡、峰值 60N（原来是 7mm 满助力 32N）。只留 PID 太软，
+     * 抬升误差二三十毫米时只有十几牛，顶不动车体。 */
     leg_ctrl->extend_assist = 1.0f;
     {
         float l0 = estimator->joints.leg[0].length;
@@ -442,21 +471,45 @@ static void mature_leg_support(FsmMature_t *m, uint32_t tick)
             float g = raw->imu.roll;
             float gd = raw->imu.gyro[0];
             float tg = tanf(g);
+            uint8_t gyro_mode =
+                (ctx->work_mode == CHASSIS_WORK_GYRO) ? 1U : 0U;
             if (isfinite(tg) && isfinite(gd))
             {
-                m->roll_integral += MATURE_ROLL_KI * (0.0f - tg) * 0.002f;
-                if (m->roll_integral > MATURE_ROLL_MAX)
-                    m->roll_integral = MATURE_ROLL_MAX;
-                if (m->roll_integral < -MATURE_ROLL_MAX)
-                    m->roll_integral = -MATURE_ROLL_MAX;
+                if (gyro_mode)
                 {
+                    /* 小陀螺持续高速自转存在稳态横滚偏置/陀螺耦合，
+                     * roll 积分会一路积到限幅，把一条腿持续拉长、另一条
+                     * 压短；跟随模式短时转动不会积满。小陀螺下不积分并
+                     * 缓慢泄放，只保留比例+阻尼。 */
+                    m->roll_integral *= expf(-0.002f / 0.5f);
+                }
+                else
+                {
+                    m->roll_integral += MATURE_ROLL_KI * (0.0f - tg) * 0.002f;
+                    if (m->roll_integral > MATURE_ROLL_I_MAX)
+                        m->roll_integral = MATURE_ROLL_I_MAX;
+                    if (m->roll_integral < -MATURE_ROLL_I_MAX)
+                        m->roll_integral = -MATURE_ROLL_I_MAX;
+                }
+                {
+                    float roll_max = gyro_mode ? 0.012f : MATURE_ROLL_MAX;
+                    float slew = gyro_mode ? 0.08f : 0.15f;
                     float dh = MATURE_ROLL_KP * (0.0f - tg) +
                                MATURE_ROLL_KD * (0.0f - gd) +
                                m->roll_integral;
-                    if (dh > MATURE_ROLL_MAX) dh = MATURE_ROLL_MAX;
-                    if (dh < -MATURE_ROLL_MAX) dh = -MATURE_ROLL_MAX;
-                    roll_off[LEG_SIDE_LEFT] = dh;   /* 左腿 +∆hroll */
-                    roll_off[LEG_SIDE_RIGHT] = -dh; /* 右腿 -∆hroll */
+                    if (dh > roll_max) dh = roll_max;
+                    if (dh < -roll_max) dh = -roll_max;
+                    {
+                        float max_step = slew * 0.002f;
+                        float d = dh - m->roll_off;
+                        if (d > max_step) d = max_step;
+                        if (d < -max_step) d = -max_step;
+                        m->roll_off += d;
+                    }
+                    if (m->roll_off > roll_max) m->roll_off = roll_max;
+                    if (m->roll_off < -roll_max) m->roll_off = -roll_max;
+                    roll_off[LEG_SIDE_LEFT] = m->roll_off;   /* 左腿 +∆hroll */
+                    roll_off[LEG_SIDE_RIGHT] = -m->roll_off; /* 右腿 -∆hroll */
                 }
             }
         }
@@ -464,10 +517,31 @@ static void mature_leg_support(FsmMature_t *m, uint32_t tick)
         leg_ctrl->damp = handover->started ?
             40.0f + 80.0f * handover->alpha : 120.0f;
         for (i = 0; i < CHASSIS_LEG_NUM; i++)
+        {
+            float l_ref_i = ctx->ref.leg_len[i] + roll_off[i];
             LegLengthCtrl_Update(leg_ctrl, i,
                                  &estimator->joints.leg[i],
-                                 ctx->ref.leg_len[i] + roll_off[i],
-                                 0.002f);
+                                 l_ref_i, 0.002f);
+            /* MATURE 侧超参考净力整形: 实际腿长超过目标 4mm 起，把
+             * 向外净力 (电机力+气弹簧力) 在 8mm 内平滑降到 0，保留
+             * 负向收腿力；不改通用 LegLengthCtrl，也不清零 PID。
+             * 防止小陀螺单腿卸载/一次抬腿过多时被气弹簧直接顶到最长，
+             * 避免 ref+12mm 边界反复复位 PID 引起高频振荡。 */
+            {
+                float over = estimator->joints.leg[i].length - l_ref_i;
+                if (over > 0.004f)
+                {
+                    float net = leg_ctrl->force[i] + leg_ctrl->gas_force[i];
+                    if (net > 0.0f)
+                    {
+                        float sc = 1.0f - (over - 0.004f) / 0.008f;
+                        if (sc < 0.0f) sc = 0.0f;
+                        if (sc > 1.0f) sc = 1.0f;
+                        leg_ctrl->force[i] = net * sc - leg_ctrl->gas_force[i];
+                    }
+                }
+            }
+        }
 #if MATURE_TURN_LOAD_TRANSFER_ENABLE
         /* 论文 13.14 式161: 转向载荷转移前馈。
          * 左转前进 (phi_dot * s_dot > 0) 时左腿推力减、右腿推力增，
@@ -475,6 +549,11 @@ static void mature_leg_support(FsmMature_t *m, uint32_t tick)
         {
             float v = ctx->state.s_dot;
             float omega = ctx->state.phi_dot;
+            /* 小陀螺原地自转，轮速反相平均后的里程计残差乘 omega
+             * 会在持续高速自转时把固定载荷偏差一直压到一条腿上；
+             * 小陀螺不施加平移转向载荷转移。 */
+            if (ctx->work_mode == CHASSIS_WORK_GYRO)
+                v = 0.0f;
             if (isfinite(v) && isfinite(omega))
             {
                 float track = 2.0f * MODEL_R_HALF_TRACK;
@@ -500,6 +579,9 @@ static void mature_leg_support(FsmMature_t *m, uint32_t tick)
             }
         }
 #endif
+        /* 注意: com.leg_force_diff 由左右支撑力差推出 (df ≈ (N_L-N_R)/2),
+         * 再叠回左右腿支撑力等于把力差每拍放大一半, 形成额外代数正反馈环,
+         * 带载时表现为高频振荡. 这里只保留观测, 不再执行. */
     }
 }
 
@@ -513,7 +595,6 @@ static void mature_balance_output(FsmMature_t *m, float dt)
     StandupHandover *handover = m->io.handover;
     float leg_len[CHASSIS_LEG_NUM];
     int i;
-    (void)dt;
 
     for (i = 0; i < CHASSIS_LEG_NUM; i++)
         leg_len[i] = estimator->joints.leg[i].length;
@@ -559,16 +640,63 @@ static void mature_balance_output(FsmMature_t *m, float dt)
 #endif
     /* 轮矩上限始终 3 N·m (交接/恢复/稳态一致)。 */
     balance->wheel_limit = LQR_WHEEL_TORQUE_MAX;
-    /* 缓交完成且双轮承重后才允许稳态积分与 LESO；失去承重立即清零。
-     * LESO 在稳态/加减速/发射反冲时估计总扰动，慢速分量兼作 CoM 偏置。 */
+    /* 缓交完成且双轮承重后才允许稳态积分、LESO 与打滑降额；
+     * 失去承重立即清零积分并恢复满输出权限。 */
     {
-        uint8_t stable_ground =
-            (!handover->started || handover->alpha >= 1.0f) &&
+        const uint8_t handover_done =
+            (!handover->started || handover->alpha >= 1.0f);
+        uint8_t stable_ground = handover_done &&
             ctx->detect.on_ground[0] && ctx->detect.on_ground[1];
         uint8_t turning =
             (fabsf(ctx->ref.yaw_rate_ref) > MATURE_LESO_TURN_GATE_RAD_S ||
              fabsf(ctx->state.phi_dot) > MATURE_LESO_TURN_GATE_RAD_S ||
              fabsf(ctx->command.yaw_rate) > MATURE_LESO_TURN_GATE_RAD_S) ? 1U : 0U;
+        float slip_trust = 1.0f;
+        uint8_t slip_valid = 0U;
+
+        /* 打滑降额只看模式/交接和观测器有效性, 不跟随单个触地拍的抖动:
+         * 低摩擦轮子空转常伴随车体弹跳/单轮离地, 若这里复位成 1 会在
+         * 接地拍重新顶满轮矩, 降额完全失效。Flight/Jump/Step/Recovery
+         * 不经过本函数, 进入时 FsmCore 已复位 track_scale=1。 */
+        if (handover_done && estimator != 0 && estimator->valid &&
+            estimator->slip.warmup_t >= 0.15f &&
+            estimator->slip.wheel[0].ready && estimator->slip.wheel[1].ready)
+        {
+            slip_trust = estimator->trust;
+            if (!isfinite(slip_trust)) slip_trust = 1.0f;
+            if (slip_trust < 0.0f) slip_trust = 0.0f;
+            if (slip_trust > 1.0f) slip_trust = 1.0f;
+            slip_valid = 1U;
+        }
+        if (!handover_done)
+        {
+            m->slip_track_gain = 1.0f;
+        }
+        else if (slip_valid)
+        {
+            float target = LQR_SLIP_TRACK_MIN_SCALE +
+                (1.0f - LQR_SLIP_TRACK_MIN_SCALE) * slip_trust;
+            if (!isfinite(target)) target = 1.0f;
+            if (target < m->slip_track_gain)
+            {
+                /* 插入打滑: trust 本身已经过 40ms score 滤波, 这里直接跟随。 */
+                m->slip_track_gain = target;
+            }
+            else
+            {
+                float step = LQR_SLIP_TRACK_RELEASE_RATE * dt;
+                if (target - m->slip_track_gain > step)
+                    m->slip_track_gain += step;
+                else
+                    m->slip_track_gain = target;
+            }
+        }
+        else
+        {
+            m->slip_track_gain = 1.0f;
+        }
+        balance->track_scale = m->slip_track_gain;
+
         BalanceControl_SetIntegralEnabled(balance, stable_ground);
         /* 转向中暂挂 LESO，避免偏航旋转模型失配被误估成轮/腿扰动；
          * 退出转向前原地/直线仍由 LESO 抑制模型误差和发射扰动。 */
@@ -598,7 +726,65 @@ static void mature_balance_output(FsmMature_t *m, float dt)
         {
             float dth = ctx->state.theta_l[0] - ctx->state.theta_l[1];
             float dthd = ctx->state.theta_l_dot[0] - ctx->state.theta_l_dot[1];
-            float dtau = MATURE_SPLIT_KP * dth + MATURE_SPLIT_KD * dthd;
+            float absd = fabsf(dth);
+            float omega = ctx->state.phi_dot;
+            uint8_t gyro_mode = (ctx->work_mode == CHASSIS_WORK_GYRO) ? 1U : 0U;
+            if (!isfinite(omega)) omega = 0.0f;
+            float omega2 = omega * omega;
+            if (omega2 > MATURE_SPIN_SPLIT_OMEGA2_MAX)
+                omega2 = MATURE_SPIN_SPLIT_OMEGA2_MAX;
+            if (gyro_mode)
+            {
+                /* 小陀螺稳态偏航由差速轮矩完成, LQR 腿摆差模清零, 只保留共模 */
+                float avg = 0.5f * (virtual_input->leg_torque[0] +
+                                    virtual_input->leg_torque[1]);
+                virtual_input->leg_torque[0] = avg;
+                virtual_input->leg_torque[1] = avg;
+            }
+            float split_start = gyro_mode ? 0.015f : MATURE_SPLIT_START;
+            float split_kp = MATURE_SPLIT_KP +
+                             MATURE_SPIN_SPLIT_KP * omega2;
+            if (gyro_mode)
+                split_kp = 160.0f + 8.0f * omega2;
+            float split_kd = MATURE_SPLIT_KD +
+                             MATURE_SPIN_SPLIT_KD * omega2;
+            if (gyro_mode)
+                split_kd = 6.0f + 1.5f * omega2;
+            /* 死区内完全交给 LQR (保护环不出力); 超过 START 才平滑接入
+             * 位置恢复 + 速度阻尼, 避免常态和 yaw/平衡 LQR 抢力矩。 */
+            float dtau = 0.0f;
+            if (absd > split_start)
+            {
+                float excess = dth - copysignf(split_start, dth);
+                float w = (absd - split_start) / 0.02f;
+                if (w > 1.0f) w = 1.0f;
+                dtau = (split_kp * excess + split_kd * dthd) * w;
+            }
+            /* yaw 误差存在时放行腿摆差模 (yaw 与平衡联合控制), 仅当
+             * yaw 误差小/无时要求左右腿摆同步防劈叉; 离心载荷转移补偿
+             * 独立作用于腿长推力, 不受此门控影响。 */
+            {
+                float yaw_err = remainderf(ctx->state.phi - ctx->ref.yaw_ref, 6.28318531f);
+                float yaw_rate_err = ctx->state.phi_dot - ctx->ref.yaw_rate_ref;
+                float yaw_mag = fmaxf(fabsf(yaw_err), 0.20f * fabsf(yaw_rate_err));
+                /* 始终限制左右腿摆差: yaw 误差不再放行大差角;
+                 * 只允许很小的差角辅助转向. */
+                float sync_w = 1.0f;
+                (void)yaw_mag;
+                /* 打滑/踩弹丸时 yaw 误差是扰动而不是主动转向: 此时失去抓地,
+                 * 不能允许差模继续发散, 用低 trust 强行恢复同步保护. */
+                {
+                    float trust = estimator->trust;
+                    if (!isfinite(trust)) trust = 0.0f;
+                    if (trust < 0.65f)
+                    {
+                        float slip_w = (0.65f - trust) / 0.35f;
+                        if (slip_w > 1.0f) slip_w = 1.0f;
+                        if (slip_w > sync_w) sync_w = slip_w;
+                    }
+                }
+                dtau *= sync_w;
+            }
             if (dtau > MATURE_SPLIT_MAX) dtau = MATURE_SPLIT_MAX;
             if (dtau < -MATURE_SPLIT_MAX) dtau = -MATURE_SPLIT_MAX;
             dtau *= StandupHandover_FeedbackAuthority(handover);
@@ -672,8 +858,12 @@ static void mature_init(FsmMature_t *m, ChassisCtx_t *ctx)
         ChassisEstimator_RecoveryReturn(m->io.estimator, ctx);
     else
         ChassisEstimator_RebasePosition(m->io.estimator, ctx);
+    m->slip_track_gain = 1.0f;
     if (m->io.balance)
+    {
         BalanceControl_SetIntegralEnabled(m->io.balance, 0U);
+        m->io.balance->track_scale = 1.0f;
+    }
     for (i = 0; i < CHASSIS_LEG_NUM; ++i)
     {
         float length = ctx->sensor.leg_len[i];
@@ -683,6 +873,8 @@ static void mature_init(FsmMature_t *m, ChassisCtx_t *ctx)
         min_length = fminf(min_length, length);
         if (m->io.leg_ctrl)
         {
+            m->io.leg_ctrl->gravity_ff_scale = 1.0f;
+            m->io.leg_ctrl->output_scale = 1.0f;
             PIDReset(&m->io.leg_ctrl->pid[i]);
             m->io.leg_ctrl->vel_integ[i] = 0.0f;
             /* Seed the damping filter from feedback, not an artificial zero. */
@@ -716,7 +908,9 @@ static void mature_init(FsmMature_t *m, ChassisCtx_t *ctx)
     ctx->ref.yaw_rate_ref = 0.0f;
     if (ctx->last_mode == CHASSIS_MODE_RECOVERY)
     {
-        ctx->ref.yaw_ref = ctx->work_mode == CHASSIS_WORK_DEPART ? ctx->state.phi : 0.0f;
+        /* 绝对航向从当前姿态开始: GYRO 模式也必须在当前 phi 上累加,
+         * 不能从 0 起跳 (否则交接瞬间 yaw 误差巨大, 小陀螺转不动/劈叉). */
+        ctx->ref.yaw_ref = ctx->state.phi;
     }
     ctx->ref.pitch = ctx->state.theta_b;
     ctx->ref.pitch_dot = 0.0f;

@@ -46,7 +46,9 @@ void GimbalOutputMap_Init(GimbalContext *ctx)
     if (ctx->yaw_motor != NULL)
     {
         DMMotorSetDMType(ctx->yaw_motor, DM4310);
-        DMMotorSetLimits(ctx->yaw_motor, &limits);
+        DM_Motor_Limit_s yaw_limits = limits;
+        yaw_limits.p_max = CFG_GIMBAL_YAW_PMAX_RAD;
+        DMMotorSetLimits(ctx->yaw_motor, &yaw_limits);
         DMMotorSetTorqueConfig(ctx->yaw_motor, &torque_cfg);
         DMMotorSetControlMode(ctx->yaw_motor, DM_CTRL_MIT);
         DMMotorSetRef(ctx->yaw_motor, 0.0f);

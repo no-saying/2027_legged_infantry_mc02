@@ -22,7 +22,9 @@ class RecoveryScene:
                  platform_half_x=0.6, platform_half_y=0.8, platform_front_y=0.4,
                  step_up_height=0.0, step_up_front_y=0.55,
                  step_up_depth=0.8, step_up_half_x=0.6,
-                 contact_debounce=False):
+                 contact_debounce=False, rmul_map=None,
+                 map_spawn=(1.25, 6.75), map_floor_friction=0.8,
+                 payload_mass=0.0, payload_offset=(0.0, 0.0, 0.0)):
         with tempfile.TemporaryDirectory(prefix='recovery_scene_') as temp:
             path = str(Path(temp)/'scene.xml')
             sim.build_xml(0., xml_path=path, free_base=True, rotary_front=True)
@@ -47,6 +49,28 @@ class RecoveryScene:
                               f'rgba="0.45 0.5 0.55 0.8" />')
                 text = text.replace('</worldbody>', geoms + '\n  </worldbody>', 1)
                 Path(path).write_text(text)
+            if rmul_map:
+                if platform_height > 0.0 or step_up_height > 0.0:
+                    raise ValueError('rmul_map cannot be combined with platform/step_up')
+                from rmul2027_map import find_map_root, inject_into_xml
+                root = find_map_root(rmul_map)
+                if root is None:
+                    raise FileNotFoundError(
+                        'RMUL2027 map package not found; set RMUL2027_MAP or pass rmul_map=<path>')
+                text = inject_into_xml(
+                    Path(path).read_text(encoding='utf-8'), Path(temp), root,
+                    spawn=map_spawn, floor_friction=map_floor_friction)
+                Path(path).write_text(text, encoding='utf-8')
+            if payload_mass > 0.0:
+                text = Path(path).read_text()
+                tag = '<body name="base_link">'
+                body = (f'\n<body name="payload" pos="{payload_offset[0]:.9f} '
+                        f'{payload_offset[1]:.9f} {payload_offset[2]:.9f}">'
+                        f'<inertial mass="{payload_mass:.9f}" '
+                        f'diaginertia="0.001 0.001 0.001" pos="0 0 0"/></body>')
+                if tag not in text:
+                    raise ValueError('base_link marker missing for payload')
+                Path(path).write_text(text.replace(tag, tag + body, 1))
             self.model = mujoco.MjModel.from_xml_path(path)
         self.data = mujoco.MjData(self.model)
         self.contact_debounce = bool(contact_debounce)
@@ -59,6 +83,17 @@ class RecoveryScene:
             raise MemoryError('rotary tracker')
         self._cleanup = weakref.finalize(self, self.output.lib.HostLegDestroy, self.tracker)
         self.base = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, 'base_link')
+        self.payload_mass = float(payload_mass)
+        self.payload_offset = np.asarray(payload_offset, dtype=float)
+        self.payload_id = (mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, 'payload')
+                           if payload_mass > 0.0 else -1)
+        self._last_active_tau = np.zeros(4)
+        self._leg_force_l = np.zeros(2)
+        self._leg_moment = np.zeros(2)
+        self.output.lib.LegKinematics_JointToVirtual.argtypes = [
+            ct.c_int, ct.c_float, ct.c_float, ct.c_float, ct.c_float,
+            ct.POINTER(ct.c_float), ct.POINTER(ct.c_float)]
+        self.output.lib.LegKinematics_JointToVirtual.restype = None
         self.s = 0.
         q = sim.Q_STAND.copy()
         for side, length, swing in zip(('L', 'R'), lengths, swings):
@@ -141,6 +176,20 @@ class RecoveryScene:
                 th,c,e = sim.p2(coef,*q[f:f+2])
                 st.update({'l'+side:l,'th'+side:th,'l'+side+'d':a*qd[f]+b*qd[f+1],
                            'th'+side+'d':c*qd[f]+e*qd[f+1]})
+        # 实际主动关节力矩 -> 虚拟腿广义力/摆矩, 供在线 CoM 观测器
+        fl = np.zeros(2)
+        mt = np.zeros(2)
+        for i, f in ((0, 2), (1, 0)):
+            F = ct.c_float()
+            M = ct.c_float()
+            self.output.lib.LegKinematics_JointToVirtual(
+                i, float(q_actual[f]), float(q_actual[f + 1]),
+                float(self._last_active_tau[f]), float(self._last_active_tau[f + 1]),
+                ct.byref(F), ct.byref(M))
+            fl[i] = F.value
+            mt[i] = M.value
+        self._leg_force_l = fl
+        self._leg_moment = mt
         touching = {g for c in d.contact for g in (c.geom1,c.geom2)
                     if m.geom_bodyid[c.geom1] == 0 or m.geom_bodyid[c.geom2] == 0}
         ground = [g in touching for g in self.wheel_geoms]
@@ -170,7 +219,8 @@ class RecoveryScene:
         specific_imu = np.array([specific[1], -specific[0], specific[2]])
         return st, q, qd, roll, [local[1],-local[0],local[2]], specific_imu, wheel, ground, support
 
-    def step(self, fsm=None, speed=0., yaw_rate=0., work_mode="depart", step=False, jump=False):
+    def step(self, fsm=None, speed=0., yaw_rate=0., work_mode="depart", step=False, jump=False,
+             recovery=False, estop=False, enabled=True):
         rotary = fsm is not None and fsm.mode == 3
         if rotary and not getattr(self, 'rotary_mode', False):
             # Match ChassisEstimator_Update: unwrap from the fresh entry pose,
@@ -181,6 +231,19 @@ class RecoveryScene:
         st,q,qd,roll,gyro,acc,wheel,ground,support = values
         ground_used = ground
         flight_flag = False
+        # A robot resting on legs/body/highland is NOT airborne even if both
+        # wheels are off the floor (wheel support force low). Suppress both
+        # contact-debounce Flight and KNN liftoff in that case.
+        body_support = False
+        m = self.model
+        for c in self.data.contact:
+            b1 = m.geom_bodyid[c.geom1]
+            b2 = m.geom_bodyid[c.geom2]
+            if (b1 == 0) != (b2 == 0):
+                robot_geom = c.geom2 if b1 == 0 else c.geom1
+                if robot_geom not in self.wheel_geoms:
+                    body_support = True
+                    break
         if self.contact_debounce:
             dt = sim.CONTROL_DT
             static_load = (sim.mll + sim.mw + 0.5 * sim.mb) * sim.g
@@ -216,10 +279,13 @@ class RecoveryScene:
                     else:
                         self._gcon[i] = 0.0
             ground_used = tuple(self._gdeb)
-            flight_flag = not (ground_used[0] and ground_used[1])
+            flight_flag = (not (ground_used[0] and ground_used[1])
+                           and not body_support)
         result = None
         if fsm is not None:
-            fsm.events(ground=ground_used, flight=flight_flag, step=step, jump=jump)
+            fsm.set_body_support(body_support)
+            fsm.events(ground=ground_used, flight=flight_flag, step=step,
+                       recovery=recovery, estop=estop, jump=jump)
             fsm.observe(st,q,qd)
             fsm.attitude(roll,gyro,acc,wheel)
             gravity_row = self.data.xmat[self.base].reshape(3,3)[2]
@@ -227,15 +293,21 @@ class RecoveryScene:
             fsm.lib.HostFsmTiltValid(fsm.pointer, int(gravity_row[0]**2+gravity_row[2]**2 > .01 and
                                                       gravity_row[1]**2+gravity_row[2]**2 > .01))
             fsm.support(support)
-            result = fsm.step(speed=speed, yaw_rate=yaw_rate, work_mode=work_mode)
+            if self.payload_mass > 0.0 and hasattr(fsm, 'feed_com'):
+                az = float(self.data.qacc[2]) if self.data.qacc.shape[0] > 2 else 0.0
+                fsm.feed_com(self._leg_force_l, self._leg_moment, (0.0, 0.0, az), 0.95)
+            result = fsm.step(speed=speed, yaw_rate=yaw_rate, work_mode=work_mode,
+                              enabled=enabled)
             # The estimate was sampled before the FSM changed mode. Keep the
             # continuous-angle map on the first Mature tick, as chassis/chassis.c does.
             output_rotary = result.mode == 3 or rotary
-            self.output.apply(self.model,self.data,result.force,result.output,
-                              rotary=output_rotary, q=q, qd=qd,
-                              joint_tau=result.joint_tau if result.joint_tau_valid else None,
-                              joint_wheel=result.output[:2] if result.joint_tau_valid else None,
-                              gas_force=sim.gas_spring_forces(self.model,self.data))
+            applied = self.output.apply(
+                self.model, self.data, result.force, result.output,
+                rotary=output_rotary, q=q, qd=qd,
+                joint_tau=result.joint_tau if result.joint_tau_valid else None,
+                joint_wheel=result.output[:2] if result.joint_tau_valid else None,
+                gas_force=sim.gas_spring_forces(self.model, self.data))
+            self._last_active_tau = applied['active']
         else:
             self.data.ctrl[:] = 0.
         sim.step_control_period(self.model,self.data)

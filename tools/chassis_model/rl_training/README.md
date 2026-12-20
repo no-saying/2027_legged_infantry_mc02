@@ -73,3 +73,17 @@ environment.
 The package is relocatable: it uses the bundled
 `tools/chassis_model/assets/model/` MJCF and meshes. To deliberately use another
 model tree, set `ZZU_MODEL_ROOT` to a directory containing `mjcf/` and `meshes/`.
+
+
+## Jump training with mjbatch
+
+`jump_mjbatch.py` 使用 mjbatch 并行 MuJoCo + PPO 训练主动跳跃（虚拟腿力/摆矩 + 轮矩残差）：
+- 动作：`[F_L, F_R, M_L, M_R, T_wL, T_wR]`，叠加在基础轮平衡 PD 上；
+- 已包含气弹簧表、随机初态、落地/超时判据和 0~2kg 将来可扩展域随机化入口；
+- 运行（使用 mjbatch venv）：
+
+```bash
+PY=/data/ZZU_LEG_CODE/log/history/simulation_project/MJCF/.venv-mjbatch/bin/python
+PYTHONPATH=tools/chassis_model $PY tools/chassis_model/rl_training/jump_mjbatch.py \
+  --iters 800 --envs 256 --horizon 32 --output runs/jump_mjbatch
+```

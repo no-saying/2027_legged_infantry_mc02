@@ -35,6 +35,7 @@ def _hostify(block):
             ('m->pitch_slew', 'lqr_pitch_slew'),
             ('m->theta_trim', 'theta_trim'),
             ('m->handover_soft_cnt', 'handover_soft_cnt'),
+            ('estimator->com', 'chassis.estimator.com'),
             ('estimator->joints', 'chassis.estimator.joints'),
             ('estimator->support', 'chassis.estimator.support'),
             ('raw->', 'chassis.raw.'),
@@ -99,6 +100,9 @@ def write_task_adapter(directory, chassis_dir):
     cb = re.search(r'#define\s+CROSS_BANK_PITCH_BIAS_RAD\s+([^\r\n]+)',
                    (chassis_dir/'sense_algorithm/cross_bank/cross_bank.h').read_text())
     cross_bank_bias = cb.group(1).strip() if cb else '0.0f'
+    cb_rate = re.search(r'#define\s+CROSS_BANK_PITCH_BIAS_RATE_RAD_S\s+([^\r\n]+)',
+                   (chassis_dir/'sense_algorithm/cross_bank/cross_bank.h').read_text())
+    cross_bank_rate = cb_rate.group(1).strip() if cb_rate else '2.094f'
     recovery = _hostify(_between(guard, '    {\n        int bad = 0;',
                                  '    /* 判据结束 */'))
     speed_marker = '    balance->speed_err_limit ='
@@ -124,8 +128,12 @@ def write_task_adapter(directory, chassis_dir):
 /* Only fields read by the selected task blocks; never passed to firmware APIs. */
 typedef struct { float length, swing, swing_dot; } LegState_t;
 typedef struct {
+    float mass_scale, pitch_trim, swing_trim, leg_force_diff, confidence;
+    unsigned char valid;
+} HostCom;
+typedef struct {
     ChassisCtx_t ctx;
-    struct { struct { LegState_t leg[2]; float q_active[4]; } joints; } estimator;
+    struct { struct { LegState_t leg[2]; float q_active[4]; } joints; HostCom com; } estimator;
     ChassisVirtualInput_t virtual_input;
 } HostChassis;
 typedef struct {
@@ -249,7 +257,7 @@ void HostTask_Debug(HostTask *task, float out[4]) {
         '#define MATURE_PITCH_REF_RATE ' + pitch_ref_rate + '\n'
         '#define MATURE_HANDOVER_PITCH_REF_RATE ' + handover_pitch_ref_rate)
     adapter = adapter.replace('/*SWINGRATE*/', '#define MATURE_SWING_REF_RATE ' + swing_ref_rate)
-    adapter = adapter.replace('/*CROSSBANK*/', '#define CROSS_BANK_PITCH_BIAS_RAD ' + cross_bank_bias)
+    adapter = adapter.replace('/*CROSSBANK*/', '#define CROSS_BANK_PITCH_BIAS_RAD ' + cross_bank_bias + '\n#define CROSS_BANK_PITCH_BIAS_RATE_RAD_S ' + cross_bank_rate)
     adapter = adapter.replace('/*SPEED_EXPRESSION*/', speed_expression)
     # 2026-12-09: 固件已去掉 BalancePitchTorqueLimit (它把刹车方向限到 0.5
     # N·m, 车减不了速). 适配器不再注入这个函数, 否则 -Werror=unused-function.

@@ -22,9 +22,30 @@
 #define TEMP 0
 
 //需要哪个解开注释即可
-// #define DBUS // DBUS
-//#define SBUS // SBUS
-#define USART_VT13 //USART，图传链路
+//#define DBUS // DBUS
+#define SBUS // SBUS
+//#define USART_VT13 //USART，图传链路
+
+/* 遥控器接收串口/波特率选择:
+ *   DBUS/SBUS -> UART5 (CubeMX: 100000, 9bit, even parity, RX only, PD2)
+ *   USART_VT13-> USART1 (921600)
+ * 如需临时换串口, 可在编译选项或本文件取消下一行注释改为实际句柄
+ * (目标串口需在 CubeMX 中配好对应波特率/校验位/DMA). */
+//#define RC_USART_HANDLE (&huart5)
+#ifdef USART_VT13
+#define RC_USART_BAUD 921600U
+#else
+#define RC_USART_BAUD 100000U
+#endif
+#ifndef RC_USART_HANDLE
+#if defined(DBUS) || defined(SBUS)
+#define RC_USART_HANDLE (&huart5)
+#elif defined(USART_VT13)
+#define RC_USART_HANDLE (&huart1)
+#else
+#define RC_USART_HANDLE (&huart5)
+#endif
+#endif
 // 获取按键操作
 #define KEY_PRESS 0
 #define KEY_STATE 1
@@ -117,10 +138,10 @@ typedef struct
     {
         int16_t x;
         int16_t y;
+        int16_t z;         /* DBUS 滚轮/高度通道 bytes10-11; VT13 同样保留 */
         uint8_t press_l;
         uint8_t press_r;
         #ifdef USART_VT13
-        int16_t z;
         uint8_t press_m;
         #endif
     } mouse;
@@ -139,6 +160,7 @@ typedef struct
  *
  */
 RC_ctrl_t *RemoteControlInit(UART_HandleTypeDef *rc_usart_handle);
+const RC_ctrl_t *RemoteControlGetData(void);
 
 /**
  * @brief 检查遥控器是否在线,若尚未初始化也视为离线
@@ -146,5 +168,10 @@ RC_ctrl_t *RemoteControlInit(UART_HandleTypeDef *rc_usart_handle);
  * @return uint8_t 1:在线 0:离线
  */
 uint8_t RemoteControlIsOnline();
+
+/* 调试: SBUS 原始帧/计数 (RCF 遥测用) */
+uint32_t RemoteControlGetRxCount(void);
+uint32_t RemoteControlGetFailsafeCount(void);
+void RemoteControlGetRawFrame(uint8_t out[25]);
 
 #endif

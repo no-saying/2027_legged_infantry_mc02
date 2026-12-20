@@ -20,11 +20,15 @@ class PowerDaemonTests(unittest.TestCase):
             'buzzer.h': '',
             'dmmotor.h': '''#include "daemon.h"
 typedef struct {
-    struct { float position, velocity, torque; } measure;
+    struct { float position, velocity, torque; int total_round; } measure;
+    struct { float p_max, v_max, t_max; } limits;
     unsigned feedback_count, last_feedback_ms;
     unsigned char feedback_online;
     DaemonInstance *motor_daemon;
 } DMMotorInstance;
+static inline float DMMotorGetUnwrappedPosition(const DMMotorInstance *m) {
+    return m->measure.position + (float)m->measure.total_round * (2.0f * m->limits.p_max);
+}
 ''',
             'dji_motor.h': '''#include "daemon.h"
 typedef struct {

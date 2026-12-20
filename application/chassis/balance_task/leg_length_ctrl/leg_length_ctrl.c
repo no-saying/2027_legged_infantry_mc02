@@ -82,10 +82,14 @@ void LegLengthCtrl_Init(LegLengthCtrl_t *ll)
     memset(ll, 0, sizeof(*ll));
     ll->gravity_scale = 0.0f;   /* 默认关: 由 chassis_gravity_ff_scale 显式打开 */
     ll->gravity_ff_scale = 1.0f;
+    ll->mass_scale = 1.0f;
     ll->output_scale = 1.0f;    /* 默认不缩放; DrawBack 起始软启动由调用方设 */
     ll->damp = 120.0f;          /* 默认按承重平衡整定; 起身阶段调用方改 40 */
     for (i = 0; i < CHASSIS_LEG_NUM; i++)
-        PIDInit(&ll->pid[i], &cfg);
+    {
+        PIDInstance *p = &ll->pid[i];
+        PIDInit(p, &cfg);
+    }
 }
 
 void LegLengthCtrl_UpdateGas(LegLengthCtrl_t *ll, int side,
@@ -158,6 +162,11 @@ float LegLengthCtrl_Update(LegLengthCtrl_t *ll, int side,
      * 旧实现只用了 W/cosθ 的竖向力 (两力杆假设), 丢掉了腿自重项和
      * 地面反力摆矩; 详见 leg_gravity_ff.h 的推导。 */
     mass = 0.5f * MODEL_M_BODY + MODEL_M_LEG_L + MODEL_M_WHEEL;
+    {
+        float ms = ll->mass_scale;
+        if (!isfinite(ms) || ms < 0.5f || ms > 1.5f) ms = 1.0f;
+        mass *= ms;
+    }
     {
         LegGravityFF_t gff;
         float th_world = leg->swing - ll->body_pitch;
@@ -234,16 +243,19 @@ float LegLengthCtrl_Update(LegLengthCtrl_t *ll, int side,
             if (assist_scale > 1.0f) assist_scale = 1.0f;
             if (isfinite(e) && e > 0.003f)
             {
-                float a = (e - 0.003f) * (1.0f / 0.007f);
-                /* 短腿折叠段助力从 22N 线性升到 120N (0.105→0.095m),
+                /* 7mm 就满助力时等效刚度 ~4.6k N/m，和 PID/40ms 滤波
+                 * 叠加易形成腿长极限环；放宽到 25mm 爬升、峰值 60N，
+                 * 接近目标时软、需要抬升时推力足够。 */
+                float a = (e - 0.003f) * (1.0f / 0.025f);
+                /* 短腿折叠段助力从 60N 线性升到 180N (0.105→0.095m),
                  * 不用硬门限: 350N 的瞬间切换实测把腿打成 39Hz 极限环. */
-                float amax = 22.0f;
+                float amax = 60.0f;
                 if (leg->length < 0.105f)
                 {
                     float sc = (0.105f - leg->length) * (1.0f / 0.010f);
                     if (sc > 1.0f) sc = 1.0f;
                     if (sc < 0.0f) sc = 0.0f;
-                    amax = 22.0f + 158.0f * sc;  /* 短腿段助力上限 180N, 300N 会粘滑弹跳 */
+                    amax = 60.0f + 120.0f * sc;  /* 短腿段助力上限 180N, 300N 会粘滑弹跳 */
                 }
                 if (a > 1.0f) a = 1.0f;
                 assist = amax * a * assist_scale;

@@ -15,6 +15,7 @@ void ChassisEstimator_Init(ChassisEstimator_t *est)
     WheelOdometry_Init();
     SlipObserver_Reset(&est->slip);
     SpeedKF_Init(&est->kf);
+    ComObserver_Init(&est->com);
     est->valid = 0U;
     est->initialized = 1U;
 }
@@ -26,6 +27,7 @@ void ChassisEstimator_Reset(ChassisEstimator_t *est)
     SlipObserver_Reset(&est->slip);
     SpeedKF_Reset(&est->kf);
     WheelOdometry_Reset();
+    ComObserver_Reset(&est->com);
     est->position = 0.0f;
     est->trust = 0.0f;
     est->still_time = 0.0f;
@@ -51,6 +53,7 @@ void ChassisEstimator_RecoveryReturn(ChassisEstimator_t *est, ChassisCtx_t *ctx)
     SlipObserver_Reset(&est->slip);
     SpeedKF_Reset(&est->kf);
     WheelOdometry_Reset();
+    ComObserver_Reset(&est->com);
     memset(&est->odom, 0, sizeof(est->odom));
     est->position = est->trust = 0.0f;
     est->still_time = 0.0f;

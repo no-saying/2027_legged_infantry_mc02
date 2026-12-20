@@ -54,16 +54,16 @@ typedef struct
 
 /* 基础跳跃参数 (MuJoCo 标定) */
 #define FSM_JUMP_PRECOMPRESS_LEN 0.105f
-#define FSM_JUMP_TAU_NM          15.0f  /* 参考文档起跳关节力矩幅值 */
-#define FSM_JUMP_FORCE_N         150.0f /* 开环虚拟腿净推力 (左右独立限幅/同步) */
-#define FSM_JUMP_FORCE_MAX_N     300.0f
+#define FSM_JUMP_TAU_NM          20.0f  /* 参考文档 JumpStep 关节力矩幅值 */
+#define FSM_JUMP_FORCE_N         100.0f  /* 开环电机虚拟腿推力 (弹簧另释放) */
+#define FSM_JUMP_FORCE_MAX_N     250.0f
 #define FSM_JUMP_SYNC_GAIN       1500.0f /* N/m, 左右腿长差同步 */
-#define FSM_JUMP_LEN_DONE        0.270f
-#define FSM_JUMP_MAX_TIME        0.25f
+#define FSM_JUMP_LEN_DONE        0.300f
+#define FSM_JUMP_MAX_TIME        0.32f
 #define FSM_JUMP_RECOVERY_LEN    0.105f
 #define FSM_JUMP_RECOVERY_RATE   2.50f
 #define FSM_JUMP_RECOVERY_T      0.20f
-#define FSM_JUMP_AIR_LEN         0.170f  /* 空中准备落地腿长 m */
+#define FSM_JUMP_AIR_LEN         0.135f  /* 空中准备落地腿长 m */
 #define FSM_JUMP_PUSH_MARGIN_M   0.030f
 #define FSM_JUMP_LAND_CONFIRM_S  0.020f
 

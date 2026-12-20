@@ -152,7 +152,7 @@ extern const float lqr_ident_trim_swing_lr[3][2];
         (cls.path / 'lqr_ident_table.c').write_text('''
 #include "lqr_ident_table.h"
 const float lqr_ident_grid[3] = {.176f,.190f,.220f};
-const float lqr_ident_K[3][4][10] = {{{10.f}},{{20.f}},{{30.f}}};
+const float lqr_ident_K[3][4][10] = {{{10.f},{10.f}},{{20.f},{20.f}},{{30.f},{30.f}}};
 const float lqr_ident_ud[3][4] = {{0.f},{.1f,.1f,-1.f,-1.f},{.3f,.3f,-3.f,-3.f}};
 const float lqr_ident_trim_pitch[3] = {0.f,.01f,.03f};
 const float lqr_ident_trim_swing[3] = {0.f,.03f,.05f};

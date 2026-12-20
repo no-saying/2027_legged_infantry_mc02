@@ -2,6 +2,7 @@
 #include "robot.h"
 #include "robot_def.h"
 #include "robot_task.h"
+#include "bsp_can.h"
 
 // 编译warning,提醒开发者修改机器人参数
 #ifndef ROBOT_DEF_PARAM_WARNING
@@ -42,6 +43,7 @@ void RobotInit()
     //balance_init();
 #endif
 
+    CANServiceStart(); // 所有 CAN 过滤器配置完成后再启动总线
     OSTaskInit(); // 创建基础任务
 
     // 初始化完成,开启中断

@@ -15,10 +15,11 @@
  *   换板后重标定(2026-12-06): Roll +0.705°, Pitch -4.388°
  * 扣除后车体水平时输出 pitch/roll 均为 0, 控制器的 level 参考才与物理水平面一致。
  * 重新标定: 车体水平静止, 读 INS.Roll/INS.Pitch 的均值, 替换下面两个常数。
- * 2026-12-08 台架重标定: 当前姿态下 out roll=0.434°, out pitch=1.640°;
- * 新零位 = out + 旧零位: roll 0.434+0.705=1.138°, pitch 1.640-4.388=-2.748°。 */
-#define IMU_ROLL_ZERO_DEG  (1.138f)
-#define IMU_PITCH_ZERO_DEG (-2.748f)
+ * 2026-12-20 安装重标定: 车体平行地面静止时 IMU 原始读数
+ * imu_data.Roll=0.146790639°, imu_data.Pitch=-1.48422885°,
+ * 直接作为安装零位扣除, 使水平时控制用 pitch/roll 为 0。 */
+#define IMU_ROLL_ZERO_DEG  (0.146790639f)
+#define IMU_PITCH_ZERO_DEG (-1.48422885f)
 #define IMU_ROLL_ZERO_RAD  (IMU_ROLL_ZERO_DEG * DEGTO_RAD)
 #define IMU_PITCH_ZERO_RAD (IMU_PITCH_ZERO_DEG * DEGTO_RAD)
 

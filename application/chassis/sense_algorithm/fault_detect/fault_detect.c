@@ -84,8 +84,30 @@ void FaultDetect_Update(FaultDetect_t *fd, const ChassisState_t *state,
         detect->fault = FAULT_ALL_STABLE;
         return;
     }
+#endif
 
+    /* 飞行/跳跃使用一套更宽的阈值: 空中无支撑、姿态变化大 */
+    flight = (mode == CHASSIS_MODE_FLIGHT || mode == CHASSIS_MODE_JUMP) ? 1U : 0U;
+
+    /* 立即致命项必须在 FAULT_FALLEN 之前判断: 摆角 >45°、劈叉过大、
+     * 俯仰角速度过大要直接进 DEAD 断输出。之前先返回 FAULT_FALLEN 会
+     * 自动进入 RECOVERY, 劈叉倒地后仍然继续驱动轮腿出力。
+     * 2026-12-08: 摆角阈值 35°→45°, 与 swing_recover 40° 留 5° 余量。 */
+    if (!isfinite(state->s) || !isfinite(state->s_dot) ||
+        !isfinite(state->phi) || !isfinite(state->theta_b) ||
+        fabsf(state->theta_l[0]) > 45.0f * DEG2RAD ||
+        fabsf(state->theta_l[1]) > 45.0f * DEG2RAD ||
+        fabsf(state->theta_b_dot) > 4.0f * 3.14159265f)
+        dead = 1;
+    /* 平衡阶段左右腿摆角差 >60° 视为劈叉, 立即 DEAD,
+     * 不等到 a1 计数 0.3 s。 */
     if (mode == CHASSIS_MODE_MATURE &&
+        fabsf(state->theta_l[0] - state->theta_l[1]) > 60.0f * DEG2RAD)
+        dead = 1;
+
+    /* 有限倒地: 只报告 FAULT_FALLEN; 状态机侧统一进 DEAD 零输出,
+     * 不再自动进入 Recovery (Recovery 由操作手 SD 手动触发)。 */
+    if (!dead && mode == CHASSIS_MODE_MATURE &&
         fabsf(state->theta_b_dot) < 6.0f && fabsf(imu->gyro[0]) < 6.0f &&
         fabsf(state->s_dot) < 2.0f &&
         (fabsf(state->theta_b) > 0.65f || fabsf(imu->roll) > 0.65f ||
@@ -95,20 +117,11 @@ void FaultDetect_Update(FaultDetect_t *fd, const ChassisState_t *state,
         detect->fault = FAULT_FALLEN;
         return;
     }
-#endif
-
-    /* 飞行/跳跃使用一套更宽的阈值: 空中无支撑、姿态变化大 */
-    flight = (mode == CHASSIS_MODE_FLIGHT || mode == CHASSIS_MODE_JUMP) ? 1U : 0U;
-
-    /* 立即致命项 (任何模式都生效)。摆角超过 45° 立即失能,
-     * 防止腿大幅摆动把轮子力矩逼到拉满(曾损坏减速箱)。
-     * 2026-12-08: 35°→45°, 与 swing_recover 40° 留 5° 余量。 */
-    if (!isfinite(state->s) || !isfinite(state->s_dot) ||
-        !isfinite(state->phi) || !isfinite(state->theta_b) ||
-        fabsf(state->theta_l[0]) > 45.0f * DEG2RAD ||
-        fabsf(state->theta_l[1]) > 45.0f * DEG2RAD ||
-        fabsf(state->theta_b_dot) > 4.0f * 3.14159265f)
-        dead = 1;
+    if (dead)
+    {
+        detect->fault = FAULT_DEAD;
+        return;
+    }
 
     if (!flight)
     {

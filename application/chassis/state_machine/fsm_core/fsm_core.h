@@ -32,11 +32,13 @@ typedef struct
     FsmStep_t step;
 
     uint8_t estop;
+    uint8_t zero_force;   /* 遥控/链路 ZERO_FORCE 请求 (区别于 estop/DEAD) */
     uint8_t overtime; /* 特殊动作超时锁 (PDF 11.5), 需操作手急停确认清除 */
     uint8_t abnormal_lock; /* 异常锁定, 恢复后保持 50 ms (文档 13.3) */
     float abnormal_time;
     FsmEvents_t events;
     uint8_t recovery_request; /* 操作手请求进入 Recovery (起身/重新 arm) */
+    uint8_t step_request;     /* 操作手请求执行一次上台阶 (SD 0->671 边沿) */
     ChassisMode_e mode;
     float mode_time;
     uint8_t initialized;
@@ -44,12 +46,18 @@ typedef struct
 
 void FsmCore_Init(FsmCore_t *fsm);
 
-/* 急停请求 (遥控/键鼠) */
+/* 急停请求 (故障/显式急停 -> DEAD) */
 void FsmCore_RequestEstop(FsmCore_t *fsm, uint8_t estop);
+
+/* 遥控 ZERO_FORCE 硬停请求 (进入 CHASSIS_MODE_ZERO_FORCE, 区别于 DEAD) */
+void FsmCore_RequestZeroForce(FsmCore_t *fsm, uint8_t zero_force);
 
 /* 起身/恢复请求: 在 MATURE 仲裁时优先进入 CHASSIS_MODE_RECOVERY。
  * 硬件上下文由 FsmRecovery_Bind 预先绑定, 这里只置请求位。 */
 void FsmCore_RequestRecovery(FsmCore_t *fsm);
+
+/* 遥控上台阶请求: 在 MATURE 仲裁时 (无 Jump/Flight) 进入 STEP。 */
+void FsmCore_RequestStep(FsmCore_t *fsm);
 
 /* 电机总许可与当前模式无关，避免进入 Flight/Step 后反向撤销许可。 */
 void FsmCore_SetControlEnabled(FsmCore_t *fsm, uint8_t enabled,

@@ -12,7 +12,7 @@ class LesoTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(__file__).resolve().parents[2]
         self.design = json.loads(
-            (self.root / 'doc/validation/lqr_gimbal_20261217/lqr_scheduled.json').read_text())
+            (self.root / 'doc/validation/lqr_weight_retune_20261219/lqr_scheduled.json').read_text())
         self.grid = np.asarray(self.design['leg_length_grid_m'], float)
         self.index = 3
         self.length = float(self.grid[self.index])

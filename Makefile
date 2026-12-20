@@ -145,7 +145,13 @@ modules/message_center/message_center.c \
 modules/daemon/daemon.c \
 modules/buffer/buffer.c \
 modules/alarm/buzzer.c \
+modules/alarm/buzzer_music.c \
 application/gimbal/gimbal.c \
+application/gimbal/gimbal_debug/gimbal_debug.c \
+application/gimbal/control/gravity_ff.c \
+application/gimbal/control/gimbal_control.c \
+application/gimbal/model/gimbal_lqr_ident_table.c \
+application/gimbal/model/gimbal_lqr_gain.c \
 application/chassis/chassis/chassis.c \
 application/chassis/chassis_comm/chassis_comm.c \
 application/chassis/chassis_estimate/chassis_estimate.c \
@@ -175,6 +181,7 @@ application/chassis/sense_algorithm/wheel_odometry/wheel_odometry.c \
 application/chassis/sense_algorithm/imu_attitude/imu_attitude.c \
 application/chassis/sense_algorithm/speed_kf/speed_kf.c \
 application/chassis/sense_algorithm/support_force/support_force.c \
+application/chassis/sense_algorithm/com_observer/com_observer.c \
 application/chassis/sense_algorithm/contact_detect/contact_detect.c \
 application/chassis/sense_algorithm/fault_detect/fault_detect.c \
 application/chassis/sense_algorithm/liftoff_knn/liftoff_knn.c \

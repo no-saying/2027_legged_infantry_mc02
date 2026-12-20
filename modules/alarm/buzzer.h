@@ -57,4 +57,11 @@ void BuzzerInit();
 void BuzzerTask();
 BuzzzerInstance *BuzzerRegister(Buzzer_config_s *config);
 void AlarmSetStatus(BuzzzerInstance *buzzer, AlarmState_e state);
+
+/* 非阻塞音乐播放: music 为 (音符枚举, 时值) 字节序列, 0xFF 结束.
+ * BuzzerTask() 在 100 Hz Daemon 任务中推进音符和休止, 不阻塞任务. */
+void Buzzer_PlayMusic(const uint8_t *music);
+void Buzzer_StopMusic(void);
+void Buzzer_PlayDefaultMusic(void); /* 默认曲目《春日影》 */
+uint8_t Buzzer_IsMusicPlaying(void);
 #endif // !BUZZER_H

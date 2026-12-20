@@ -30,6 +30,7 @@ class Controller(ct.Structure):
         ('int_on',ct.c_uint8),('valid',ct.c_uint8),('int_inhibit',ct.c_uint8),
         ('speed_err_limit',ct.c_float),
         ('wheel_limit',ct.c_float),
+        ('track_scale',ct.c_float),
         ('leso_x',Ten),('leso_d',Quad),('leso_com',Quad),
         ('leso_enabled',ct.c_uint8),('leso_init',ct.c_uint8)]
 

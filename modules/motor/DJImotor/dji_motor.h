@@ -47,12 +47,14 @@
 #define DJI_M3508_NEW_RATIO               20.3175f
 #define DJI_M3508_NEW_OUTPUT_KT_NM_PER_A  (DJI_M3508_ROTOR_KT_NM_PER_A * DJI_M3508_NEW_RATIO)
 #define DJI_M3508_NEW_MAX_TORQUE_NM       6.0f
+#define DJI_M3508_DIRECT_MAX_TORQUE_NM    (DJI_M3508_CURRENT_MAX_A * DJI_M3508_ROTOR_KT_NM_PER_A)
 
 /* 减速箱状态,用于切换减速比/力矩换算/扭矩限制 */
 typedef enum
 {
     DJI_GEARBOX_ORIGINAL = 0, // 老减速箱 3591/187, 5 N·m
-    DJI_GEARBOX_NEW = 1       // 新减速箱 20.3175, 6 N·m
+    DJI_GEARBOX_NEW = 1,      // 新减速箱 20.3175, 6 N·m
+    DJI_GEARBOX_DIRECT = 2    // 无减速箱直驱, 减速比 1, 最大约 0.31 N·m
 } DJI_Gearbox_e;
 
 /* DJI电机CAN反馈信息*/

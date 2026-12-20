@@ -26,17 +26,17 @@ static void UpdateUIData(Chassis_t *c)
         c->ui_data.super_cap.SuperCapReady =
             (c->supercap->CAN_SuperCapRXData.SuperCapReady == READY) ? 1 : 0;
     }
-    c->ui_data.friction_mode = c->cmd_aux.friction_mode;
-    c->ui_data.height = c->hang_height;
+    c->ui_data.friction_mode = c->comm.aux.friction_mode;
+    c->ui_data.height = c->comm.hang_height;
     c->ui_data.switch_flag =
-        (c->cmd_heading.flags & CHASSIS_HEADING_LEG_SWITCH) ? 1U : 0U;
+        (c->comm.heading.flags & CHASSIS_HEADING_LEG_SWITCH) ? 1U : 0U;
     c->ui_data.enable_super_cap =
-        (c->cmd_heading.flags & CHASSIS_HEADING_SUPERCAP) ? 1U : 0U;
-    c->ui_data.peek_mode = c->cmd_aux.peek_mode;
+        (c->comm.heading.flags & CHASSIS_HEADING_SUPERCAP) ? 1U : 0U;
+    c->ui_data.peek_mode = c->comm.aux.peek_mode;
     c->ui_data.super_cap.chassis_power_mx = c->power_cmd.chassis_power_mx;
     c->ui_data.Chassis_Power_Data.chassis_power_mx = c->power_cmd.chassis_power_mx;
     c->ui_data.reverse_flag =
-        (c->cmd_heading.flags & CHASSIS_HEADING_REVERSE) ? 1U : 0U;
+        (c->comm.heading.flags & CHASSIS_HEADING_REVERSE) ? 1U : 0U;
     for (uint8_t i = 0; i < 4; i++)
         c->ui_data.leg_motor.motor[i] =
             c->leg_motors[i] ? c->leg_motors[i]->measure.T_Mos : 0.0f;
@@ -134,7 +134,7 @@ void ChassisFeedback_Publish(Chassis_t *c, uint32_t tick)
         fl.support_r_n = (int16_t)c->estimator.support.force[1];
 
         fs.power_w = c->feedback.chassis_power;
-        fs.limit_w = c->cmd.chassis_power_limit;
+        fs.limit_w = c->comm.cmd.chassis_power_limit;
         fs.mode = (uint8_t)c->ctx.mode;
         fs.fault = (uint8_t)c->detect.fault;
         fs.flags = (uint8_t)((chassis_balance_arm ? CHASSIS_STATUS_ARMED : 0U) |
@@ -218,9 +218,9 @@ void ChassisFeedback_GetHost(Chassis_t *c, Chassis_Host_Feedback_s *out)
                                      (c->raw.leg_online[3] ? 8U : 0U));
     out->wheel_online_mask = (uint8_t)((c->raw.wheel_online[0] ? 1U : 0U) |
                                        (c->raw.wheel_online[1] ? 2U : 0U));
-    out->mode_rx_seen = c->mode_rx_seen;
-    out->cmd_chassis_mode = (uint8_t)c->cmd.chassis_mode;
-    out->cmd_age_ms = (uint32_t)HAL_GetTick() - c->cmd_last_ms;
+    out->mode_rx_seen = c->comm.mode_rx_seen;
+    out->cmd_chassis_mode = (uint8_t)c->comm.cmd.chassis_mode;
+    out->cmd_age_ms = (uint32_t)HAL_GetTick() - c->comm.cmd_last_ms;
     out->power_timer_ms = c->fsm.power.timer;
     out->recovery_phase = (uint8_t)c->fsm.recovery.phase;
     out->fall_stop_reason = c->fsm.recovery.fall_stop_reason;
@@ -266,4 +266,11 @@ void ChassisFeedback_GetHost(Chassis_t *c, Chassis_Host_Feedback_s *out)
         out->motor_torque[j] = (c->leg_motors[j] != 0) ?
                                c->leg_motors[j]->measure.torque : 0.0f;
     }
+    out->com_mass = c->estimator.com.mass;
+    out->com_x = c->estimator.com.x_com;
+    out->com_y = c->estimator.com.y_com;
+    out->com_pitch_trim = c->estimator.com.pitch_trim;
+    out->com_swing_trim = c->estimator.com.swing_trim;
+    out->com_confidence = c->estimator.com.confidence;
+    out->com_valid = c->estimator.com.valid;
 }

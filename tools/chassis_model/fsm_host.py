@@ -27,12 +27,17 @@ class Result(ct.Structure):
         (name, ct.c_uint32) for name in ('mode', 'recovery_phase', 'recovery_t0',
                                        'armed_mask', 'output_valid', 'hard_stop', 'overtime')] + [
         ('joint_tau', ct.c_float*4), ('joint_tau_valid', ct.c_int),
-        ('exit_bits', ct.c_uint32)]
+        ('exit_bits', ct.c_uint32), ('slip_trust', ct.c_float),
+        ('slip_track_scale', ct.c_float), ('slip_active', ct.c_uint32),
+        ('com_mass', ct.c_float), ('com_x', ct.c_float), ('com_y', ct.c_float),
+        ('com_pitch_trim', ct.c_float), ('com_swing_trim', ct.c_float),
+        ('com_force_diff', ct.c_float), ('com_confidence', ct.c_float),
+        ('com_valid', ct.c_uint32)]
 
 
 @lru_cache(maxsize=None)
 def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fall_seq=False,
-             recovery_length=None, liftoff_knn=True):
+             recovery_length=None, liftoff_knn=True, mature_advanced=None):
     root = Path(__file__).resolve().parents[2]
     chassis = root/'application/chassis'
     output = load_output()
@@ -51,6 +56,8 @@ def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fa
         command += ['-DRECOVERY_HANDOVER_LENGTH_M=%0.6ff' % recovery_length]
     if not liftoff_knn:
         command += ['-DLIFTOFF_KNN_DISABLE=1']
+    if mature_advanced is not None:
+        command += ['-DCHASSIS_MATURE_ADVANCED_ENABLE=' + ('1' if mature_advanced else '0')]
     if not fall_seq:
         # Tracking tests explicitly exercise the optional advanced features.
         # Ground recovery instead uses the current firmware defaults.
@@ -67,6 +74,7 @@ def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fa
                 ('fault_detect/fault_detect.c','chassis_estimator/chassis_estimator.c',
                  'speed_kf/speed_kf.c','slip_observer/slip_observer.c',
                  'wheel_odometry/wheel_odometry.c','support_force/support_force.c',
+                 'com_observer/com_observer.c',
                  'liftoff_knn/liftoff_knn.c','step_detect/step_detect.c')]
     subprocess.run(command + [str(p) for p in sources] + [output._name, balance._name,
         '-Wl,-rpath,'+str(output_directory), '-Wl,-rpath,'+str(balance_directory),
@@ -85,6 +93,10 @@ def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fa
     lib.HostFsmJumpTime.argtypes = [ct.c_void_p]
     lib.HostFsmJumpTime.restype = ct.c_float
     lib.HostFsmSetAutoStep.argtypes = [ct.c_void_p, ct.c_int]
+    lib.HostFsmSetLegTargetMm.argtypes = [ct.c_void_p, ct.c_int]
+    lib.HostFsmRequestStep.argtypes = [ct.c_void_p]
+    lib.HostFsmSetSlipOverride.argtypes = [ct.c_void_p, ct.c_int, ct.c_float, ct.c_float]
+    lib.HostFsmSetBodySupport.argtypes = [ct.c_void_p, ct.c_int]
     lib.HostFsmBalanceDebug.argtypes = [ct.c_void_p,ct.POINTER(ct.c_float),ct.POINTER(ct.c_float),ct.POINTER(ct.c_float),ct.POINTER(ct.c_float)]
     lib.HostFsmLesoDebug.argtypes = [ct.c_void_p,ct.POINTER(ct.c_float),ct.POINTER(ct.c_float),ct.POINTER(ct.c_int),ct.POINTER(ct.c_float)]
     lib.HostFsmMotionDebug.argtypes = [ct.c_void_p,ct.POINTER(ct.c_float)]
@@ -101,6 +113,7 @@ def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fa
     lib.HostFsmStartHandover.argtypes = [ct.c_void_p, Quad]
     lib.HostFsmHeight.argtypes = [ct.c_void_p, ct.c_float, ct.c_int]
     lib.HostFsmSupport.argtypes = [ct.c_void_p, Pair]
+    lib.HostFsmFeedCom.argtypes = [ct.c_void_p, Pair, Pair, ct.c_float*3, ct.c_float]
     lib.HostFsmAttitude.argtypes = [ct.c_void_p,ct.c_float*7,Pair]
     lib.HostFsmTiltValid.argtypes = [ct.c_void_p,ct.c_int]
     lib.HostFsmUp.argtypes = [ct.c_void_p,ct.c_float*3]
@@ -122,11 +135,12 @@ class FirmwareFsm:
         self.lib.HostFsmAttitude(self.pointer,(ct.c_float*7)(roll,*gyro,*accel),Pair(*wheel))
 
     def __init__(self, mode='mature', gain_table=None, position_error_limit=None, fall_seq=False,
-                 recovery_length=None, liftoff_knn=True):
+                 recovery_length=None, liftoff_knn=True, mature_advanced=None):
         table = Path(gain_table).resolve() if gain_table is not None else None
         self.lib = load_fsm(str(table/'lqr_ident_table.c') if table else None,
                             str(table/'lqr_ident_table.h') if table else None,
-                            position_error_limit, fall_seq, recovery_length, liftoff_knn)
+                            position_error_limit, fall_seq, recovery_length, liftoff_knn,
+                            mature_advanced)
         self.recovery_handover_length = float(self.lib.HostFsmRecoveryHandoverLength())
         self.pointer = self.lib.HostFsmCreate(MODES[mode])
         self.mode = MODES[mode]
@@ -150,11 +164,27 @@ class FirmwareFsm:
     def support(self, force):
         self.lib.HostFsmSupport(self.pointer, Pair(*force))
 
+    def feed_com(self, force_l, moment, accel_n, trust=0.95):
+        self.lib.HostFsmFeedCom(self.pointer, Pair(*force_l), Pair(*moment),
+                               (ct.c_float*3)(*accel_n), float(trust))
+
     def events(self, ground=(True, True), flight=False, step=False, recovery=False, estop=False, jump=False):
         self.lib.HostFsmEvents(self.pointer, *ground, flight, step, recovery, estop, jump)
 
     def set_auto_step(self, enabled=True):
         self.lib.HostFsmSetAutoStep(self.pointer, int(bool(enabled)))
+
+    def set_leg_target_mm(self, mm):
+        self.lib.HostFsmSetLegTargetMm(self.pointer, int(mm))
+
+    def request_step(self):
+        self.lib.HostFsmRequestStep(self.pointer)
+
+    def set_slip_override(self, enabled, trust=1.0, warmup=0.2):
+        self.lib.HostFsmSetSlipOverride(self.pointer, int(bool(enabled)), trust, warmup)
+
+    def set_body_support(self, supported):
+        self.lib.HostFsmSetBodySupport(self.pointer, int(bool(supported)))
 
     def jump_debug(self):
         return (self.lib.HostFsmJumpPhase(self.pointer),

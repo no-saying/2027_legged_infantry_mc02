@@ -185,6 +185,7 @@ float StandupHandover_FeedbackAuthority(const StandupHandover *h)
     return 1.0f - mismatch_weight(h);
 }
 
+
 void StandupHandover_Clamp(const StandupHandover *h, float input[4])
 {
     float weight = mismatch_weight(h);

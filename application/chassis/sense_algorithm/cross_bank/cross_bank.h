@@ -11,6 +11,7 @@
 
 /* Detection and Mature reference generation share the same pitch offset. */
 #define CROSS_BANK_PITCH_BIAS_RAD (2.0f * 0.017453292519943295f)
+#define CROSS_BANK_PITCH_BIAS_RATE_RAD_S (120.0f * 0.017453292519943295f)
 
 typedef struct
 {
@@ -18,7 +19,7 @@ typedef struct
     float time;
     float leg_ref;      /* 过坎收腿目标 0.15 m */
     float wheel_bias;   /* 轮力矩偏置 +2.0 N·m */
-    float pitch_bias;   /* 俯仰偏置 +2° */
+    float pitch_bias;   /* 俯仰偏置幅值 +2° (方向由行进方向决定) */
 } CrossBankSide_t;
 
 typedef struct

@@ -38,19 +38,18 @@ void StepDetect_Update(StepDetect_t *sd, const ChassisState_t *state,
     doc_primary = (fabsf(state->theta_b) > 6.0f * DEG2RAD) &&
                   (leg_tilt > 14.0f * DEG2RAD);
     doc_secondary = (fabsf(state->theta_b_dot) > 10.0f * DEG2RAD) ||
-                    (fabsf(speed_ref - state->s_dot) > 0.20f &&
-                     fabsf(speed_ref) > 0.20f) ||
+                    (speed_ref > 0.20f && speed_ref - state->s_dot > 0.20f) ||
                     (fabsf(state->theta_b) > 12.0f * DEG2RAD) ||
                     (leg_tilt > 20.0f * DEG2RAD);
     doc_event = doc_primary && doc_secondary;
 
     /* 低姿态 20 cm 台阶: 车头/轮抵住立面, 有前进指令但实际速度掉到 0,
      * 同时车体被挡出明显俯仰。只在 Mature + 允许时启用。 */
-    stall_event = (fabsf(speed_ref) > 0.20f) &&
+    stall_event = (speed_ref > 0.20f) &&
                   (fabsf(state->s_dot) < 0.08f) &&
-                  (fabsf(speed_ref - state->s_dot) > 0.15f) &&
+                  (speed_ref - state->s_dot > 0.15f) &&
                   (fabsf(state->theta_b) > 5.0f * DEG2RAD);
-    event = necessary && (fabsf(speed_ref) > 0.20f) &&
+    event = necessary && (speed_ref > 0.20f) &&
             (fabsf(state->s_dot) < 0.12f) && (doc_event || stall_event);
 
     if (event)

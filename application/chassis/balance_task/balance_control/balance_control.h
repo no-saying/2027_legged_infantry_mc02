@@ -27,6 +27,10 @@ typedef struct
     float speed_err_limit;
     /* 轮矩限幅: 默认 3 N·m; 交接起步阶段由调用方临时放到 4 N·m */
     float wheel_limit;
+    /* 打滑降额: 只缩放轮矩中的位置/速度跟踪项 (LQR 列 0/1),
+     * 俯仰/摆角等姿态恢复项保持满权限。1=正常, 下限由调用方限定。
+     * 仅 Mature 在双轮承重且打滑观测有效时写入; 其他模式保持 1。 */
+    float track_scale;
 
     /* 离散 LESO (线性扩张状态观测器) + 慢速等效 CoM/配平偏置分解。
      * 扩张状态 [x; d] 与 LQR 共用内部状态基底和输入顺序；

@@ -74,6 +74,7 @@ typedef struct
 
     /* 倒地翻身状态 */
     float fall_swing[CHASSIS_LEG_NUM];  /* 翻身时共用同一相位；回摆时各自限速 */
+    float fall_swing_integ[CHASSIS_LEG_NUM]; /* DrawBack 摆角积分 (rad·s) */
     int8_t sweep_dir;                   /* 翻身扫掠方向 */
     float sweep_accum;                  /* 当前方向累计扫过的角度 (rad) */
     uint8_t draw_stage;                 /* DrawBack 0=摆到位 1=转pitch 2=收短腿 */

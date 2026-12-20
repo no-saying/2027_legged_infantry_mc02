@@ -52,7 +52,9 @@ void SensorSnapshot_Update(SensorRaw_t *out)
         DMMotorInstance *motor = (DMMotorInstance *)cfg.leg_motors[i];
         if (motor != 0 && motor->feedback_count != 0U)
         {
-            out->e_id[i] = motor->measure.position;
+            /* DM 协议位置在 ±12.5rad 附近回绕(≈±4π); 用 total_round
+             * 补偿后的连续角, 否则恢复多圈翻转后关节角出现固定偏差。 */
+            out->e_id[i] = DMMotorGetUnwrappedPosition(motor);
             out->e_rate_id[i] = motor->measure.velocity;
             out->tau_id[i] = motor->measure.torque;
             out->leg_online[i] =

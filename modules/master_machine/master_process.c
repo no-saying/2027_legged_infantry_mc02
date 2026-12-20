@@ -7,13 +7,20 @@
  *   - GIMBAL_BOARD (默认, 未定义 GIMBAL_DEBUG_ENABLE):
  *       与自瞄上位机通信. 接收二进制 VisionToGimbal 帧 (yaw/yaw_vel/yaw_acc/
  *       pitch/pitch_vel/pitch_acc/mode), 发送二进制 GimbalToVision 帧;
- *   - GIMBAL_BOARD + GIMBAL_DEBUG_ENABLE: 调试参数记录. 接收 "yaw,pitch[,fire]\n",
- *       发送 GIM / VIS 文本行 (台架调云台用).
+ *   - GIMBAL_BOARD + GIMBAL_DEBUG_ENABLE: 调试参数记录. 接收 "yaw,pitch[,fire]\n"
+ *       (角度目标, 可绕过遥控器离线失效保护)、"GT,<yaw_nm>,<pitch_nm>[,<ms>]\n"
+ *       (直接力矩辨识)、"GS\n" (停止), 发送 GIM / VIS / GID 文本行.
  */
 #include "master_process.h"
 #include "robot_def.h"
 #include "main.h"
 #include "chassis.h"
+#include "buzzer.h"
+#if defined(GIMBAL_BOARD) && GIMBAL_DEBUG_ENABLE
+#include "gimbal_debug.h"
+#include "remote_control.h"
+#include "robot_cmd.h"
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -85,6 +92,13 @@ static uint8_t host_navigation_mode;
 static uint32_t host_last_command_ms;
 static uint32_t host_last_send_ms;
 static uint8_t host_vofa_mode = 1U; /* 默认 VOFA+ FireWater 输出; V,0 退回文本 */
+#if defined(GIMBAL_BOARD) && GIMBAL_DEBUG_ENABLE
+/* 云台 USB 调试角度目标 (yaw,pitch[,fire] 文本行) 的独立新鲜度状态 */
+static uint8_t host_gimbal_target_valid;
+static uint32_t host_gimbal_target_ms;
+static float host_gimbal_target_yaw_deg;
+static float host_gimbal_target_pitch_deg;
+#endif
 #if USB_ROLE_AIM
 static uint8_t aim_rx_frame[sizeof(VisionToGimbal_s)];
 static uint8_t aim_rx_idx;
@@ -121,6 +135,9 @@ static void HostInvalidateCommand(void)
     recv_data.pitch_acc = 0.0f;
     recv_data.aim_mode = 0U;
     recv_data.fire_tem = 0U;
+#if defined(GIMBAL_BOARD) && GIMBAL_DEBUG_ENABLE
+    host_gimbal_target_valid = 0U;
+#endif
 #else
     recv_data.v = 0.0f;
     recv_data.w = 0.0f;
@@ -155,7 +172,21 @@ static int HostParseEstop(void)
     if (code != 'E' && code != 'e')
         return 0;
 
-    recv_data.estop = (strtol(host_command_line + 2, NULL, 10) != 0) ? 1U : 0U;
+    {
+        uint8_t was_estop = recv_data.estop;
+        recv_data.estop = (strtol(host_command_line + 2, NULL, 10) != 0) ? 1U : 0U;
+#ifdef GIMBAL_BOARD
+        if (recv_data.estop && !was_estop)
+            Buzzer_PlayDefaultMusic();
+#endif
+    }
+#if defined(GIMBAL_BOARD) && GIMBAL_DEBUG_ENABLE
+    if (recv_data.estop)
+    {
+        GimbalDebug_Stop();
+        host_gimbal_target_valid = 0U;
+    }
+#endif
     host_last_command_ms = HAL_GetTick();
     host_command_valid = 1U;
     if (vision_application_callback)
@@ -182,6 +213,24 @@ static void HostParseCommand(void)
             vision_application_callback();
         return;
     }
+
+#if defined(GIMBAL_BOARD)
+    /* 蜂鸣器音乐 (仅云台板): M,1 播放默认曲目《春日影》, M,0 停止. */
+    if ((host_command_line[0] == 'M' || host_command_line[0] == 'm') &&
+        host_command_line[1] == ',')
+    {
+        long on = strtol(host_command_line + 2, NULL, 10);
+        if (on)
+            Buzzer_PlayDefaultMusic();
+        else
+            Buzzer_StopMusic();
+        host_last_command_ms = HAL_GetTick();
+        host_command_valid = 1U;
+        if (vision_application_callback)
+            vision_application_callback();
+        return;
+    }
+#endif
 
 #if !defined(GIMBAL_BOARD)
     /* 台架力矩测试: W,<左轮Nm>,<右轮Nm>,<ms> */
@@ -435,15 +484,61 @@ static void HostParseCommand(void)
 #endif
 
 #if defined(GIMBAL_BOARD)
+#if GIMBAL_DEBUG_ENABLE
+    /* 云台辨识/调试: GT,<yaw_nm>,<pitch_nm>[,<ms>] 直接力矩; GS 停止 */
+    if ((host_command_line[0] == 'G' || host_command_line[0] == 'g') &&
+        (host_command_line[1] == 'T' || host_command_line[1] == 't') &&
+        host_command_line[2] == ',')
+    {
+        char *p = host_command_line + 3;
+        float ty = 0.0f, tp = 0.0f, ms = (float)GIMBAL_DEBUG_TIMEOUT_DEFAULT_MS;
+        if (HostParseFloat(&p, &ty) && HostParseFloat(&p, &tp))
+        {
+            if (!HostParseFloat(&p, &ms))
+                ms = (float)GIMBAL_DEBUG_TIMEOUT_DEFAULT_MS;
+            GimbalDebug_CommandTorque(ty, tp,
+                (ms > 0.0f) ? (uint32_t)(ms + 0.5f) : GIMBAL_DEBUG_TIMEOUT_DEFAULT_MS);
+            host_gimbal_target_valid = 0U;
+            host_last_command_ms = HAL_GetTick();
+            host_command_valid = 1U;
+            if (vision_application_callback)
+                vision_application_callback();
+        }
+        return;
+    }
+    if ((host_command_line[0] == 'G' || host_command_line[0] == 'g') &&
+        (host_command_line[1] == 'R' || host_command_line[1] == 'r'))
+    {
+        GimbalDebug_RequestRegisterDump();
+        host_last_command_ms = HAL_GetTick();
+        host_command_valid = 1U;
+        return;
+    }
+    if ((host_command_line[0] == 'G' || host_command_line[0] == 'g') &&
+        (host_command_line[1] == 'S' || host_command_line[1] == 's'))
+    {
+        GimbalDebug_Stop();
+        host_gimbal_target_valid = 0U;
+        host_last_command_ms = HAL_GetTick();
+        host_command_valid = 1U;
+        return;
+    }
+#endif /* GIMBAL_DEBUG_ENABLE */
     if (!HostParseFloat(&cursor, &a) || !HostParseFloat(&cursor, &b))
         return;
-    if (fabsf(a) > 180.0f || fabsf(b) > 30.0f)
+    if (fabsf(a) > 180.0f || b > PITCH_MAX_ANGLE || b < PITCH_MIN_ANGLE)
         return;
     recv_data.yaw = a;
     recv_data.pitch = b;
     recv_data.fire_tem = (uint8_t)strtol(cursor, NULL, 10);
     if (recv_data.fire_tem > 1U)
         recv_data.fire_tem = 1U;
+#if GIMBAL_DEBUG_ENABLE
+    host_gimbal_target_valid = 1U;
+    host_gimbal_target_ms = HAL_GetTick();
+    host_gimbal_target_yaw_deg = a;
+    host_gimbal_target_pitch_deg = b;
+#endif
 #else
     if (!HostParseFloat(&cursor, &a) || !HostParseFloat(&cursor, &b))
         return;
@@ -727,6 +822,139 @@ void VisionSend(void)
                            (long)HostToMilli(recv_data.pitch),
                            (unsigned int)recv_data.fire_tem);
     }
+#if GIMBAL_DEBUG_ENABLE
+    /* 辨识遥测 GID (100 Hz): 角度/陀螺仪/关节位置速度/力矩 */
+    {
+        static uint32_t last_gid_ms;
+        if ((uint32_t)(now - last_gid_ms) >= 10U &&
+            length > 0 && length < (int)sizeof(buffer))
+        {
+            GimbalDebugSample_s gs;
+            last_gid_ms = now;
+            GimbalDebug_GetSample(&gs);
+            length += snprintf(buffer + length, sizeof(buffer) - (size_t)length,
+                "GID,%lu,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%u,%u,%u\r\n",
+                (unsigned long)now,
+                (long)HostToMilli(gs.imu_yaw_total_deg),
+                (long)HostToMilli(gs.imu_pitch_deg),
+                (long)HostToMilli(gs.imu_roll_deg),
+                (long)HostToMilli(gs.gyro_rads[0]),
+                (long)HostToMilli(gs.gyro_rads[1]),
+                (long)HostToMilli(gs.gyro_rads[2]),
+                (long)HostToMilli(gs.yaw_pos_rad),
+                (long)HostToMilli(gs.yaw_vel_rads),
+                (long)HostToMilli(gs.yaw_torque_ref_nm),
+                (long)HostToMilli(gs.yaw_torque_out_nm),
+                (long)HostToMilli(gs.pitch_pos_rad),
+                (long)HostToMilli(gs.pitch_vel_rads),
+                (long)HostToMilli(gs.pitch_torque_ref_nm),
+                (long)HostToMilli(gs.pitch_torque_out_nm),
+                (long)HostToMilli(gs.yaw_speed_ref),
+                (unsigned int)gs.yaw_online,
+                (unsigned int)gs.pitch_online,
+                (unsigned int)gs.debug_torque_active);
+        }
+    }
+    {
+        static uint32_t last_rc_ms;
+        if ((uint32_t)(now - last_rc_ms) >= 20U &&
+            length > 0 && length < (int)sizeof(buffer))
+        {
+            const RC_ctrl_t *rc = RemoteControlGetData();
+            int sw_l = 0, sw_r = 0;
+            if (rc != NULL)
+            {
+#if defined(DBUS) || defined(SBUS)
+                sw_l = rc->rc.switch_left;
+                sw_r = rc->rc.switch_right;
+#else
+                sw_l = rc->rc.switch_m;
+                sw_r = rc->rc.button_stop;
+#endif
+            }
+            last_rc_ms = now;
+            length += snprintf(buffer + length, sizeof(buffer) - (size_t)length,
+                "RCD,%lu,%u,%d,%d,%d,%d,%d,%d,%d\r\n",
+                (unsigned long)now,
+                (unsigned int)(RemoteControlIsOnline() ? 1U : 0U),
+                (int)(rc != NULL ? rc->rc.rocker_r_ : 0),
+                (int)(rc != NULL ? rc->rc.rocker_r1 : 0),
+                (int)(rc != NULL ? rc->rc.rocker_l_ : 0),
+                (int)(rc != NULL ? rc->rc.rocker_l1 : 0),
+                sw_l, sw_r,
+                (int)(rc != NULL ? rc->rc.dial : 0));
+#ifdef SBUS
+            /* SBUS 开关原始通道 (RCD 的 sw/dial 字段不再由旧阈值合成):
+             * SA=a4 SB=a5 SF=a7 SD=a8 SH=a9 LS=a11 RS=a12 */
+            if (rc != NULL && length > 0 &&
+                length < (int)sizeof(buffer) - 64)
+            {
+                length += snprintf(buffer + length,
+                    sizeof(buffer) - (size_t)length,
+                    "RCS,%lu,%d,%d,%d,%d,%d,%d,%d\r\n",
+                    (unsigned long)now,
+                    (int)rc->rc.a[4], (int)rc->rc.a[5],
+                    (int)rc->rc.a[7], (int)rc->rc.a[8],
+                    (int)rc->rc.a[9], (int)rc->rc.a[11],
+                    (int)rc->rc.a[12]);
+            }
+            {
+                RobotCmdDebug_s ds;
+                RobotCMD_GetDebugStatus(&ds);
+                if (length > 0 && length < (int)sizeof(buffer) - 96)
+                {
+                    length += snprintf(buffer + length,
+                        sizeof(buffer) - (size_t)length,
+                        "RCR,%lu,%u,%u,%d,%d,%u,%u,%u,%u,%u,%u,%u\r\n",
+                        (unsigned long)now,
+                        (unsigned int)ds.online, (unsigned int)ds.robot_state,
+                        (int)ds.sd_now, (int)ds.sd_last, (unsigned int)ds.sd_init,
+                        (unsigned int)ds.recovery_request,
+                        (unsigned int)ds.step_request,
+                        (unsigned int)ds.recovery_pulse,
+                        (unsigned int)ds.step_pulse,
+                        (unsigned int)ds.leg_target_mm,
+                        (unsigned int)ds.tx_motion_flags);
+                }
+            }
+            {
+                static uint32_t last_rcf_ms;
+                if ((uint32_t)(now - last_rcf_ms) >= 100U &&
+                    length > 0 && length < (int)sizeof(buffer) - 160)
+                {
+                    uint8_t raw[25];
+                    RemoteControlGetRawFrame(raw);
+                    last_rcf_ms = now;
+                    length += snprintf(buffer + length,
+                        sizeof(buffer) - (size_t)length,
+                        "RCF,%lu,%u,%u,%u,%lu,%lu,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\r\n",
+                        (unsigned long)now,
+                        (unsigned int)raw[0], (unsigned int)raw[23],
+                        (unsigned int)raw[24],
+                        (unsigned long)RemoteControlGetRxCount(),
+                        (unsigned long)RemoteControlGetFailsafeCount(),
+                        (unsigned int)raw[1], (unsigned int)raw[2],
+                        (unsigned int)raw[3], (unsigned int)raw[4],
+                        (unsigned int)raw[5], (unsigned int)raw[10],
+                        (unsigned int)raw[11], (unsigned int)raw[16],
+                        (unsigned int)raw[17], (unsigned int)raw[18]);
+                }
+            }
+#endif
+        }
+    }
+    {
+        float regs[6];
+        if (GimbalDebug_TakeRegisterDump(regs) &&
+            length > 0 && length < (int)sizeof(buffer))
+        {
+            length += snprintf(buffer + length, sizeof(buffer) - (size_t)length,
+                "GREG,%ld,%ld,%ld,%ld,%ld,%ld\r\n",
+                (long)HostToMilli(regs[0]), (long)HostToMilli(regs[1]), (long)HostToMilli(regs[2]),
+                (long)HostToMilli(regs[3]), (long)HostToMilli(regs[4]), (long)HostToMilli(regs[5]));
+        }
+    }
+#endif
 #else
     if (host_vofa_mode)
     {
@@ -742,7 +970,8 @@ void VisionSend(void)
             "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.3f,%.3f,%.3f,%.0f,"
             "%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,"
             "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
-            "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+            "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,"
+            "%.3f,%.4f,%.4f,%.4f,%.4f,%.2f,%.0f\n",
             (double)fb.mode,
             (double)fb.valid,
             (double)fb.fault,
@@ -808,7 +1037,10 @@ void VisionSend(void)
             (double)fb.leg_dbg_m_des[0], (double)fb.leg_dbg_m_des[1],
             (double)fb.leg_dbg_m_lim[0], (double)fb.leg_dbg_m_lim[1],
             (double)fb.leg_dbg_tau_front[0], (double)fb.leg_dbg_tau_front[1],
-            (double)fb.leg_dbg_tau_rear[0], (double)fb.leg_dbg_tau_rear[1]);
+            (double)fb.leg_dbg_tau_rear[0], (double)fb.leg_dbg_tau_rear[1],
+            (double)fb.com_mass, (double)fb.com_x, (double)fb.com_y,
+            (double)fb.com_pitch_trim, (double)fb.com_swing_trim,
+            (double)fb.com_confidence, (double)fb.com_valid);
     }
     else
     {
@@ -877,6 +1109,28 @@ void VisionSend(void)
 void VisionSetNavigationMode(uint8_t enabled)
 {
     host_navigation_mode = enabled ? 1U : 0U;
+}
+
+uint8_t VisionUsbGimbalTargetActive(float *yaw_deg, float *pitch_deg)
+{
+#if defined(GIMBAL_BOARD) && GIMBAL_DEBUG_ENABLE
+    if (!host_gimbal_target_valid)
+        return 0U;
+    if ((uint32_t)(HAL_GetTick() - host_gimbal_target_ms) > HOST_COMMAND_TIMEOUT_MS)
+    {
+        host_gimbal_target_valid = 0U;
+        return 0U;
+    }
+    if (yaw_deg != 0)
+        *yaw_deg = host_gimbal_target_yaw_deg;
+    if (pitch_deg != 0)
+        *pitch_deg = host_gimbal_target_pitch_deg;
+    return 1U;
+#else
+    (void)yaw_deg;
+    (void)pitch_deg;
+    return 0U;
+#endif
 }
 
 void VisionSetAltitude(float yaw, float pitch, float roll)

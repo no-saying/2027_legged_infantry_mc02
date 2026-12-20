@@ -53,7 +53,7 @@ static void wheel_mismatch_step(WheelMismatch *w, float error, int valid, float 
         (WHEEL_OBSTACLE_V_ENTER - WHEEL_OBSTACLE_V_EXIT)));
     if (w->raw || w->active)
         evidence = 1.0f;
-    w->score += dt / (0.040f + dt) * (evidence - w->score);
+    w->score += dt / (0.025f + dt) * (evidence - w->score);
     w->trust = 1.0f - w->score;
 }
 

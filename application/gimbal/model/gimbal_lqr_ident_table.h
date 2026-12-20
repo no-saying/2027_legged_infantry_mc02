@@ -3,7 +3,7 @@
  * @brief 云台系统辨识参数表 J/B/Fc (同底盘 lqr_ident_table)
  *
  * 辨识方法见 gimbal.md 第 8 节: 恒力矩阶跃测 J, 多档匀速测 B/Fc.
- * 标 TODO 的数值填好前禁止上电运行.
+ * 2026-12-19 已通过 USB 直接力矩辨识填入 lqr_ident_table.c.
  */
 #ifndef GIMBAL_LQR_IDENT_TABLE_H
 #define GIMBAL_LQR_IDENT_TABLE_H
