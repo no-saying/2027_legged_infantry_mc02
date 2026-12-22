@@ -156,7 +156,7 @@ application/gimbal/
 | 编译宏 | USB 用途 |
 |---|---|
 | `CHASSIS_BOARD` | 调试参数记录：VOFA 遥测 + 台架指令 |
-| `GIMBAL_BOARD`（默认） | 与自瞄上位机通信：二进制 `VisionToGimbal`(28B) / `GimbalToVision`(26B) 帧 |
+| `GIMBAL_BOARD`（默认） | 与自瞄上位机通信：二进制 `VisionToGimbal`(29B, SP 帧头+CRC16) / `GimbalToVision`(43B, 含四元数+CRC16) 帧 |
 | `GIMBAL_BOARD` + `GIMBAL_DEBUG_ENABLE=1` | 云台板调试参数记录：文本 `yaw,pitch[,fire]` / `GIM`/`VIS` 行 |
 
 `GIMBAL_DEBUG_ENABLE` 定义在 `robot_def.h`，默认 0；调云台台架时打开它，USB 让给调试记录，不接自瞄。

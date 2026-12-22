@@ -19,14 +19,16 @@ def _parts():
     if hashlib.sha256((assets/asset['source']).read_bytes()).hexdigest() != asset['source_sha256']:
         raise RuntimeError('base collision decomposition does not match the CAD mesh')
     meshes, geoms = [], []
-    # CoACD part 18 is a left-side convex hull that bridges a concave recess
-    # and bulges into the left wheel envelope: it contacts from l≈120 mm
-    # (swing -0.2), while the exact base_link.STL still has ~13 mm clearance
-    # there and the right wheel only contacts base parts at l≤102 mm. Keeping
-    # it pinned the left leg ~18 mm earlier than the right in recovery.
-    # Skipping it leaves part 44 (left contact l≤104 mm) and part 28 (right
-    # l≤102 mm), matching the CAD clearance and restoring side symmetry.
-    skip_parts = {18}
+    # These CoACD parts over-approximate the concave chassis recesses beside
+    # the wheels and bulge into the wheel envelope. Part 18 bridged a left-side
+    # recess (contacted from l≈120 mm at swing -0.2); parts 28/32/44/47 are the
+    # outboard side plates that blocked wheel retraction at l≈135-155 mm during
+    # step-up (wheel centre stopped ~3 cm below the 0.2 m step top, so the
+    # driven wheel wedged into the step corner and MuJoCo ejected the chassis).
+    # The source CAD excludes base_link<->wheel contacts; removing these false
+    # hull contacts lets the wheel retract to ~90 mm and roll smoothly onto the
+    # step instead of being forced through the corner.
+    skip_parts = {18, 28, 32, 44, 47}
     for i, part in enumerate(asset['parts']):
         if i in skip_parts:
             continue

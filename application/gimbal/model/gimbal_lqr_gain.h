@@ -20,7 +20,7 @@ typedef struct
     GimbalAxisLqr_t pitch;
 } GimbalLqrTable_t;
 
-/* 2026-12-19: 抗击打整定: ωn=20 rad/s, ζ=0.9 -> k_pos=400, k_vel=36 (见 gimbal_lqr_gain.c) */
+/* 2026-12-22 跟踪整定: yaw k_pos=600/k_vel=50, pitch k_pos=500/k_vel=44 */
 const GimbalLqrTable_t *GimbalLqrGain_Get(void);
 
 #endif /* GIMBAL_LQR_GAIN_H */

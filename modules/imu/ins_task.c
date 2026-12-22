@@ -28,6 +28,7 @@
 static INS_t INS;
 
 const float *INS_GetQuaternion(void) { return INS.q; }
+const float *INS_GetGyro(void) { return INS.Gyro; }
 static IMU_Param_t IMU_Param;
 static PIDInstance TempCtrl = {0};
 

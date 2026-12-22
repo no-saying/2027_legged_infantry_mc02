@@ -75,7 +75,8 @@ def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fa
                  'speed_kf/speed_kf.c','slip_observer/slip_observer.c',
                  'wheel_odometry/wheel_odometry.c','support_force/support_force.c',
                  'com_observer/com_observer.c',
-                 'liftoff_knn/liftoff_knn.c','step_detect/step_detect.c')]
+                 'liftoff_knn/liftoff_knn.c','step_detect/step_detect.c',
+                 'cross_bank/cross_bank.c')]
     subprocess.run(command + [str(p) for p in sources] + [output._name, balance._name,
         '-Wl,-rpath,'+str(output_directory), '-Wl,-rpath,'+str(balance_directory),
         '-lm', '-o', str(library)], check=True)
@@ -93,7 +94,9 @@ def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fa
     lib.HostFsmJumpTime.argtypes = [ct.c_void_p]
     lib.HostFsmJumpTime.restype = ct.c_float
     lib.HostFsmSetAutoStep.argtypes = [ct.c_void_p, ct.c_int]
+    lib.HostFsmSetCrossBankDetect.argtypes = [ct.c_void_p, ct.c_int]
     lib.HostFsmSetLegTargetMm.argtypes = [ct.c_void_p, ct.c_int]
+    lib.HostFsmSetOffsetAngle.argtypes = [ct.c_void_p, ct.c_float]
     lib.HostFsmRequestStep.argtypes = [ct.c_void_p]
     lib.HostFsmSetSlipOverride.argtypes = [ct.c_void_p, ct.c_int, ct.c_float, ct.c_float]
     lib.HostFsmSetBodySupport.argtypes = [ct.c_void_p, ct.c_int]
@@ -174,8 +177,14 @@ class FirmwareFsm:
     def set_auto_step(self, enabled=True):
         self.lib.HostFsmSetAutoStep(self.pointer, int(bool(enabled)))
 
+    def set_cross_bank_detect(self, enabled=True):
+        self.lib.HostFsmSetCrossBankDetect(self.pointer, int(bool(enabled)))
+
     def set_leg_target_mm(self, mm):
         self.lib.HostFsmSetLegTargetMm(self.pointer, int(mm))
+
+    def set_offset_angle(self, angle):
+        self.lib.HostFsmSetOffsetAngle(self.pointer, float(angle))
 
     def request_step(self):
         self.lib.HostFsmRequestStep(self.pointer)

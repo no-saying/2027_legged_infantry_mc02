@@ -105,6 +105,9 @@ class RecoveryScene:
             if self.model.jnt_type[j] != mujoco.mjtJoint.mjJNT_HINGE:
                 continue
             name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, j)
+            # Additional attached mechanism (e.g. real gimbal) is not in sim.m.
+            if mujoco.mj_name2id(sim.m, mujoco.mjtObj.mjOBJ_JOINT, name) < 0:
+                continue
             self.data.qpos[self.model.jnt_qposadr[j]] = q[sim.jq(name)]
         rotation = (Rotation.from_rotvec([0.,0.,yaw]) *
                     Rotation.from_rotvec([pitch,0.,0.]) *

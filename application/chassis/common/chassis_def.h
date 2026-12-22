@@ -149,6 +149,7 @@ typedef struct
     uint8_t need_step;
     ChassisStepType_e step_type;
     uint8_t cross_bank[CHASSIS_LEG_NUM];
+    uint8_t cross_bank_grace;    /* 过坎动作结束后的短时姿态保护窗口 */
     uint8_t jump_allowed;
     uint8_t step_allowed;
     float ltr;                   /* 左右支持力比, 防翻用 */

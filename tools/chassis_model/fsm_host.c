@@ -11,6 +11,7 @@
 #include "fault_detect.h"
 #include "liftoff_knn.h"
 #include "step_detect.h"
+#include "cross_bank.h"
 
 float HostFsmRecoveryHandoverLength(void)
 {
@@ -36,6 +37,8 @@ typedef struct {
     uint8_t fault_detection;
     uint8_t auto_step;
     StepDetect_t step_detect;
+    CrossBank_t cross_bank;
+    uint8_t cross_bank_detect;
     float position_origin; /* Ideal-sensor origin follows the real Return reset. */
     float liftoff_conf;
     uint8_t liftoff_streak;
@@ -43,6 +46,7 @@ typedef struct {
     uint8_t slip_override;
     uint8_t body_support; /* non-wheel robot/body contact with world */
     uint16_t leg_target_mm; /* remote LS manual leg length target, 0=off */
+    float offset_angle; /* gimbal yaw relative chassis, rad; 0 = calibrated forward */
 } HostFsm;
 
 typedef struct {
@@ -270,6 +274,16 @@ void HostFsmSetAutoStep(HostFsm *p, int enabled)
 {
     p->auto_step = enabled ? 1U : 0U;
     StepDetect_Init(&p->step_detect);
+}
+
+void HostFsmSetCrossBankDetect(HostFsm *p, int enabled)
+{
+    p->cross_bank_detect = enabled ? 1U : 0U;
+}
+
+void HostFsmSetOffsetAngle(HostFsm *p, float angle)
+{
+    if (p != 0) p->offset_angle = isfinite(angle) ? angle : 0.0f;
 }
 
 void HostFsmSetLegTargetMm(HostFsm *p, int mm)
@@ -536,7 +550,7 @@ void HostFsmStep(HostFsm *p, float speed, float yaw_rate, int work_mode,
     /* Swap singleton work-mode state so independent host fixtures can coexist. */
     chassis_work_mode = p->work;
     chassis_work_mode.request = (ChassisWorkMode_e)work_mode;
-    WorkMode_Update(&p->ctx, 0.0f, yaw_rate, dt);
+    WorkMode_Update(&p->ctx, p->offset_angle, yaw_rate, dt);
     p->work = chassis_work_mode;
     if (p->fault_detection && (p->tick % 5U) == 0U)
         FaultDetect_Update(&p->fault,&p->ctx.state,&p->estimator.joints,
@@ -611,6 +625,17 @@ void HostFsmStep(HostFsm *p, float speed, float yaw_rate, int work_mode,
         StandupHandover_Observe(&p->handover, &p->observation,
             (0.5f * MODEL_M_BODY + MODEL_M_LEG_L + MODEL_M_WHEEL) * 9.81f, dt);
     host_update_slip(p, dt);
+    if (p->cross_bank_detect && (p->tick % 5U) == 0U)
+    {
+        uint8_t allowed = (enabled && !p->hard_stop && !p->fsm.estop &&
+                           p->fsm.mode_time > 0.10f &&
+                           fabsf(p->ctx.command.speed) > 0.05f) ? 1U : 0U;
+        CrossBank_Update(&p->cross_bank, &p->ctx.state,
+                         &p->estimator.joints, &p->estimator.odom,
+                         (uint8_t)p->ctx.mode, allowed, 0.005f,
+                         &p->detect);
+        p->ctx.detect = p->detect;
+    }
     float position_before_return = p->ctx.state.s;
     const uint8_t was_mature = p->ctx.mode == CHASSIS_MODE_MATURE;
     const uint8_t was_init = p->fsm.mature.phase == FSM_MATURE_INIT;

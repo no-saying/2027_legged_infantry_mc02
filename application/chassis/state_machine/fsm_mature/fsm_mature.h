@@ -69,6 +69,7 @@ typedef struct
     uint16_t handover_soft_cnt;
     float roll_integral;
     float roll_off; /* 限速后的横滚差动腿长偏置 (m), 防小陀螺/转向时突跳 */
+    float load_center_trim; /* 横向载荷居中慢配平 (m), 仅小陀螺, 限幅防腿长差过大 */
     uint16_t land_tick; /* 落地缓冲剩余拍数 (文档 13.7(3), 300 ms) */
     uint8_t is_landing; /* Flight/Jump 返回后的落地缓冲标志 */
 
@@ -87,6 +88,11 @@ typedef struct
      * 由 estimator->trust 映射, 下限 LQR_SLIP_TRACK_MIN_SCALE,
      * 仅在 Mature 双轮承重且滑移观测已热身时启用, 其余情况复位 1。 */
     float slip_track_gain;
+
+    /* 零速度指令下单向持续加速保护 (仅非小陀螺) */
+    float s_dot_prev;
+    float s_dot_accel_f;
+    float runaway_time;
 
     uint8_t output_valid; /* 本拍 virtual_input 已由 LQR 算好 */
 } FsmMature_t;

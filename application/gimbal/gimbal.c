@@ -187,7 +187,7 @@ static void change_spd_ford(Gimbal_t *g)
 }
 
 /* DM4310 反馈位置 rad → 单圈角度 0~360 deg (替代原 GM6020 的 ECD 单圈角,
- * 供 robot_cmd 的 CalcOffsetAngle 用; 对正零点 YAW_CHASSIS_ALIGN_RAD=1.9920rad). */
+ * 供 robot_cmd 的 CalcOffsetAngle 用; 对正零点 YAW_CHASSIS_ALIGN_RAD=-0.630rad). */
 static float gimbal_yaw_single_round_deg(const Gimbal_t *g)
 {
     if (g == NULL || g->yaw_motor == NULL)
@@ -497,13 +497,21 @@ static void gimbal_update_lqr_io(Gimbal_t *g)
     if (pitch_deg > PITCH_MAX_ANGLE) pitch_deg = PITCH_MAX_ANGLE;
     if (pitch_deg < PITCH_MIN_ANGLE) pitch_deg = PITCH_MIN_ANGLE;
     const float d2r = 0.017453292519943295f;
+    float yaw_vel_deg = isfinite(g->cmd_recv.yaw_vel) ? g->cmd_recv.yaw_vel : 0.0f;
+    float yaw_acc_deg = isfinite(g->cmd_recv.yaw_acc) ? g->cmd_recv.yaw_acc : 0.0f;
+    float pitch_vel_deg = isfinite(g->cmd_recv.pitch_vel) ? g->cmd_recv.pitch_vel : 0.0f;
+    float pitch_acc_deg = isfinite(g->cmd_recv.pitch_acc) ? g->cmd_recv.pitch_acc : 0.0f;
     g->ref.yaw.pos = yaw_deg * d2r;
-    g->ref.yaw.vel = 0.0f;
-    g->ref.yaw.acc = 0.0f;
+    g->ref.yaw.vel = yaw_vel_deg * d2r;
+    g->ref.yaw.acc = yaw_acc_deg * d2r;
     g->ref.pitch.pos = pitch_deg * d2r;
-    g->ref.pitch.vel = 0.0f;
-    g->ref.pitch.acc = 0.0f;
-    g->ref.source = REF_SOURCE_REMOTE;
+    g->ref.pitch.vel = pitch_vel_deg * d2r;
+    g->ref.pitch.acc = pitch_acc_deg * d2r;
+    g->ref.source = (fabsf(yaw_vel_deg) > 1.0e-4f ||
+                     fabsf(yaw_acc_deg) > 1.0e-4f ||
+                     fabsf(pitch_vel_deg) > 1.0e-4f ||
+                     fabsf(pitch_acc_deg) > 1.0e-4f)
+                        ? REF_SOURCE_AUTO_AIM : REF_SOURCE_REMOTE;
 }
 
 /* USB 辨识直接力矩: 两轴切 OPEN_LOOP, 原样发送 N·m.

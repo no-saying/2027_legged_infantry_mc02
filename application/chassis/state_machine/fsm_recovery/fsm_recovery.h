@@ -34,7 +34,7 @@ typedef enum
     FSM_RECOVERY_FALL_INIT,
     FSM_RECOVERY_FALL_TURN_OVER,
     FSM_RECOVERY_FALL_YAW_FRONT,
-    FSM_RECOVERY_FALL_SWING,       /* 保留历史录波编号 8，当前无执行路径 */
+    FSM_RECOVERY_FALL_SWING,       /* 摆腿到起立预备角 (后摆 80°, l_max) */
     FSM_RECOVERY_FALL_LQR_CAPTURE, /* 保留历史录波编号 9，当前无执行路径 */
     FSM_RECOVERY_FALL_RETURN,      /* 当拍执行交接复位，不插入额外等待 */
     FSM_RECOVERY_FALL_DRAW_BACK
@@ -74,10 +74,13 @@ typedef struct
 
     /* 倒地翻身状态 */
     float fall_swing[CHASSIS_LEG_NUM];  /* 翻身时共用同一相位；回摆时各自限速 */
+    float swing_target[CHASSIS_LEG_NUM];/* Swing 目标角(展开到越过车顶的连续分支) */
     float fall_swing_integ[CHASSIS_LEG_NUM]; /* DrawBack 摆角积分 (rad·s) */
     int8_t sweep_dir;                   /* 翻身扫掠方向 */
     float sweep_accum;                  /* 当前方向累计扫过的角度 (rad) */
     uint8_t draw_stage;                 /* DrawBack 0=摆到位 1=转pitch 2=收短腿 */
+    uint8_t swing_stuck[CHASSIS_LEG_NUM];  /* Swing 单腿卡死标志 (600ms) */
+    uint8_t swing_escape[CHASSIS_LEG_NUM]; /* Swing 脱困: 0正常 1BackToVertical 2ToFinal */
     float stuck_timer[CHASSIS_LEG_NUM]; /* 卡死计时 */
     float no_contact_timer;             /* 翻身时腿未接触地面的计时 */
     float phase_timer;

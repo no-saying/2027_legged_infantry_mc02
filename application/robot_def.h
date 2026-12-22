@@ -17,8 +17,8 @@
 
 /* 开发板类型定义,烧录时注意不要弄错对应功能;修改定义后需要重新编译,只能存在一个定义!
  * 双板架构: 底盘板 + 云台板 (不再支持单板 ONE_BOARD). */
-//#define CHASSIS_BOARD //底盘板
-#define GIMBAL_BOARD // 云台板
+#define CHASSIS_BOARD //底盘板
+//#define GIMBAL_BOARD // 云台板
 //ENABLE_ROLL_90_ROTATION
 #define VISION_USE_VCP // 使用虚拟串口发送视觉数据
 //#define VISION_USE_UART // 使用串口发送视觉数据
@@ -37,8 +37,9 @@
 // 云台参数
 /* 云台和底盘指向相同时的 yaw 电机反馈角 (DM4310 输出轴角度, rad).
  * yaw 电机符号约定: 顺时针为负, 逆时针为正.
- * 2026-12-20 实测对正位置: measure.position = -2.89278793 rad. */
-#define YAW_CHASSIS_ALIGN_RAD -2.89278793f
+ * 2026-12-22 重新对正: 当前机械朝前位置 DMMotorGetUnwrappedPosition = -2.889 rad
+ * (USB GID 遥测, 60 帧稳定读数). */
+#define YAW_CHASSIS_ALIGN_RAD -2.889f
 #define YAW_CHASSIS_ALIGN_ECD 6884 // 旧 GM6020 编码器对齐值 (保留兼容, 当前 DM4310 路径不用)
 #define YAW_ECD_GREATER_THAN_4096 1 // ALIGN_ECD值是否大于4096,是为1,否为0;用于计算云台偏转角度
 #define PITCH_HORIZON_ECD 3412      // 云台处于水平位置时编码器值,若对云台有机械改动需要修改
@@ -325,11 +326,16 @@ typedef struct
 
 // cmd发布的云台控制数据,由gimbal订阅
 typedef struct
-{ // 云台角度控制
+{ // 云台角度控制 (度制, deg/s, deg/s^2)
     float yaw;
     float pitch;
     float pitch_v;
     float chassis_rotate_wz;
+    /* 自瞄轨迹前馈 (度制): 来自 VisionToGimbal yaw_vel/yaw_acc/pitch_vel/pitch_acc */
+    float yaw_vel;
+    float yaw_acc;
+    float pitch_vel;
+    float pitch_acc;
 
     gimbal_mode_e gimbal_mode;
 } Gimbal_Ctrl_Cmd_s;

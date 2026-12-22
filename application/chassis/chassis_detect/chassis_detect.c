@@ -42,6 +42,15 @@ void ChassisDetect_Update(Chassis_t *c, uint32_t tick)
                           (uint8_t)c->ctx.mode, ddt, &c->detect);
     }
     JumpWindow_Update(&c->jump, 0.0f, c->ctx.state.s_dot, 0U, 0U, ddt, &c->detect);
-    CrossBank_Update(&c->bank, &c->ctx.state, &c->estimator.joints,
-                     &c->estimator.odom, (uint8_t)c->ctx.mode, 0U, ddt, &c->detect);
+    {
+        uint8_t bank_allowed = (chassis_balance_arm &&
+                                c->ctx.mode == CHASSIS_MODE_MATURE &&
+                                c->control_ready && c->estimator.valid &&
+                                c->fsm.mode_time > 0.10f &&
+                                fabsf(c->ctx.command.speed) > 0.05f &&
+                                !ChassisHardStopActive()) ? 1U : 0U;
+        CrossBank_Update(&c->bank, &c->ctx.state, &c->estimator.joints,
+                         &c->estimator.odom, (uint8_t)c->ctx.mode,
+                         bank_allowed, ddt, &c->detect);
+    }
 }

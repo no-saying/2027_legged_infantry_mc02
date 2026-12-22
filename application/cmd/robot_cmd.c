@@ -30,7 +30,11 @@
 #define RC_GIMBAL_YAW_RATE_MAX_DPS  120.0f  /* rocker_r_ yaw 最大角速度 deg/s */
 #define RC_GIMBAL_PITCH_RATE_MAX_DPS 60.0f  /* rocker_r1 pitch 最大角速度 deg/s */
 #define RC_GIMBAL_YAW_LEAD_LIMIT_DEG 90.0f  /* 目标相对当前 yaw 最大超前角 */
+#ifdef GIMBAL_BOARD
+#define RC_CMD_DT_S                 0.002f  /* RobotCMDTask 500 Hz (gimbal) */
+#else
 #define RC_CMD_DT_S                 0.005f  /* RobotCMDTask 200 Hz */
+#endif
 
 /* SBUS 开关阈值 (通道值约 -671/0/353/671) 与工作模式编码 */
 #define RC_SBUS_HIGH_671            500
@@ -41,7 +45,11 @@
 #define RC_SBUS_LEG_MIN_MM          120U /* LS 最小腿长: 高于 115mm 卡死线 */
 #define RC_SBUS_LEG_MAX_MM          300U /* 仿真 310mm+ 站立失稳, 300mm 稳定 */
 #define RC_SBUS_LEG_ZONE_HYST       12   /* LS 分区边界回差, 防开关噪声抖动 */
+#ifdef GIMBAL_BOARD
+#define RC_SBUS_PULSE_TICKS         50U  /* 500 Hz 下 100 ms 请求脉冲 */
+#else
 #define RC_SBUS_PULSE_TICKS         20U  /* 200 Hz 下 100 ms 请求脉冲 */
+#endif
 
 /* cmd应用包含的模块实例指针和交互信息存储*/
 #ifdef GIMBAL_BOARD // 对双板的兼容,条件编译
@@ -108,12 +116,47 @@ static uint8_t chassis_tx_seq;
 
 static RC_ctrl_t *rc_data;              // 遥控器数据,初始化时返回
 static Vision_Recv_s *vision_recv_data; // 视觉接收数据指针,初始化时返回
+
+/* 视觉目标有效性: 用独立 vision_valid 判断, 不把 yaw==0/pitch==0 当无目标
+ * (0° 是合法目标); 超时由 master_process 保留最后角度并清 vision_valid. */
+static uint8_t VisionTargetValid(void)
+{
+    return (vision_recv_data != 0 &&
+            vision_recv_data->vision_valid != 0U &&
+            vision_recv_data->aim_mode != 0U &&
+            vision_recv_data->yaw < 180.0f &&
+            vision_recv_data->yaw > -180.0f &&
+            vision_recv_data->pitch < PITCH_MAX_ANGLE &&
+            vision_recv_data->pitch > PITCH_MIN_ANGLE) ? 1U : 0U;
+}
+
+static uint8_t VisionFireValid(void)
+{
+    return (vision_recv_data != 0 &&
+            vision_recv_data->vision_valid != 0U &&
+            vision_recv_data->fire_valid != 0U &&
+            vision_recv_data->fire_tem == 1U) ? 1U : 0U;
+}
+
+static Gimbal_Ctrl_Cmd_s gimbal_cmd_send;      // 传递给云台的控制信息
+static float YawTargetNearCurrent(float target_deg);
+
+static void VisionApplyGimbalTarget(void)
+{
+    if (!VisionTargetValid())
+        return;
+    gimbal_cmd_send.yaw = YawTargetNearCurrent(vision_recv_data->yaw);
+    gimbal_cmd_send.pitch = vision_recv_data->pitch;
+    gimbal_cmd_send.yaw_vel = vision_recv_data->yaw_vel;
+    gimbal_cmd_send.yaw_acc = vision_recv_data->yaw_acc;
+    gimbal_cmd_send.pitch_vel = vision_recv_data->pitch_vel;
+    gimbal_cmd_send.pitch_acc = vision_recv_data->pitch_acc;
+}
 static Vision_Send_s vision_send_data;  // 视觉发送数据
 static Nav_Recv_s *nav_recv_data;
 
 static Publisher_t *gimbal_cmd_pub;            // 云台控制消息发布者
 static Subscriber_t *gimbal_feed_sub;          // 云台反馈信息订阅者
-static Gimbal_Ctrl_Cmd_s gimbal_cmd_send;      // 传递给云台的控制信息
 static Gimbal_Upload_Data_s gimbal_fetch_data; // 从云台获取的反馈信息
 
 static Publisher_t *shoot_cmd_pub;           // 发射控制消息发布者
@@ -498,16 +541,10 @@ static void RcSbusControl(void)
         uint8_t auto_aim = (sb < RC_SBUS_LOW_NEG671) ? 1U : 0U;
         /* 必须要求视觉数据非零且合法: 无视觉时 yaw=pitch=0 也会通过范围
          * 判断, 导致自瞄档(当前 SB=-671)永远锁死在 0°, 摇杆完全无反应。 */
-        uint8_t vision_ok =
-            ((vision_recv_data->yaw != 0.0f || vision_recv_data->pitch != 0.0f) &&
-             vision_recv_data->yaw < 180.0f &&
-             vision_recv_data->pitch < PITCH_MAX_ANGLE &&
-             vision_recv_data->yaw > -180.0f &&
-             vision_recv_data->pitch > PITCH_MIN_ANGLE) ? 1U : 0U;
+        uint8_t vision_ok = VisionTargetValid();
         if (auto_aim && vision_ok)
         {
-            gimbal_cmd_send.yaw = YawTargetNearCurrent(vision_recv_data->yaw);
-            gimbal_cmd_send.pitch = vision_recv_data->pitch;
+            VisionApplyGimbalTarget();
             rnm = -vision_recv_data->pitch;
         }
         else
@@ -554,7 +591,7 @@ static void RemoteControlSet()
         nav_recv_data->wz = 0;
         gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
     }else
-    if (switch_is_mid(rc_data[TEMP].rc.switch_left)  && (vision_recv_data->yaw || vision_recv_data->pitch)) // 左侧开关状态[中],导航模式 && (vision_recv_data->yaw || vision_recv_data->pitch)
+    if (switch_is_mid(rc_data[TEMP].rc.switch_left)  && VisionTargetValid()) // 左侧开关状态[中],导航模式 && (vision_recv_data->yaw || vision_recv_data->pitch)
     {
         //  待添加,视觉会发来和目标的误差,同样将其转化为total angle的增量进行控制
         // ...
@@ -564,9 +601,7 @@ static void RemoteControlSet()
            vision_recv_data->pitch > PITCH_MIN_ANGLE) // 异常数据判断
         {
              // chassis_cmd_send.yaw = aligned_total_yaw + vision_recv_data->yaw;gimbal_fetch_data.gimbal_imu_data.YawTotalAngle
-            gimbal_cmd_send.yaw = YawTargetNearCurrent(vision_recv_data->yaw);
-             //gimbal_cmd_send.pitch = aligned_total_pitch + vision_recv_data->pitch;-gimbal_fetch_data.gimbal_imu_data.Pitch  +
-             gimbal_cmd_send.pitch = ( vision_recv_data->pitch);
+            VisionApplyGimbalTarget();
              rnm = -vision_recv_data->pitch;
         }
 
@@ -584,7 +619,7 @@ static void RemoteControlSet()
     // 云台参数,确定云台控制数据
 
     // 左侧开关状态为[下],或视觉未识别到目标,纯遥控器拨杆控制
-    if (switch_is_down(rc_data[TEMP].rc.switch_left) || !vision_recv_data->yaw || !vision_recv_data->pitch)
+    if (switch_is_down(rc_data[TEMP].rc.switch_left) || !VisionTargetValid())
     { // 右摇杆 -> yaw/pitch 转动速度 (200 Hz 积分到目标角)
         RcApplyGimbalStickRates(RC_CMD_DT_S);
     }
@@ -603,7 +638,7 @@ static void RemoteControlSet()
         vision_flag=1;
         gimbal_flag=1;
     }
-    if (vision_flag == 1  && (vision_recv_data->yaw || vision_recv_data->pitch)) // 左侧开关状态[中],导航模式 && (vision_recv_data->yaw || vision_recv_data->pitch)
+    if (vision_flag == 1  && VisionTargetValid()) // 左侧开关状态[中],导航模式 && (vision_recv_data->yaw || vision_recv_data->pitch)
     {
         //  待添加,视觉会发来和目标的误差,同样将其转化为total angle的增量进行控制
         // ...
@@ -613,9 +648,7 @@ static void RemoteControlSet()
            vision_recv_data->pitch > PITCH_MIN_ANGLE) // 异常数据判断
         {
              // chassis_cmd_send.yaw = aligned_total_yaw + vision_recv_data->yaw;gimbal_fetch_data.gimbal_imu_data.YawTotalAngle
-             gimbal_cmd_send.yaw = YawTargetNearCurrent(vision_recv_data->yaw);
-             //gimbal_cmd_send.pitch = aligned_total_pitch + vision_recv_data->pitch;-gimbal_fetch_data.gimbal_imu_data.Pitch  +
-             gimbal_cmd_send.pitch = ( vision_recv_data->pitch);
+             VisionApplyGimbalTarget();
              rnm = -vision_recv_data->pitch;
         }
     }
@@ -623,7 +656,7 @@ static void RemoteControlSet()
     { // 按照摇杆的输出大小进行角度增量,增益系数需调整
         gimbal_flag=0;
     }
-    if (gimbal_flag==0 || !vision_recv_data->yaw || !vision_recv_data->pitch)
+    if (gimbal_flag==0 || !VisionTargetValid())
     { // 右摇杆 -> yaw/pitch 转动速度
         RcApplyGimbalStickRates(RC_CMD_DT_S);
     }
@@ -662,7 +695,7 @@ static void RemoteControlSet()
     else
         shoot_cmd_send.friction_mode = FRICTION_OFF;
     // 拨弹控制,遥控器固定为一种拨弹模式,可自行选择
-    if ((rc_data[TEMP].rc.dial < -500||vision_recv_data->fire_tem==1)&&shoot_cmd_send.friction_mode==FRICTION_ON)
+    if ((rc_data[TEMP].rc.dial < -500||VisionFireValid())&&shoot_cmd_send.friction_mode==FRICTION_ON)
         shoot_cmd_send.load_mode = LOAD_3_BULLET;
     else
         shoot_cmd_send.load_mode = LOAD_STOP;
@@ -695,7 +728,7 @@ static void RemoteControlSet()
     else
         shoot_cmd_send.friction_mode = FRICTION_OFF;
     // 拨弹控制,遥控器固定为一种拨弹模式,可自行选择
-    if ((rc_data[TEMP].rc.dial < -100||vision_recv_data->fire_tem==1)&&shoot_cmd_send.friction_mode==FRICTION_ON)
+    if ((rc_data[TEMP].rc.dial < -100||VisionFireValid())&&shoot_cmd_send.friction_mode==FRICTION_ON)
         shoot_cmd_send.load_mode = LOAD_3_BULLET;
     else
         shoot_cmd_send.load_mode = LOAD_STOP;
@@ -802,20 +835,15 @@ static void MouseKeySet()
     switch (rc_data[TEMP].mouse.press_r) // 右键设置自瞄
     {
         case 1:
-            if(vision_recv_data->yaw < 180 &&
-            vision_recv_data->pitch < PITCH_MAX_ANGLE && 
-            vision_recv_data->yaw > -180 && 
-            vision_recv_data->pitch > PITCH_MIN_ANGLE) // 异常数据判断
+            if (VisionTargetValid()) // 视觉目标新鲜且合法
             {
                 // chassis_cmd_send.yaw = aligned_total_yaw + vision_recv_data->yaw;gimbal_fetch_data.gimbal_imu_data.YawTotalAngle
-                gimbal_cmd_send.yaw = YawTargetNearCurrent(vision_recv_data->yaw);
-                //gimbal_cmd_send.pitch = aligned_total_pitch + vision_recv_data->pitch;-gimbal_fetch_data.gimbal_imu_data.Pitch  +
-                gimbal_cmd_send.pitch = ( vision_recv_data->pitch);
+                VisionApplyGimbalTarget();
                 rnm = -vision_recv_data->pitch;
             }
             if(reverse_flag==0)
             {
-                if (vision_recv_data->fire_tem==1&&shoot_cmd_send.friction_mode==FRICTION_ON)
+                if (VisionFireValid()&&shoot_cmd_send.friction_mode==FRICTION_ON)
                     shoot_cmd_send.load_mode = LOAD_3_BULLET;
                 else
                     shoot_cmd_send.load_mode = LOAD_STOP;
@@ -1008,6 +1036,11 @@ uint8_t rc_flag=0;
 /* 机器人核心控制任务,200Hz频率运行(必须高于视觉发送频率) */
 void RobotCMDTask()
 {
+    /* 每拍先清自瞄速度/加速度前馈; 只有视觉目标有效时下面才重新填入 */
+    gimbal_cmd_send.yaw_vel = 0.0f;
+    gimbal_cmd_send.yaw_acc = 0.0f;
+    gimbal_cmd_send.pitch_vel = 0.0f;
+    gimbal_cmd_send.pitch_acc = 0.0f;
     // 从其他应用获取回传数据
 #ifdef GIMBAL_BOARD
     /* 底盘反馈 (0x311/0x315/0x316)。任一路有更新即刷新看门狗; 超时 200ms
@@ -1049,20 +1082,6 @@ void RobotCMDTask()
 #ifdef SBUS
         RcSbusResetState();
 #endif
-#if defined(GIMBAL_BOARD) && GIMBAL_DEBUG_ENABLE
-        /* 调试辨识通道: USB 有有效目标时仅放行云台, 底盘/发射仍保持停止;
-         * 直接力矩 (GT) 由 GimbalTask 的 GimbalDebug 通道独立覆盖. */
-        if (!vision_recv_data->estop)
-        {
-            float usb_yaw_deg, usb_pitch_deg;
-            if (VisionUsbGimbalTargetActive(&usb_yaw_deg, &usb_pitch_deg))
-            {
-                gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
-                gimbal_cmd_send.yaw = YawTargetNearCurrent(usb_yaw_deg);
-                gimbal_cmd_send.pitch = usb_pitch_deg;
-            }
-        }
-#endif
     }
     else
     {
@@ -1091,20 +1110,24 @@ void RobotCMDTask()
     #endif // DEBUG
     }
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
-#ifdef GIMBAL_BOARD
-    /* 云台板急停/遥控离线提示音: 上电即 STOP 或 READY->STOP 都播放
-     * 《春日影》; 保持 STOP 期间只触发一次, 恢复 READY 后重新布防. */
+#if defined(GIMBAL_BOARD) && GIMBAL_DEBUG_ENABLE
+    /* 调试辨识通道: USB 有有效目标时仅放行云台, 底盘/发射仍保持停止.
+     * 必须放在 EmergencyHandler 之后, 否则遥控离线时会被 CmdApplyZeroForce
+     * 覆盖回 ZERO_FORCE (旧位置导致文本 yaw,pitch 目标完全不动). */
+    if (!vision_recv_data->estop)
     {
-        static uint8_t estop_music_latched;
-        if (robot_state == ROBOT_READY)
+        float usb_yaw_deg, usb_pitch_deg;
+        if (VisionUsbGimbalTargetActive(&usb_yaw_deg, &usb_pitch_deg))
         {
-            estop_music_latched = 0U;
-        }
-        else if (robot_state == ROBOT_STOP && !estop_music_latched)
-        {
-            estop_music_latched = 1U;
-            if (!Buzzer_IsMusicPlaying())
-                Buzzer_PlayDefaultMusic();
+            float yv, ya, pv, pa;
+            VisionUsbGimbalTargetFeedforward(&yv, &ya, &pv, &pa);
+            gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+            gimbal_cmd_send.yaw = YawTargetNearCurrent(usb_yaw_deg);
+            gimbal_cmd_send.pitch = usb_pitch_deg;
+            gimbal_cmd_send.yaw_vel = yv;
+            gimbal_cmd_send.yaw_acc = ya;
+            gimbal_cmd_send.pitch_vel = pv;
+            gimbal_cmd_send.pitch_acc = pa;
         }
     }
 #endif

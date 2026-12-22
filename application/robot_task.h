@@ -151,6 +151,19 @@ __attribute__((noreturn)) void StartROBOTTASK(void const *argument)
 {
     static float robot_dt;
     static float robot_start;
+#ifdef GIMBAL_BOARD
+    LOGINFO("[freeRTOS] ROBOT core Task Start (500Hz gimbal)");
+    TickType_t last_wake = xTaskGetTickCount();
+    for (;;)
+    {
+        robot_start = DWT_GetTimeline_ms();
+        RobotTask();
+        robot_dt = DWT_GetTimeline_ms() - robot_start;
+        if (robot_dt > 2)
+            TaskDelayLog("ROBOT");
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(2));
+    }
+#else
     LOGINFO("[freeRTOS] ROBOT core Task Start");
     // 200Hz-500Hz,若有额外的控制任务如平衡步兵可能需要提升至1kHz
     for (;;)
@@ -162,6 +175,7 @@ __attribute__((noreturn)) void StartROBOTTASK(void const *argument)
             TaskDelayLog("ROBOT");
         osDelay(5);
     }
+#endif
 }
 
 __attribute__((noreturn)) void StartUITASK(void const *argument)

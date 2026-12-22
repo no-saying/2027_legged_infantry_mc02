@@ -174,6 +174,18 @@ void ComObserver_Update(ComObserver_t *o, const ChassisState_t *state,
         n_tot > 2.2f * COM_M_NOM * COM_G)
         data_ok = 0U;
 
+    /* 在线 CoM 辨识假设准静态力平衡; 行走/加减速/小陀螺自转时惯性力
+     * 会被误当成 CoM 偏置, 学出一个持续倾斜的 pitch_trim 反过来造成
+     * 零指令加速。只在准静止时更新, 动态时冻结保持上次静态结果。 */
+    if (data_ok &&
+        (fabsf(state->s_dot) > 0.20f || fabsf(state->theta_b_dot) > 0.50f ||
+         fabsf(imu->gyro[2]) > 0.50f))
+    {
+        o->valid = 0U;
+        o->confidence += dt / (COM_CONF_TAU_S + dt) * (0.0f - o->confidence);
+        o->valid_ticks = 0U;
+        return;
+    }
     if (!data_ok)
     {
         o->valid = 0U;

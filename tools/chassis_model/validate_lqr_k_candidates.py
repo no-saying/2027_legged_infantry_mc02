@@ -372,8 +372,8 @@ def main():
                      for path in source_paths}
     if args.duration < 1. or not np.isfinite(args.duration):
         parser.error('--duration must be finite and at least 1 s')
-    if not .176 <= args.length <= .289:
-        parser.error('--length must be within the current scheduling interval')
+    if not .1 <= args.length <= .3:
+        parser.error('--length must be within the exported scheduling grid')
     if any(name.startswith('handover_') for name in args.scenarios) and not args.task:
         parser.error('handover entry scenarios require --task')
     if args.handover_torque_duration is not None and not .001 <= args.handover_torque_duration <= .300:

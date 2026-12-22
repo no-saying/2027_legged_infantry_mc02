@@ -283,7 +283,7 @@ class FsmTests(unittest.TestCase):
             self.assertEqual(r.recovery_phase, 11)
             self.assertEqual(list(r.output[:2]), [0., 0.])
 
-    def test_ground_handover_restores_full_speed_error_after_half_second(self):
+    def test_ground_handover_restores_full_speed_error_after_handover_ramp(self):
         fsm = FirmwareFsm('mature', fall_seq=True)
         fsm.observe(state(), Q)
         fsm.step()  # Mature Init clears Recovery motion history.
@@ -292,8 +292,8 @@ class FsmTests(unittest.TestCase):
         fsm.step()
         k,err,ud,u = (ct.c_float*40)(),(ct.c_float*10)(),(ct.c_float*4)(),(ct.c_float*4)()
         fsm.lib.HostFsmBalanceDebug(fsm.pointer,k,err,ud,u)
-        self.assertAlmostEqual(abs(err[1]), .6, places=6)
-        for _ in range(501):
+        self.assertAlmostEqual(abs(err[1]), .8, places=6)
+        for _ in range(301):
             fsm.step()
         fsm.lib.HostFsmBalanceDebug(fsm.pointer,k,err,ud,u)
         self.assertAlmostEqual(abs(err[1]), 1., places=6)

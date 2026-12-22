@@ -11,6 +11,7 @@
 typedef struct
 {
     float timer;
+    uint8_t moving;      /* 曾经正常跑到指令速度, 才允许判撞停 */
     uint8_t initialized;
 } StepDetect_t;
 

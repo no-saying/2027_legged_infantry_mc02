@@ -57,6 +57,11 @@ typedef struct
     float speed_cmd;
     float start_s;
     float hold_len;  /* 触发时锁存的当前腿长 */
+    float stall_t;   /* Advance 撞停确认累计 */
+    float hook_s;    /* Hook2 起始位置, 用轮子转动+车体前进判断是否上顶 */
+    float climb_t;   /* Hook2 车体确实前进的连续时间 */
+    float ready_t;   /* Settle 返回条件连续满足时间 */
+    uint8_t climbed; /* 轮子转且车体前移, 已蹭上台阶顶 */
     uint8_t output_valid;
 } FsmStep_t;
 
@@ -66,10 +71,10 @@ typedef struct
 #define FSM_STEP_ADVANCE_V     0.250f
 #define FSM_STEP_MOTION1_SWING 0.400f
 #define FSM_STEP_HOOK1_LEN     0.100f
-#define FSM_STEP_HOOK1_SWING   0.500f
-#define FSM_STEP_HOOK2_LEN     0.170f
-#define FSM_STEP_HOOK2_SWING  -0.400f
-#define FSM_STEP_HOOK2_WHEEL   2.0f
+#define FSM_STEP_HOOK1_SWING   0.0f
+#define FSM_STEP_HOOK2_LEN     0.11f
+#define FSM_STEP_HOOK2_SWING  0.0f
+#define FSM_STEP_HOOK2_WHEEL   0.8f
 #define FSM_STEP_SETTLE_LEN    0.125f
 #define FSM_STEP_SWING_RATE    3.00f
 #define FSM_STEP_LEN_RATE      1.20f
@@ -78,11 +83,11 @@ typedef struct
 #define FSM_STEP_BACKOFF_T     0.700f
 #define FSM_STEP_SETTLEPRE_T   0.300f
 #define FSM_STEP_LIFT_T        0.900f
-#define FSM_STEP_ADVANCE_T     1.550f
+#define FSM_STEP_ADVANCE_T     3.500f
 #define FSM_STEP_MOTION1_T     0.500f
 #define FSM_STEP_HOOK1_T       0.500f
-#define FSM_STEP_HOOK2_T       0.300f
-#define FSM_STEP_SETTLE_T      0.600f
+#define FSM_STEP_HOOK2_T       0.450f
+#define FSM_STEP_SETTLE_T      0.250f
 #define FSM_STEP_BACKOFF_V    -0.20f
 #define FSM_STEP_BACKOFF_PITCH -0.30f
 

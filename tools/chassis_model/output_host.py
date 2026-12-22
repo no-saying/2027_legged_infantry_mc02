@@ -68,7 +68,7 @@ void DMMotorEnable(DMMotorInstance *m);
     mature = (chassis / 'state_machine/fsm_mature/fsm_mature.c').read_text()
     # 2026-12-10: 控制参数宏已移到 common/chassis_def.h.
     params = (chassis / 'common/chassis_def.h').read_text()
-    support_start = '        float ff = STANDUP_GRAVITY_FF_SCALE;'
+    support_start = '    leg_ctrl->gravity_scale = STANDUP_GRAVITY_FF_SCALE;'
     support_end = '    if ((tick % 2U) == 0U)'
     if mature.count(support_start) != 1:
         raise ValueError('task leg support marker changed; review the host adapter')
@@ -78,8 +78,6 @@ void DMMotorEnable(DMMotorInstance *m);
     support = support.replace('leg_ctrl->', 'p->')
     support = support.replace('estimator->joints.leg', 'j.leg')
     support = support.replace('ctx->ref.leg_len', 'ref')
-    # The source's opening scope precedes support_start.
-    support = '{\n' + support
     adapter.write_text(r'''
 #include "output_map.h"
 #include "leg_kinematics.h"

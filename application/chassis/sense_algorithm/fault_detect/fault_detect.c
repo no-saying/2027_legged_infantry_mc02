@@ -77,6 +77,15 @@ void FaultDetect_Update(FaultDetect_t *fd, const ChassisState_t *state,
         detect->fault = FAULT_ALL_STABLE;
         return;
     }
+    /* 过坎主动收腿期间允许大摆角和短暂失支撑, 由过坎逻辑处理. */
+    if ((mode == CHASSIS_MODE_MATURE || mode == CHASSIS_MODE_FLIGHT) &&
+        (detect->cross_bank[0] || detect->cross_bank[1] ||
+         detect->cross_bank_grace))
+    {
+        FaultDetect_Reset(fd);
+        detect->fault = FAULT_ALL_STABLE;
+        return;
+    }
 #if CHASSIS_RECOVERY_FALL_SEQ
     if (mode == CHASSIS_MODE_DEAD || mode == CHASSIS_MODE_RESURRECTION)
     {
@@ -86,19 +95,24 @@ void FaultDetect_Update(FaultDetect_t *fd, const ChassisState_t *state,
     }
 #endif
 
-    /* 飞行/跳跃使用一套更宽的阈值: 空中无支撑、姿态变化大 */
-    flight = (mode == CHASSIS_MODE_FLIGHT || mode == CHASSIS_MODE_JUMP) ? 1U : 0U;
+    /* 飞行/跳跃/上台阶使用一套更宽的阈值: 空中无支撑或动作本身需要
+     * 大摆角/收腿/腾空, 不能按站立工况 45° 摆角立即判死。 */
+    flight = (mode == CHASSIS_MODE_FLIGHT || mode == CHASSIS_MODE_JUMP ||
+              mode == CHASSIS_MODE_STEP) ? 1U : 0U;
 
     /* 立即致命项必须在 FAULT_FALLEN 之前判断: 摆角 >45°、劈叉过大、
      * 俯仰角速度过大要直接进 DEAD 断输出。之前先返回 FAULT_FALLEN 会
      * 自动进入 RECOVERY, 劈叉倒地后仍然继续驱动轮腿出力。
-     * 2026-12-08: 摆角阈值 35°→45°, 与 swing_recover 40° 留 5° 余量。 */
-    if (!isfinite(state->s) || !isfinite(state->s_dot) ||
-        !isfinite(state->phi) || !isfinite(state->theta_b) ||
-        fabsf(state->theta_l[0]) > 45.0f * DEG2RAD ||
-        fabsf(state->theta_l[1]) > 45.0f * DEG2RAD ||
-        fabsf(state->theta_b_dot) > 4.0f * 3.14159265f)
-        dead = 1;
+     * 2026-12-23: 摆角阈值放宽到 45° (STEP 80°), 给交接/LQR 初期留余量。 */
+    {
+        float swing_dead = (mode == CHASSIS_MODE_STEP) ? 80.0f : 45.0f;
+        if (!isfinite(state->s) || !isfinite(state->s_dot) ||
+            !isfinite(state->phi) || !isfinite(state->theta_b) ||
+            fabsf(state->theta_l[0]) > swing_dead * DEG2RAD ||
+            fabsf(state->theta_l[1]) > swing_dead * DEG2RAD ||
+            fabsf(state->theta_b_dot) > 4.0f * 3.14159265f)
+            dead = 1;
+    }
     /* 平衡阶段左右腿摆角差 >60° 视为劈叉, 立即 DEAD,
      * 不等到 a1 计数 0.3 s。 */
     if (mode == CHASSIS_MODE_MATURE &&
@@ -111,8 +125,8 @@ void FaultDetect_Update(FaultDetect_t *fd, const ChassisState_t *state,
         fabsf(state->theta_b_dot) < 6.0f && fabsf(imu->gyro[0]) < 6.0f &&
         fabsf(state->s_dot) < 2.0f &&
         (fabsf(state->theta_b) > 0.65f || fabsf(imu->roll) > 0.65f ||
-         fabsf(state->theta_l[0]) > 0.6981317f ||
-         fabsf(state->theta_l[1]) > 0.6981317f))
+         fabsf(state->theta_l[0]) > 0.85f ||
+         fabsf(state->theta_l[1]) > 0.85f))
     {
         detect->fault = FAULT_FALLEN;
         return;

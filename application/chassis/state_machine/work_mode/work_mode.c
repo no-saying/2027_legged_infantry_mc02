@@ -67,23 +67,15 @@ void WorkMode_Update(ChassisCtx_t *ctx, float offset_angle, float wz_cmd, float 
     switch (w->mode)
     {
     case CHASSIS_WORK_FOLLOW:
-        /* 底盘跟随云台: 相对角 offset_angle 收到最近的中立位 (0/±π)。
-         * 实测安装符号下, 允许的底盘航向修正为 target - offset_angle;
-         * 若取反会形成正反馈, 把底盘一路转到 ±π 掉头对齐。
+        /* 底盘跟随云台: 目标始终是云台朝前的标定角度 (相对角 0°).
+         * 不能把 ±180° 也当成目标: 云台头初始朝后时 offset_angle≈±π,
+         * 旧逻辑会选 target=±π 让底盘保持在反向 180° 不动/转到反向,
+         * 表现为跟随方向正好差 180°; 头朝前(offset≈0)时才会正常.
+         * 公式: offset_angle = 云台相对底盘的 yaw (逆时针为正), 底盘逆时针
+         * 转 delta 会让相对角减少 delta, 所以消除 offset 需底盘转 offset.
          * 另加比例偏航角速度前馈加快跟随, 限幅防止与防翻/转向预算冲突。 */
         {
-            float target = 0.0f;
-            float delta_chassis;
-            if (offset_angle > 1.57079633f)
-                target = 3.14159265f;
-            else if (offset_angle < -1.57079633f)
-                target = -3.14159265f;
-            /* offset_angle = 云台相对底盘的 yaw (逆时针为正). 底盘逆时针
-             * 转 delta 会让相对角减少 delta, 所以要消除 offset 到 target
-             * 需底盘转 offset - target. 之前写反成 target - offset 会在
-             * 90° 阈值附近反向推, 表现为跟随卡在差 90°. */
-            delta_chassis = offset_angle - target;
-            delta_chassis = wrap_pi(delta_chassis);
+            float delta_chassis = wrap_pi(offset_angle);
             w->yaw_ref = wrap_pi(ctx->state.phi + delta_chassis);
             ctx->ref.yaw_rate_ref = delta_chassis * WORK_FOLLOW_RATE_GAIN;
             if (ctx->ref.yaw_rate_ref > WORK_FOLLOW_RATE_MAX)

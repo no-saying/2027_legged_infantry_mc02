@@ -85,6 +85,7 @@ typedef struct
  */
 attitude_t *INS_Init(void);
 const float *INS_GetQuaternion(void);
+const float *INS_GetGyro(void);
 
 /**
  * @brief 此函数放入实时系统中,以1kHz频率运行

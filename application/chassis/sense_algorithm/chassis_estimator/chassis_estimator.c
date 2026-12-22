@@ -67,7 +67,8 @@ void ChassisEstimator_RecoveryReturn(ChassisEstimator_t *est, ChassisCtx_t *ctx)
 }
 
 int ChassisEstimator_Update(ChassisEstimator_t *est, const SensorRaw_t *raw,
-                            uint8_t airborne, uint8_t rotary, float dt, ChassisState_t *state)
+                            uint8_t airborne, uint8_t rotary, uint8_t gyro_mode,
+                            float dt, ChassisState_t *state)
 {
     float trust;
     float v;
@@ -107,16 +108,48 @@ int ChassisEstimator_Update(ChassisEstimator_t *est, const SensorRaw_t *raw,
     /* 3. 支持力 (世界系腿角需要车体俯仰: 模型 theta_b = -IMU pitch) */
     SupportForce_Update(&est->joints, -raw->imu.pitch, &est->support);
 
-    /* 4. 滑移信任 */
-    SlipObserver_Step(&est->slip, est->odom.left, est->odom.right,
-                      est->odom.ax, est->odom.ay, raw->imu.yaw,
-                      est->odom.lateral, est->odom.valid, dt);
-    trust = SlipObserver_Trust(&est->slip);
-    est->trust = trust;
-
-    /* 5. 速度 KF */
-    v = SpeedKF_Step(&est->kf, est->odom.ax, est->odom.forward, trust,
-                     airborne, dt);
+    /* 4. 滑移信任与逐轮轮速补偿 */
+    if (gyro_mode)
+    {
+        /* 小陀螺原地自转时左右轮天然反向, 旋转加减速会被
+         * SlipObserver 的轮速变化率/加速度判据误判为打滑; 一旦信任度
+         * 被压低, SpeedKF 会丢掉轮速观测并漂出一个假平移速度, LQR
+         * 再给轮子加平移修正, 表现就是自转发飘/偏心。小陀螺强制
+         * 信任轮速, 只做左右轮平均作为平移速度观测。 */
+        SlipObserver_Reset(&est->slip);
+        trust = 1.0f;
+        est->trust = trust;
+        {
+            float wheel_obs = 0.5f * (est->odom.left + est->odom.right);
+            float obs_trust = est->odom.valid ? 1.0f : 0.0f;
+            if (!est->odom.valid)
+                wheel_obs = 0.0f;
+            v = SpeedKF_Step(&est->kf, est->odom.ax, wheel_obs, obs_trust,
+                             airborne, dt);
+        }
+    }
+    else
+    {
+        (void)SlipObserver_Step(&est->slip, est->odom.left, est->odom.right,
+                                est->odom.ax, est->odom.ay, raw->imu.yaw,
+                                est->odom.lateral, est->odom.valid, dt);
+        trust = SlipObserver_Trust(&est->slip);
+        est->trust = trust;
+        {
+            float obs_trust = 0.0f;
+            float wheel_obs = SlipObserver_CompensatedWheelSpeed(
+                &est->slip, est->odom.left, est->odom.right, &obs_trust);
+            if (!est->odom.valid)
+            {
+                obs_trust = 0.0f;
+                wheel_obs = 0.0f;
+            }
+            /* 单轮打滑: 用健康轮的换算速度作为观测, 不再把左右轮简单平均;
+             * 双轮都判打滑时 obs_trust=0, SpeedKF 退化为 IMU 加速度预测。 */
+            v = SpeedKF_Step(&est->kf, est->odom.ax, wheel_obs, obs_trust,
+                             airborne, dt);
+        }
+    }
 
     /* 静止锚定: 两轮长时间不转 <=> 地面速度必为 0。没有这一步, 加速度计零偏
      * 会积分出几 m/s 的假速度, 进而触发异常检测 DANGEROUS 卡在 DEAD。 */

@@ -15,6 +15,13 @@
 
 #define LEG_F_MIN (-400.0f)
 #define LEG_F_MAX (650.0f)
+/* 平滑库仑摩擦前馈: 小误差时腿长 PID 只有 1~3N, 顶不过关节静摩擦,
+ * 靠积分慢慢涨会先无响应再一下过冲. 这里在死区外按误差平滑注入
+ * 伸/收两个方向的破静摩擦前馈, 到 2.5mm 满幅, 配合输出饱和回算积分. */
+#define LEG_FRIC_FF_EXT_N   0.0f /* 稳定分支无此摩擦前馈; 关闭防 LQR 腿振荡 */
+#define LEG_FRIC_FF_RET_N   0.0f
+#define LEG_FRIC_FF_RAMP_M  0.0025f /* m, 从死区到满前馈的误差区间 */
+#define LEG_INTEGRAL_LIMIT_N 80.0f /* N, 位置积分上限 (原 150N 容易冲过头) */
 #define LEG_EXT_RATE_CAP 0.15f   /* m/s, 连续限速起点 */
 #define LEG_EXT_RATE_KD 120.0f   /* N/(m/s), 超速率的连续附加阻尼 (原 2000 在悬空摆动时会激发 30Hz 极限环) */
 /* 重力前馈缩放: 理想支撑力是 W/cosθ (随摆角变化), 实测略偏大,
@@ -71,7 +78,7 @@ void LegLengthCtrl_Init(LegLengthCtrl_t *ll)
         .Kd = 0.0f,
         .MaxOut = LEG_F_MAX,
         .MaxOut_ = LEG_F_MIN,
-        .IntegralLimit = 150.0f,
+        .IntegralLimit = LEG_INTEGRAL_LIMIT_N,
         .DeadBand = 0.0005f,
         .Improve = PID_Integral_Limit | PID_Trapezoid_Intergral,
     };
@@ -267,10 +274,42 @@ float LegLengthCtrl_Update(LegLengthCtrl_t *ll, int side,
             float over_rate = ll->len_rate_f[side] - LEG_EXT_RATE_CAP;
             float rate_brake = (over_rate > 0.0f) ? LEG_EXT_RATE_KD * over_rate : 0.0f;
             if (rate_brake > 80.0f) rate_brake = 80.0f;
-            force = clampf(pid_out + ll->gravity_scale * gravity_ff - spring_ff
-                           + ll->breakaway + assist
-                           - ll->damp * ll->len_rate_f[side] - rate_brake,
-                           LEG_F_MIN, LEG_F_MAX);
+            /* 双向平滑摩擦前馈: 伸腿和收腿都要有, 不在小误差时干等积分. */
+            float fric_ff = 0.0f;
+            {
+                float e_pos = length_ref - leg->length;
+                if (isfinite(e_pos))
+                {
+                    float ae = fabsf(e_pos);
+                    float db = ll->pid[side].DeadBand;
+                    if (ae > db)
+                    {
+                        float w = (ae - db) / LEG_FRIC_FF_RAMP_M;
+                        if (w > 1.0f) w = 1.0f;
+                        w = w * w * (3.0f - 2.0f * w);
+                        fric_ff = (e_pos > 0.0f ? LEG_FRIC_FF_EXT_N : -LEG_FRIC_FF_RET_N) * w;
+                    }
+                }
+            }
+            {
+                float raw = pid_out + ll->gravity_scale * gravity_ff - spring_ff
+                            + ll->breakaway + assist + fric_ff
+                            - ll->damp * ll->len_rate_f[side] - rate_brake;
+                force = clampf(raw, LEG_F_MIN, LEG_F_MAX);
+                /* 输出饱和回算积分 (anti-windup): 饱和时不再让 Iout 继续积. */
+                if (raw > LEG_F_MAX && pid_out > 0.0f)
+                {
+                    ll->pid[side].Iout -= (raw - LEG_F_MAX);
+                    if (ll->pid[side].Iout < -LEG_INTEGRAL_LIMIT_N)
+                        ll->pid[side].Iout = -LEG_INTEGRAL_LIMIT_N;
+                }
+                else if (raw < LEG_F_MIN && pid_out < 0.0f)
+                {
+                    ll->pid[side].Iout += (LEG_F_MIN - raw);
+                    if (ll->pid[side].Iout > LEG_INTEGRAL_LIMIT_N)
+                        ll->pid[side].Iout = LEG_INTEGRAL_LIMIT_N;
+                }
+            }
         }
         ll->dbg_pid[side] = pid_out;
         ll->dbg_ff[side] = ll->gravity_scale * gravity_ff;

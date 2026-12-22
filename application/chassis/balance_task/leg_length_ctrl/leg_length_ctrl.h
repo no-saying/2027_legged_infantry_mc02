@@ -13,6 +13,7 @@ typedef struct
 {
     PIDInstance pid[CHASSIS_LEG_NUM];
     float force[CHASSIS_LEG_NUM];
+    uint8_t swing_only[CHASSIS_LEG_NUM]; /* 1=Recovery 摆角优先段: 关闭腿长力/解耦/气弹簧, 关节力矩全给摆角 */
     float output_scale; /* 输出力平滑缩放 (DrawBack 起始软启动), 默认 1 */
     float gravity_scale;      /* 重力前馈开关 + PID 负载刚度缩放 */
     float gravity_ff_scale;   /* 单独缩放重力前馈 (不改变 PID 负载刚度) */ /* 1=正常落地支撑; 0=架空测试(无体重压在腿上) */

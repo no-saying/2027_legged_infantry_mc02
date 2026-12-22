@@ -16,8 +16,11 @@
 #include "main.h"
 #include "chassis.h"
 #include "buzzer.h"
+#include "ins_task.h"
+#include "crc_ref.h"
 #if defined(GIMBAL_BOARD) && GIMBAL_DEBUG_ENABLE
 #include "gimbal_debug.h"
+#include "gimbal_control.h"
 #include "remote_control.h"
 #include "robot_cmd.h"
 #endif
@@ -38,10 +41,13 @@
 #define AIM_DEG_TO_RAD 0.017453292519943295f
 
 #if USB_ROLE_AIM
-/* 自瞄接口二进制协议 (见 doc/gimbal/自瞄.pdf), 上位机侧单位弧度 */
+/* SP 视觉-云台串口协议 (与 /home/yeht/sp_serial_pkg 配套):
+ *   VisionToGimbal: 29B, 头 'S','P', 尾 uint16 CRC16/MCRF4XX(前27B)
+ *   GimbalToVision: 43B, 头 'S','P', 含四元数 wxyz, 尾 CRC16(前41B)
+ * 上位机侧单位为弧度, 板内 Vision_Recv_s 仍沿用度制, 边界处换算. */
 typedef struct __attribute__((packed))
 {
-    uint8_t head[2];  /* 'V','G' */
+    uint8_t head[2];  /* 'S','P' */
     uint8_t mode;     /* 0 不控制, 1 控云台不开火, 2 控云台且开火 */
     float yaw;
     float yaw_vel;
@@ -49,27 +55,35 @@ typedef struct __attribute__((packed))
     float pitch;
     float pitch_vel;
     float pitch_acc;
-    uint8_t tail;     /* 'V' */
-} VisionToGimbal_s;   /* 28 bytes */
+    uint16_t crc16;   /* 前 27 字节 CRC-16/MCRF4XX, 小端 */
+} VisionToGimbal_s;   /* 29 bytes */
 
 typedef struct __attribute__((packed))
 {
-    uint8_t head[2];  /* 'G','V' */
+    uint8_t head[2];  /* 'S','P' */
     uint8_t mode;     /* 0 空闲, 1 自瞄, 2 小符, 3 大符 */
-    float yaw;        /* 调试用 */
-    float yaw_vel;
-    float pitch;
-    float pitch_vel;
-    float bullet_speed;
+    float q[4];       /* 云台姿态四元数 w,x,y,z (body->world) */
+    float yaw;        /* rad */
+    float yaw_vel;    /* rad/s */
+    float pitch;      /* rad */
+    float pitch_vel;  /* rad/s */
+    float bullet_speed; /* m/s */
     uint16_t bullet_count; /* 累计发弹数 */
-    uint8_t tail;     /* 'G' */
-} GimbalToVision_s;   /* 26 bytes */
+    uint16_t crc16;   /* 前 41 字节 CRC-16/MCRF4XX, 小端 */
+} GimbalToVision_s;   /* 43 bytes */
+
+_Static_assert(sizeof(VisionToGimbal_s) == 29, "VisionToGimbal SP frame size");
+_Static_assert(sizeof(GimbalToVision_s) == 43, "GimbalToVision SP frame size");
 #endif
 
 #define HOST_COMMAND_LINE_MAX 128U
 #define HOST_RX_BUFFER_SIZE   256U
 #define HOST_TX_BUFFER_SIZE   1024U
 #define HOST_COMMAND_TIMEOUT_MS 500U
+/* 自瞄 SP 协议 (上位机 100 Hz): 开火超时短, 控制目标超时长;
+ * 超时只撤功能并保留最后目标角, 不把 yaw/pitch 清 0 造成目标跳变. */
+#define AIM_FIRE_TIMEOUT_MS    100U
+#define AIM_CONTROL_TIMEOUT_MS 250U
 #define HOST_SEND_PERIOD_MS    20U
 
 static Vision_Recv_s recv_data;
@@ -98,10 +112,15 @@ static uint8_t host_gimbal_target_valid;
 static uint32_t host_gimbal_target_ms;
 static float host_gimbal_target_yaw_deg;
 static float host_gimbal_target_pitch_deg;
+static float host_gimbal_target_yaw_vel;
+static float host_gimbal_target_yaw_acc;
+static float host_gimbal_target_pitch_vel;
+static float host_gimbal_target_pitch_acc;
 #endif
 #if USB_ROLE_AIM
 static uint8_t aim_rx_frame[sizeof(VisionToGimbal_s)];
-static uint8_t aim_rx_idx;
+static uint8_t aim_rx_len;
+static uint32_t aim_last_rx_ms;
 static uint16_t vision_bullet_count;
 #endif
 
@@ -126,7 +145,14 @@ static int32_t HostToMilliMeter(float value)
 static void HostInvalidateCommand(void)
 {
     host_command_valid = 0U;
-#if defined(GIMBAL_BOARD)
+#if USB_ROLE_AIM
+    /* 自瞄失联: 保留最后 yaw/pitch/速度作为保持/遥测值, 仅撤控制权与开火权. */
+    recv_data.vision_valid = 0U;
+    recv_data.fire_valid = 0U;
+    recv_data.aim_mode = 0U;
+    recv_data.fire_tem = 0U;
+    recv_data.fire_mode = NO_FIRE;
+#elif defined(GIMBAL_BOARD)
     recv_data.yaw = 0.0f;
     recv_data.pitch = 0.0f;
     recv_data.yaw_vel = 0.0f;
@@ -134,6 +160,8 @@ static void HostInvalidateCommand(void)
     recv_data.pitch_vel = 0.0f;
     recv_data.pitch_acc = 0.0f;
     recv_data.aim_mode = 0U;
+    recv_data.vision_valid = 0U;
+    recv_data.fire_valid = 0U;
     recv_data.fire_tem = 0U;
 #if defined(GIMBAL_BOARD) && GIMBAL_DEBUG_ENABLE
     host_gimbal_target_valid = 0U;
@@ -172,14 +200,7 @@ static int HostParseEstop(void)
     if (code != 'E' && code != 'e')
         return 0;
 
-    {
-        uint8_t was_estop = recv_data.estop;
-        recv_data.estop = (strtol(host_command_line + 2, NULL, 10) != 0) ? 1U : 0U;
-#ifdef GIMBAL_BOARD
-        if (recv_data.estop && !was_estop)
-            Buzzer_PlayDefaultMusic();
-#endif
-    }
+    recv_data.estop = (strtol(host_command_line + 2, NULL, 10) != 0) ? 1U : 0U;
 #if defined(GIMBAL_BOARD) && GIMBAL_DEBUG_ENABLE
     if (recv_data.estop)
     {
@@ -213,24 +234,6 @@ static void HostParseCommand(void)
             vision_application_callback();
         return;
     }
-
-#if defined(GIMBAL_BOARD)
-    /* 蜂鸣器音乐 (仅云台板): M,1 播放默认曲目《春日影》, M,0 停止. */
-    if ((host_command_line[0] == 'M' || host_command_line[0] == 'm') &&
-        host_command_line[1] == ',')
-    {
-        long on = strtol(host_command_line + 2, NULL, 10);
-        if (on)
-            Buzzer_PlayDefaultMusic();
-        else
-            Buzzer_StopMusic();
-        host_last_command_ms = HAL_GetTick();
-        host_command_valid = 1U;
-        if (vision_application_callback)
-            vision_application_callback();
-        return;
-    }
-#endif
 
 #if !defined(GIMBAL_BOARD)
     /* 台架力矩测试: W,<左轮Nm>,<右轮Nm>,<ms> */
@@ -506,6 +509,32 @@ static void HostParseCommand(void)
         }
         return;
     }
+    /* 云台在线整定: GC,<12 个参数> (见 gimbal_control.h) */
+    if ((host_command_line[0] == 'G' || host_command_line[0] == 'g') &&
+        (host_command_line[1] == 'C' || host_command_line[1] == 'c') &&
+        host_command_line[2] == ',')
+    {
+        char *p = host_command_line + 3;
+        float v[12];
+        uint8_t ok = 1U;
+        for (uint8_t i = 0U; i < 12U; i++)
+        {
+            if (!HostParseFloat(&p, &v[i]))
+            {
+                ok = 0U;
+                break;
+            }
+        }
+        if (ok)
+        {
+            GimbalControl_SetTune(v, 12U);
+            host_last_command_ms = HAL_GetTick();
+            host_command_valid = 1U;
+            if (vision_application_callback)
+                vision_application_callback();
+        }
+        return;
+    }
     if ((host_command_line[0] == 'G' || host_command_line[0] == 'g') &&
         (host_command_line[1] == 'R' || host_command_line[1] == 'r'))
     {
@@ -530,9 +559,31 @@ static void HostParseCommand(void)
         return;
     recv_data.yaw = a;
     recv_data.pitch = b;
-    recv_data.fire_tem = (uint8_t)strtol(cursor, NULL, 10);
-    if (recv_data.fire_tem > 1U)
-        recv_data.fire_tem = 1U;
+    {
+        char *endp = cursor;
+        long fire = strtol(cursor, &endp, 10);
+        float yv = 0.0f, ya = 0.0f, pv = 0.0f, pa = 0.0f;
+        recv_data.fire_tem = (fire > 0) ? 1U : 0U;
+        if (endp != cursor && *endp == ',')
+        {
+            cursor = endp + 1;
+            if (HostParseFloat(&cursor, &yv) && HostParseFloat(&cursor, &ya) &&
+                HostParseFloat(&cursor, &pv) && HostParseFloat(&cursor, &pa))
+            {
+                /* 可选: yaw,pitch,fire,yaw_vel,yaw_acc,pitch_vel,pitch_acc (deg 制) */
+            }
+            else
+            {
+                yv = ya = pv = pa = 0.0f;
+            }
+        }
+#if GIMBAL_DEBUG_ENABLE
+        host_gimbal_target_yaw_vel = yv;
+        host_gimbal_target_yaw_acc = ya;
+        host_gimbal_target_pitch_vel = pv;
+        host_gimbal_target_pitch_acc = pa;
+#endif
+    }
 #if GIMBAL_DEBUG_ENABLE
     host_gimbal_target_valid = 1U;
     host_gimbal_target_ms = HAL_GetTick();
@@ -632,7 +683,8 @@ Vision_Recv_s *VisionInit(UART_HandleTypeDef *_handle, void (*application_callba
     host_command_valid = 0U;
     host_navigation_mode = 0U;
 #if USB_ROLE_AIM
-    aim_rx_idx = 0U;
+    aim_rx_len = 0U;
+    aim_last_rx_ms = HAL_GetTick();
 #endif
     host_last_command_ms = HAL_GetTick();
     host_last_send_ms = host_last_command_ms;
@@ -648,79 +700,98 @@ Nav_Recv_s *NavInit(UART_HandleTypeDef *_handle)
 }
 
 #if USB_ROLE_AIM
-/* 解析二进制 VisionToGimbal 帧流 (28 字节: 'V','G', mode, 6*float, 'V') */
+static uint8_t AimFrameCrcOk(const uint8_t *frame)
+{
+    uint16_t calc = Get_CRC16_Check_Sum((uint8_t *)frame,
+                                        sizeof(VisionToGimbal_s) - 2U, 0xFFFFU);
+    uint16_t rx = (uint16_t)frame[sizeof(VisionToGimbal_s) - 2U] |
+                  (uint16_t)((uint16_t)frame[sizeof(VisionToGimbal_s) - 1U] << 8);
+    return (calc == rx) ? 1U : 0U;
+}
+
+static void AimHandleFrame(const uint8_t *raw)
+{
+    VisionToGimbal_s f;
+    memcpy(&f, raw, sizeof(f));
+    if (f.mode > 2U)
+        return;
+    if (!isfinite(f.yaw) || !isfinite(f.pitch) ||
+        !isfinite(f.yaw_vel) || !isfinite(f.yaw_acc) ||
+        !isfinite(f.pitch_vel) || !isfinite(f.pitch_acc))
+        return;
+
+    if (f.mode == 0U)
+    {
+        /* 显式 mode=0: 立即释放控制和开火; 保留最后一帧目标角不跳变. */
+        recv_data.vision_valid = 0U;
+        recv_data.fire_valid = 0U;
+        recv_data.fire_tem = 0U;
+        recv_data.aim_mode = 0U;
+        recv_data.fire_mode = NO_FIRE;
+    }
+    else
+    {
+        /* 上位机协议单位为弧度, 板内 robot_cmd/gimbal 沿角度制 */
+        recv_data.yaw = f.yaw * AIM_RAD_TO_DEG;
+        recv_data.pitch = f.pitch * AIM_RAD_TO_DEG;
+        recv_data.yaw_vel = f.yaw_vel * AIM_RAD_TO_DEG;
+        recv_data.yaw_acc = f.yaw_acc * AIM_RAD_TO_DEG;
+        recv_data.pitch_vel = f.pitch_vel * AIM_RAD_TO_DEG;
+        recv_data.pitch_acc = f.pitch_acc * AIM_RAD_TO_DEG;
+        recv_data.aim_mode = f.mode;
+        recv_data.vision_valid = 1U;
+        recv_data.fire_valid = (f.mode == 2U) ? 1U : 0U;
+        recv_data.fire_tem = (f.mode == 2U) ? 1U : 0U;
+        recv_data.fire_mode = (f.mode == 2U) ? AUTO_FIRE : AUTO_AIM;
+        aim_last_rx_ms = HAL_GetTick();
+    }
+    host_last_command_ms = HAL_GetTick();
+    host_command_valid = (f.mode != 0U) ? 1U : 0U;
+    if (vision_application_callback)
+        vision_application_callback();
+}
+
+/* 解析二进制 VisionToGimbal 帧流 (29 字节: 'S','P', mode, 6*float, CRC16) */
 static void AimProcessFrames(void)
 {
     uint8_t byte;
 
     while (HostReadByte(&byte))
     {
-        if (aim_rx_idx == 0U)
+        if (aim_rx_len >= (uint8_t)sizeof(VisionToGimbal_s))
         {
-            if (byte == 'V')
-            {
-                aim_rx_frame[0] = byte;
-                aim_rx_idx = 1U;
-            }
-            continue;
+            memmove(aim_rx_frame, aim_rx_frame + 1,
+                    sizeof(VisionToGimbal_s) - 1U);
+            aim_rx_len = (uint8_t)(sizeof(VisionToGimbal_s) - 1U);
         }
-        if (aim_rx_idx == 1U)
-        {
-            if (byte == 'G')
-            {
-                aim_rx_frame[1] = byte;
-                aim_rx_idx = 2U;
-            }
-            else
-            {
-                aim_rx_idx = (byte == 'V') ? 1U : 0U;
-            }
-            continue;
-        }
-        aim_rx_frame[aim_rx_idx++] = byte;
-        if (aim_rx_idx < (uint8_t)sizeof(VisionToGimbal_s))
-            continue;
-        aim_rx_idx = 0U;
+        aim_rx_frame[aim_rx_len++] = byte;
 
-        VisionToGimbal_s f;
-        memcpy(&f, aim_rx_frame, sizeof(f));
-        if (f.tail != 'V' || f.mode > 2U)
-            continue;
-        if (!isfinite(f.yaw) || !isfinite(f.pitch) ||
-            !isfinite(f.yaw_vel) || !isfinite(f.yaw_acc) ||
-            !isfinite(f.pitch_vel) || !isfinite(f.pitch_acc))
-            continue;
-
-        if (f.mode == 0U)
+        /* 逐字节滑窗找 'S','P'; CRC 失败只滑 1 字节, 避免假帧头吞下一帧 */
+        while (aim_rx_len >= 2U)
         {
-            /* 不控制: 清参考, robot_cmd 通过 yaw/pitch 为 0 判定无视觉目标 */
-            recv_data.yaw = 0.0f;
-            recv_data.pitch = 0.0f;
-            recv_data.yaw_vel = 0.0f;
-            recv_data.yaw_acc = 0.0f;
-            recv_data.pitch_vel = 0.0f;
-            recv_data.pitch_acc = 0.0f;
-            recv_data.fire_tem = 0U;
-            recv_data.aim_mode = 0U;
-            recv_data.fire_mode = NO_FIRE;
+            if (aim_rx_frame[0] != 'S')
+            {
+                memmove(aim_rx_frame, aim_rx_frame + 1, aim_rx_len - 1U);
+                aim_rx_len--;
+                continue;
+            }
+            if (aim_rx_frame[1] != 'P')
+            {
+                memmove(aim_rx_frame, aim_rx_frame + 1, aim_rx_len - 1U);
+                aim_rx_len--;
+                continue;
+            }
+            if (aim_rx_len < (uint8_t)sizeof(VisionToGimbal_s))
+                break;
+            if (!AimFrameCrcOk(aim_rx_frame))
+            {
+                memmove(aim_rx_frame, aim_rx_frame + 1, aim_rx_len - 1U);
+                aim_rx_len--;
+                continue;
+            }
+            AimHandleFrame(aim_rx_frame);
+            aim_rx_len = 0U;
         }
-        else
-        {
-            /* 上位机协议单位为弧度, 板内 robot_cmd/gimbal 沿角度制 */
-            recv_data.yaw = f.yaw * AIM_RAD_TO_DEG;
-            recv_data.pitch = f.pitch * AIM_RAD_TO_DEG;
-            recv_data.yaw_vel = f.yaw_vel * AIM_RAD_TO_DEG;
-            recv_data.yaw_acc = f.yaw_acc * AIM_RAD_TO_DEG;
-            recv_data.pitch_vel = f.pitch_vel * AIM_RAD_TO_DEG;
-            recv_data.pitch_acc = f.pitch_acc * AIM_RAD_TO_DEG;
-            recv_data.aim_mode = f.mode;
-            recv_data.fire_tem = (f.mode == 2U) ? 1U : 0U;
-            recv_data.fire_mode = (f.mode == 2U) ? AUTO_FIRE : AUTO_AIM;
-        }
-        host_last_command_ms = HAL_GetTick();
-        host_command_valid = 1U;
-        if (vision_application_callback)
-            vision_application_callback();
     }
 }
 #endif
@@ -773,29 +844,78 @@ void VisionProcess(void)
     }
 #endif
 
+#if USB_ROLE_AIM
+    /* 上位机 100 Hz: 开火 100 ms、控制目标 250 ms 无新帧分别失效.
+     * 超时不清 yaw/pitch; robot_cmd 通过 vision_valid/fire_valid 判断. */
+    {
+        uint32_t now_ms = HAL_GetTick();
+        uint32_t age_ms = now_ms - aim_last_rx_ms;
+        if (recv_data.fire_valid && age_ms >= AIM_FIRE_TIMEOUT_MS)
+        {
+            recv_data.fire_valid = 0U;
+            recv_data.fire_tem = 0U;
+            recv_data.fire_mode = NO_FIRE;
+        }
+        if (recv_data.vision_valid && age_ms >= AIM_CONTROL_TIMEOUT_MS)
+        {
+            recv_data.vision_valid = 0U;
+            recv_data.fire_valid = 0U;
+            recv_data.aim_mode = 0U;
+            recv_data.fire_tem = 0U;
+            recv_data.fire_mode = NO_FIRE;
+            host_command_valid = 0U;
+        }
+    }
+#else
     if (host_command_valid &&
         HAL_GetTick() - host_last_command_ms > HOST_COMMAND_TIMEOUT_MS)
         HostInvalidateCommand();
+#endif
 }
 
 void VisionSend(void)
 {
 #if USB_ROLE_AIM
-    /* 二进制 GimbalToVision 帧 (26 字节): 'G','V', mode, yaw, yaw_vel,
-     * pitch, pitch_vel, bullet_speed, bullet_count, 'G'. */
+    /* 二进制 GimbalToVision 帧 (43 字节): 'S','P', mode, q[4], yaw/yaw_vel/
+     * pitch/pitch_vel/bullet_speed, bullet_count, CRC16. */
     GimbalToVision_s out;
+    const float *q = INS_GetQuaternion();
+    const float *gyro = INS_GetGyro();
+    float qn;
     memset(&out, 0, sizeof(out));
-    out.head[0] = 'G';
-    out.head[1] = 'V';
+    out.head[0] = 'S';
+    out.head[1] = 'P';
     out.mode = (recv_data.aim_mode != 0U) ? 1U : 0U; /* 1=自瞄, 0=空闲 */
-    /* send_data 为度制 (INS 输出), 上位机协议单位弧度 */
+    if (q != NULL && isfinite(q[0]) && isfinite(q[1]) &&
+        isfinite(q[2]) && isfinite(q[3]))
+    {
+        qn = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+        if (isfinite(qn) && qn > 1.0e-6f)
+        {
+            out.q[0] = q[0] / qn;
+            out.q[1] = q[1] / qn;
+            out.q[2] = q[2] / qn;
+            out.q[3] = q[3] / qn;
+        }
+        else
+        {
+            out.q[0] = 1.0f;
+        }
+    }
+    else
+    {
+        out.q[0] = 1.0f;
+    }
     out.yaw = send_data.yaw * AIM_DEG_TO_RAD;
-    out.yaw_vel = send_data.yaw_vel * AIM_DEG_TO_RAD;
     out.pitch = send_data.pitch * AIM_DEG_TO_RAD;
-    out.pitch_vel = send_data.pitch_vel * AIM_DEG_TO_RAD;
+    if (gyro != NULL)
+    {
+        out.yaw_vel = isfinite(gyro[2]) ? gyro[2] : 0.0f;
+        out.pitch_vel = isfinite(gyro[1]) ? gyro[1] : 0.0f;
+    }
     out.bullet_speed = send_data.bullet_speed;
     out.bullet_count = vision_bullet_count;
-    out.tail = 'G';
+    out.crc16 = Get_CRC16_Check_Sum((uint8_t *)&out, sizeof(out) - 2U, 0xFFFFU);
     (void)USBTransmit((uint8_t *)&out, (uint16_t)sizeof(out));
 #else
     char buffer[HOST_TX_BUFFER_SIZE];
@@ -1131,6 +1251,26 @@ uint8_t VisionUsbGimbalTargetActive(float *yaw_deg, float *pitch_deg)
     (void)pitch_deg;
     return 0U;
 #endif
+}
+
+void VisionUsbGimbalTargetFeedforward(float *yaw_vel, float *yaw_acc,
+                                      float *pitch_vel, float *pitch_acc)
+{
+#if defined(GIMBAL_BOARD) && GIMBAL_DEBUG_ENABLE
+    if (host_gimbal_target_valid &&
+        (uint32_t)(HAL_GetTick() - host_gimbal_target_ms) <= HOST_COMMAND_TIMEOUT_MS)
+    {
+        if (yaw_vel) *yaw_vel = host_gimbal_target_yaw_vel;
+        if (yaw_acc) *yaw_acc = host_gimbal_target_yaw_acc;
+        if (pitch_vel) *pitch_vel = host_gimbal_target_pitch_vel;
+        if (pitch_acc) *pitch_acc = host_gimbal_target_pitch_acc;
+        return;
+    }
+#endif
+    if (yaw_vel) *yaw_vel = 0.0f;
+    if (yaw_acc) *yaw_acc = 0.0f;
+    if (pitch_vel) *pitch_vel = 0.0f;
+    if (pitch_acc) *pitch_acc = 0.0f;
 }
 
 void VisionSetAltitude(float yaw, float pitch, float roll)

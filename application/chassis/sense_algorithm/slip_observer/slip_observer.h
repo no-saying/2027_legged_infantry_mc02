@@ -66,4 +66,11 @@ float SlipObserver_Step(SlipObserver *s, float left, float right,
 /* 取左右轮信任的较小值; 腾空/无效时为 0 */
 float SlipObserver_Trust(const SlipObserver *s);
 
+/* 按每轮滑移权重融合左右轮换算速度(前向速度):
+ * active 轮权重清零; raw/失配轮权重随 trust 衰减; 单轮打滑时自动只用健康轮。
+ * trust_out 为融合观测的有效信任(0..1), 供 SpeedKF 设置观测噪声。 */
+float SlipObserver_CompensatedWheelSpeed(const SlipObserver *s,
+                                         float left, float right,
+                                         float *trust_out);
+
 #endif /* CHASSIS_SLIP_OBSERVER_H */

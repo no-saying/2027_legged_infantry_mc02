@@ -200,10 +200,14 @@ static int output_apply(const JointState_t *joints, const LegLengthCtrl_t *leg_c
     {
         float l_r = joints->leg[LEG_SIDE_RIGHT].length;
         float l_l = joints->leg[LEG_SIDE_LEFT].length;
-        float force_r = leg_ctrl->force[LEG_SIDE_RIGHT];
-        float force_l = leg_ctrl->force[LEG_SIDE_LEFT];
-        float m_len_r = leg_ctrl->gas_moment[LEG_SIDE_RIGHT];
-        float m_len_l = leg_ctrl->gas_moment[LEG_SIDE_LEFT];
+        float force_r = leg_ctrl->swing_only[LEG_SIDE_RIGHT] ? 0.0f
+                                                              : leg_ctrl->force[LEG_SIDE_RIGHT];
+        float force_l = leg_ctrl->swing_only[LEG_SIDE_LEFT] ? 0.0f
+                                                             : leg_ctrl->force[LEG_SIDE_LEFT];
+        float m_len_r = leg_ctrl->swing_only[LEG_SIDE_RIGHT] ? 0.0f
+                                                              : leg_ctrl->gas_moment[LEG_SIDE_RIGHT];
+        float m_len_l = leg_ctrl->swing_only[LEG_SIDE_LEFT] ? 0.0f
+                                                             : leg_ctrl->gas_moment[LEG_SIDE_LEFT];
         LegVirtual_t kr, kl;
 
         /* 解耦补偿的输入力 (2026-12-16 短腿 LQR 修复):
@@ -220,22 +224,38 @@ static int output_apply(const JointState_t *joints, const LegLengthCtrl_t *leg_c
          * Recovery/DrawBack 没有 support_trim (为 0) 时仍退回瞬时
          * force + gas_force, 保持原起身解耦行为。 */
         {
-            float fr = (isfinite(leg_ctrl->support_trim[LEG_SIDE_RIGHT]) &&
-                        leg_ctrl->support_trim[LEG_SIDE_RIGHT] > 0.0f)
-                           ? leg_ctrl->support_trim[LEG_SIDE_RIGHT] /
-                             fmaxf(cosf(joints->leg[LEG_SIDE_RIGHT].swing -
-                                        leg_ctrl->body_pitch), 0.5f)
-                           : force_r + leg_ctrl->gas_force[LEG_SIDE_RIGHT];
-            float fl = (isfinite(leg_ctrl->support_trim[LEG_SIDE_LEFT]) &&
-                        leg_ctrl->support_trim[LEG_SIDE_LEFT] > 0.0f)
-                           ? leg_ctrl->support_trim[LEG_SIDE_LEFT] /
-                             fmaxf(cosf(joints->leg[LEG_SIDE_LEFT].swing -
-                                        leg_ctrl->body_pitch), 0.5f)
-                           : force_l + leg_ctrl->gas_force[LEG_SIDE_LEFT];
-            if (isfinite(l_r))
-                m_len_r -= couple_k(l_r) * fr;
-            if (isfinite(l_l))
-                m_len_l -= couple_k(l_l) * fl;
+            float fr = 0.0f, fl = 0.0f;
+            if (!leg_ctrl->swing_only[LEG_SIDE_RIGHT])
+            {
+                fr = (isfinite(leg_ctrl->support_trim[LEG_SIDE_RIGHT]) &&
+                      leg_ctrl->support_trim[LEG_SIDE_RIGHT] > 0.0f)
+                         ? leg_ctrl->support_trim[LEG_SIDE_RIGHT] /
+                           fmaxf(cosf(joints->leg[LEG_SIDE_RIGHT].swing -
+                                      leg_ctrl->body_pitch), 0.5f)
+                         : force_r + leg_ctrl->gas_force[LEG_SIDE_RIGHT];
+                if (isfinite(l_r))
+                    m_len_r -= couple_k(l_r) * fr;
+            }
+            else
+            {
+                m_len_r = 0.0f;
+            }
+            if (!leg_ctrl->swing_only[LEG_SIDE_LEFT])
+            {
+                fl = (isfinite(leg_ctrl->support_trim[LEG_SIDE_LEFT]) &&
+                      leg_ctrl->support_trim[LEG_SIDE_LEFT] > 0.0f)
+                         ? leg_ctrl->support_trim[LEG_SIDE_LEFT] /
+                           fmaxf(cosf(joints->leg[LEG_SIDE_LEFT].swing -
+                                      leg_ctrl->body_pitch), 0.5f)
+                         : force_l + leg_ctrl->gas_force[LEG_SIDE_LEFT];
+                if (isfinite(l_l))
+                    m_len_l -= couple_k(l_l) * fl;
+            }
+            else
+            {
+                m_len_l = 0.0f;
+            }
+            (void)fr; (void)fl;
         }
 
         /* 当前右侧组映射假设: MJCF active[0]=thigh_R, active[1]=rocker_R1_joint */

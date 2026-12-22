@@ -11,7 +11,7 @@
 #define GIMBAL_CONFIG_H
 
 /* ======================== 控制周期 ======================== */
-#define CFG_GIMBAL_CTRL_PERIOD_S  0.001f   /* 1 kHz */
+#define CFG_GIMBAL_CTRL_PERIOD_S  0.002f   /* 500 Hz */
 
 /* ======================== 电机 (DM4310, 24V) ======================== */
 /* DM 电机两个 ID: 命令 CAN ID (=tx_id) 与 反馈 CAN ID (=rx_id, 即用户在
@@ -30,17 +30,25 @@
  *   CAN3: 左摩擦轮 C620 ID2 + 右摩擦轮 C620 ID4
  */
 
-/* ======================== 惯量/阻尼/摩擦 (2026-12-19 USB 辨识) ======================== */
-#define CFG_GIMBAL_J_YAW          0.0290f /* yaw 轴惯量 kg·m^2 (重装后辨识) */
-#define CFG_GIMBAL_B_YAW          0.064f  /* yaw 粘滞 N·m·s/rad */
-#define CFG_GIMBAL_FC_YAW         0.549f  /* yaw 库伦 N·m */
-#define CFG_GIMBAL_J_PITCH        0.0255f /* pitch 轴惯量 kg·m^2 */
-#define CFG_GIMBAL_B_PITCH        0.069f  /* pitch 粘滞 N·m·s/rad */
-#define CFG_GIMBAL_FC_PITCH       0.108f  /* pitch 库伦 N·m */
-/* LQR 积分项: 消除静摩擦造成的稳态误差; 随刚度提高 (omega_n=30) 同步放大,
- * 保持 Ti=Kp/Ki≈0.43 s, 主导极点约 -3 rad/s. */
-#define CFG_GIMBAL_KI_YAW         25.0f   /* N·m/(rad·s) */
-#define CFG_GIMBAL_KI_PITCH       25.0f
+/* ======================== 惯量/阻尼/摩擦 (2026-12-22 复测 USB 辨识) ======================== */
+#define CFG_GIMBAL_J_YAW          0.0302f /* yaw 轴惯量 kg·m^2 (2026-12-22 复测) */
+#define CFG_GIMBAL_B_YAW          0.109f  /* yaw 粘滞 N·m·s/rad (2026-12-22 复测) */
+#define CFG_GIMBAL_FC_YAW         0.860f  /* yaw 对称库伦 N·m (复测均值 0.818 + 少量余量) */
+/* yaw 正/负方向前馈取复测动能摩擦 (拟合 0.862/0.774) */
+#define CFG_GIMBAL_FC_YAW_POS     0.700f
+#define CFG_GIMBAL_FC_YAW_NEG     0.600f
+#define CFG_GIMBAL_J_PITCH        0.0347f /* pitch 轴惯量 kg·m^2 (2026-12-22 复测) */
+#define CFG_GIMBAL_B_PITCH        0.038f  /* pitch 粘滞 N·m·s/rad (多速度综合回归) */
+#define CFG_GIMBAL_FC_PITCH       0.083f  /* pitch 对称库伦 N·m (拟合均值 0.083) */
+#define CFG_GIMBAL_FC_PITCH_POS   0.150f
+#define CFG_GIMBAL_FC_PITCH_NEG   0.080f
+/* pitch 低速静摩擦 (Stribeck) 补偿 */
+#define CFG_GIMBAL_FS_PITCH_POS   0.200f
+#define CFG_GIMBAL_FS_PITCH_NEG   0.115f
+#define CFG_GIMBAL_VS_PITCH       0.025f
+/* LQR 积分项: 消除静摩擦造成的稳态误差 */
+#define CFG_GIMBAL_KI_YAW         80.0f   /* N·m/(rad·s) */
+#define CFG_GIMBAL_KI_PITCH       80.0f   /* N·m/(rad·s) */
 #define CFG_GIMBAL_I_LIMIT_YAW_NM 0.60f   /* 克服 yaw 静摩擦上限 */
 #define CFG_GIMBAL_I_LIMIT_PITCH_NM 0.30f
 
@@ -55,5 +63,12 @@
 
 #define CFG_GIMBAL_PITCH_LIMIT_RAD   0.44f    /* pitch 机械限位 ±25° */
 #define CFG_GIMBAL_TORQUE_LIMIT_NM   10.0f    /* DM4310 TMAX 实测 10 N·m (GR 寄存器读回) */
+
+/* 参考速度相位超前前馈 (仅前馈, 不改变闭环极点):
+ * 低通后的参考角速度再乘该系数叠加到力矩输出, 抵消摩擦/滤波引起的
+ * 稳态相位迟滞; 输出限幅避免高速自瞄轨迹过补偿. */
+#define CFG_GIMBAL_LEAD_YAW_NM_PER_RADPS    2.50f
+#define CFG_GIMBAL_LEAD_PITCH_NM_PER_RADPS  3.50f
+#define CFG_GIMBAL_LEAD_LIMIT_NM            0.60f
 
 #endif /* GIMBAL_CONFIG_H */

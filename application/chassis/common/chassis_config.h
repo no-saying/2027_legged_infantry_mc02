@@ -91,7 +91,7 @@
 /* 超时保护 (文档 11.5) */
 #define CFG_TIMEOUT_FLIGHT_MS    1300U
 #define CFG_TIMEOUT_JUMP_MS      2000U
-#define CFG_TIMEOUT_STEP_MS      7000U /* 20 cm 台阶多阶段动作 ~5.8 s */
+#define CFG_TIMEOUT_STEP_MS      7500U /* 20 cm 台阶多阶段动作 ~5.8 s; 新模型收腿稍慢 */
 /* 0 = 不设 FSM 级超时: Recovery 与起身共用同一段流程, 上电后可能长时间
  * 等待 B,1。超时由 FsmRecovery 内部按 STANDUP_TIMEOUT_MS (arm 后才计时)
  * 管理, 超时置 chassis_hard_stop。 */

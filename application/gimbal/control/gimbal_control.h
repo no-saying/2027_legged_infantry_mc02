@@ -21,4 +21,10 @@ void GimbalControl_Reset(void);
  */
 void GimbalControl_Update(GimbalContext *ctx);
 
+/* USB 调试在线整定 (仅调试模式使用): 12 个参数依次为
+ * yaw_fc_pos, yaw_fc_neg, pitch_fc_pos, pitch_fc_neg,
+ * yaw_ki, pitch_ki, yaw_kp, yaw_kv, pitch_kp, pitch_kv,
+ * yaw_int_mode, pitch_int_mode (0=速度门控, 1=目标静止才积分, 2=误差带内总积分) */
+void GimbalControl_SetTune(const float *p, uint8_t n);
+
 #endif /* GIMBAL_CONTROL_H */

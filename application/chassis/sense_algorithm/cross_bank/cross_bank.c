@@ -8,9 +8,9 @@
 
 #define DEG2RAD 0.017453292519943295f
 #define BANK_ENTER_T 0.010f
-#define BANK_EXIT_T  0.120f
+#define BANK_EXIT_T  0.180f
 #define BANK_COOLDOWN 0.800f
-#define BANK_LEG_REF 0.15f
+#define BANK_LEG_REF CROSS_BANK_LEG_REF
 #define BANK_WHEEL_BIAS 2.0f
 
 void CrossBank_Init(CrossBank_t *cb)
@@ -51,8 +51,9 @@ void CrossBank_Update(CrossBank_t *cb, const ChassisState_t *state,
         int kick = (fabsf(swing_dot) > 2.2f) &&
                    (fabsf(swing_acc) > 75.0f) &&
                    (fabsf(end_acc) > 37.0f);
-        int body = fabsf(state->theta_b) > 8.0f * DEG2RAD;
-        int raw = kick || body;
+        int body = fabsf(state->theta_b) > 6.0f * DEG2RAD;
+        int swing_high = fabsf(leg->swing) > 20.0f * DEG2RAD;
+        int raw = kick || body || swing_high;
 
         cb->prev_swing_dot[i] = swing_dot;
         if (cb->cooldown[i] > 0.0f)
@@ -61,8 +62,7 @@ void CrossBank_Update(CrossBank_t *cb, const ChassisState_t *state,
         if (cb->side[i].active)
         {
             cb->side[i].time += dt;
-            if (leg->length <= BANK_LEG_REF + 0.02f ||
-                cb->side[i].time >= BANK_EXIT_T)
+            if (cb->side[i].time >= BANK_EXIT_T)
             {
                 cb->side[i].active = 0U;
                 cb->side[i].time = 0.0f;
@@ -90,6 +90,11 @@ void CrossBank_Update(CrossBank_t *cb, const ChassisState_t *state,
 
         detect->cross_bank[i] = cb->side[i].active;
     }
+    if (detect->cross_bank[0] || detect->cross_bank[1])
+        cb->grace = 0.25f;
+    else if (cb->grace > 0.0f)
+        cb->grace -= dt;
+    detect->cross_bank_grace = (cb->grace > 0.0f) ? 1U : 0U;
 }
 
 const CrossBankSide_t *CrossBank_Get(const CrossBank_t *cb, int side)

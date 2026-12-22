@@ -2,7 +2,7 @@
  * @file fsm_recovery.c
  * @brief Recovery 子状态机 (文档 13.6) — 干净重写
  *
- *   Init -> TurnOver -> YawFront -> (Swing 跳过) -> DrawBack -> Return
+ *   Init -> TurnOver -> YawFront -> Swing -> DrawBack -> Return
  *
  * - Init (式121): 腿长参考设 l_max; 原始竖加速度 a_z>0.4g 说明机体已经翻过来
  *   朝上躺好, 直接 YawFront; 否则 TurnOver 主动翻身。
@@ -10,7 +10,8 @@
  *   (关节位置环, 每拍重设, 不做多圈累加)。卡死: 任一腿 |α̇|<35°/s 连续
  *   600 ms -> 反向。退出: a_z>0.4g 且两腿同边, 惩罚计数 >=100 -> YawFront。
  * - YawFront: 底盘板没有云台执行器, 只保持姿态。
- * - Swing:    文档允许跳过; 本机构没有定义起立预备角, 直接进 DrawBack。
+ * - Swing:    两腿伸到 l_max 并后摆到 80° 起立预备角; 单腿卡死(S1)后
+ *             先进 BackToVertical 收腿摆到垂直, 再 ToFinal 转到目标角。
  * - DrawBack (式125): 摆角 200°/s 到 0, 腿长 1.2 m/s 到交接高度 (150 mm);
  *   l_min 在本平台取交接高度, 再叠加承重准入后 Return。
  * - Return:   复位估计/参考, 启动 LQR 交接。
@@ -42,29 +43,54 @@
 #define REC_FALL_OVER_TICKS       100U    /* 式122 */
 #define REC_FALL_YAW_ALIGN_TIMEOUT 1.5f   /* YawFront: 等云台对齐/无云台兜底超时 */
 
+/* ---- Swing (文档 13.6 / 式123-124) ---- */
+#define REC_SWING_ANGLE          (80.0f * 0.017453292519943295f) /* 起立预备角: 两腿向后摆 80° */
+#define REC_SWING_TWO_PI         6.28318530717958647692f
+#define REC_SWING_PI             3.14159265358979323846f
+#define REC_SWING_RATE           (60.0f * 0.017453292519943295f) /* 参考摆角速率 60°/s */
+#define REC_SWING_LEN_RATE       1.80f   /* 腿长参考速率 1.8 m/s */
+#define REC_SWING_STUCK_RATE     (15.0f * 0.017453292519943295f) /* 卡死判据 |θdot|<15°/s */
+#define REC_SWING_STUCK_ERR      (10.0f * 0.017453292519943295f) /* 卡死判据 |θ-θswing|>10° */
+/* 退出: 两腿各自在 80°±15° 内; 同时保留左右腿偏差门 <15°,
+ * 防止一条腿已到位另一条还留在前面. */
+#define REC_SWING_ARRIVE_ERR     (15.0f * 0.017453292519943295f) /* 相对目标允许误差 ±15° */
+#define REC_SWING_SYNC_ERR       (15.0f * 0.017453292519943295f) /* 左右腿摆角偏差 <15° */
+#define REC_SWING_VERTICAL_ERR   (10.0f * 0.017453292519943295f) /* BackToVertical 到位判据 */
+#define REC_SWING_MIN_LEN        0.110f  /* 脱困收腿到 110mm */
+#define REC_SWING_STUCK_TIME     0.60f   /* 连续卡死 600ms */
+#define REC_SWING_PITCH_MAX      0.80f   /* 退出姿态门: |pitch| < 0.80 rad + 余量 */
+#define REC_SWING_ROLL_MAX       0.60f   /* 退出姿态门: |roll|  < 0.60 rad + 余量 */
+#define REC_SWING_EXIT_ANGLE     (85.0f * 0.017453292519943295f) /* 摆到 |swing|<85° 即可卸力交 DrawBack */
+#define REC_SWING_JOINT_KP       28.0f   /* Swing 只摆腿不承重; 2026-12-23 20→28 提高摆腿/锁腿刚度 */
+#define REC_SWING_JOINT_KD       2.0f    /* 2026-12-23 1.5→2.0 配套阻尼 */
+/* 1=Swing 阶段(两腿伸到 l_max 并向后摆预备角).
+ * 实车反馈一开始摆腿时关节环振荡噪声大(旧版无 Swing 在 DrawBack 初始
+ * 摆腿也存在); Swing 摆到 |swing|<85° 即卸力并交 DrawBack, 不再顶到 80°. */
+#ifndef REC_FALL_SWING_ENABLE
+#define REC_FALL_SWING_ENABLE 1
+#endif
+
 /* ---- 关节位置环 ---- */
-#define REC_JOINT_KP              40.0f   /* N·m/rad */
-#define REC_JOINT_KI              20.0f   /* N·m/(rad·s) */
+#define REC_JOINT_KP              48.0f   /* N·m/rad, 2026-12-23 40→48 */
+#define REC_JOINT_KI              24.0f   /* N·m/(rad·s), 2026-12-23 20→24 */
 #define REC_JOINT_I_MAX           0.25f   /* rad·s, 积分限幅 */
 #define REC_JOINT_I_ERR           0.08f   /* rad, 只在接近目标时积分 (反饱和) */
-#define REC_JOINT_KD              3.0f    /* N·m·s/rad */
+#define REC_JOINT_KD              3.6f    /* N·m·s/rad, 2026-12-23 3.0→3.6 */
 #define REC_JOINT_TMAX            30.0f   /* N·m, 与 OutputMap 关节限幅一致 */
 
 /* ---- DrawBack ---- */
-#define REC_DRAW_SWING_RATE       (90.0f * 0.017453292519943295f) /* rad/s, 再加快摆腿参考 */
+#define REC_DRAW_SWING_RATE       (60.0f * 0.017453292519943295f) /* rad/s, 降速减小齿轮冲击噪声 */
+/* 摆腿优先门: 摆角大时完全不管腿长, 让车重自然压腿, 所有关节力矩给摆角;
+ * 摆到接近竖直 (~20°开始, ~8.6°全开) 再缓慢接回腿长环主动收腿。 */
+#define REC_DRAW_FOLD_START       0.35f  /* rad (~20°) */
+#define REC_DRAW_FOLD_FULL        0.15f  /* rad (~8.6°) */
 #define REC_DRAW_LEN_RATE         0.80f
 #define REC_DRAW_KICK_ANGLE       0.0349f /* -2°: 大俯仰段的摆角目标 (原来 0.20rad=-11.5°, 腿推不到) */
-#define REC_DRAW_SWING_KP         240.0f /* N·m/rad, 大幅加大摆矩 */
-#define REC_DRAW_SWING_KD         10.0f  /* N·m·s/rad */
-#define REC_DRAW_SWING_KV         20.0f  /* N·m/(rad/s), 参考角速度前馈加大 */
-/* DrawBack 摆角积分: 不同载重 (满载 2kg 偏置) 下纯 PD 有静差, 腿可能
- * 停在目标角前面"转不动"; 积分消除载重相关稳态误差, 带抗饱和. */
-#define REC_DRAW_SWING_KI         150.0f /* N·m/(rad·s), 大积分破静摩擦 */
-#define REC_DRAW_SWING_I_MAX      0.50f  /* rad·s, 积分限幅加大 */
+#define REC_DRAW_SWING_KP         80.0f  /* N·m/rad, 降增益避免摆腿高频极限环 */
+#define REC_DRAW_SWING_KD         4.0f   /* N·m·s/rad */
 #define REC_DRAW_STAND_SWING     (-0.0349f) /* -2°: 最终姿态略向前压, 增加轮地接触 */
-#define REC_DRAW_SWING_M_MAX      30.0f  /* N·m, 上限对齐关节 30 N·m */
-#define REC_DRAW_FF_RATE          6.0f   /* 重力前馈 0->1 的爬升率 /s, 加快顶升建立 */
-/* 1 = 到达 110/0deg 后原地保持, 不交接 LQR (测试平台是否稳得住) */
+#define REC_DRAW_SWING_M_MAX      24.0f  /* N·m, 限扭减小摆角冲击声 */
+#define REC_DRAW_FF_RATE          2.0f   /* 重力前馈 0->1 的爬升率 /s */
 #ifndef RECOVERY_HOLD_AT_STAND
 #define RECOVERY_HOLD_AT_STAND    0
 #endif
@@ -74,9 +100,9 @@
 #define REC_DRAW_SMALL_SWING      0.2617994f /* 15°: 摆角在此内才允许腿长到 100mm */
 #define REC_DRAW_FINAL_LEN        0.100f  /* 摆角 ±10° 内允许收到 100mm */
 #define REC_DRAW_FINAL_LEN_TOL    0.020f  /* 110mm 稳定容差 */
-#define REC_DRAW_FF_START_LEN     0.200f /* 低于此腿长开始按长度进度介入 (提前建立) */
-#define REC_DRAW_FF_ANG_START     1.25f   /* ~71.6°, 更早介入顶升 */
-#define REC_DRAW_FF_ANG_FULL      0.80f   /* ~45.8°, 收腿开始即接近满前馈 */
+#define REC_DRAW_FF_START_LEN     0.160f /* 低于此腿长开始按长度进度介入 */
+#define REC_DRAW_FF_ANG_START     0.80f   /* ~45.8°, 超过它前馈=0 */
+#define REC_DRAW_FF_ANG_FULL      0.55f   /* ~31.5°, 低于它满前馈 (车体倾斜 20° 时腿仍能撑起) */
 #define REC_DRAW_SHORT_LEN        0.130f  /* 不再收短: 保持交接高度 130mm, 腿要撑住车体 */
 #define REC_DRAW_LEN_TOL          0.05f
 #define REC_DRAW_LEN_DIFF         0.04f
@@ -85,8 +111,6 @@
 #define REC_DRAW_PITCH_RATE       0.15f      /* rad/s: 必须等收腿/摆腿稳定后再交接 */
 #define REC_DRAW_ROLL             0.3490659f  /* 20° */
 #define REC_DRAW_WHEEL_TORQUE     0.00f
-/* DrawBack 轮子平衡律直接用 SIMPLE_BALANCE 的整定值:
- * u = -(80·θb + 6·θ̇b + 40·v), 轮矩 ±3. 手调小增益会前后跑飞。 */
 #define REC_DRAW_WHEEL_PITCH_KP2  80.0f
 #define REC_DRAW_WHEEL_PITCH_KD2  6.0f
 #define REC_DRAW_WHEEL_MAX2       3.0f  /* 保持 3Nm */
@@ -109,7 +133,8 @@ static float rec_clamp(float v, float lo, float hi)
 static void rec_joint_track(FsmRecovery_t *r, const ChassisEstimator_t *est,
                             const float len[CHASSIS_LEG_NUM],
                             const float sw[CHASSIS_LEG_NUM], float dt,
-                            uint8_t use_integral, float kp, float kd)
+                            uint8_t use_integral, float kp, float kd,
+                            uint8_t use_rotary)
 {
     float q_set[4];
     int i, j;
@@ -119,7 +144,35 @@ static void rec_joint_track(FsmRecovery_t *r, const ChassisEstimator_t *est,
         int f = (i == LEG_SIDE_RIGHT) ? 0 : 2;
         float front, rear;
         float l = rec_clamp(len[i], LEG_KIN_LEN_MIN, LEG_KIN_LEN_MAX);
-        LegKinematics_Inverse((LegSide_e)i, l, sw[i], &front, &rear);
+        if (use_rotary)
+        {
+            /* Recovery 使用 LegKinematics_ForwardRotary: 前关节是整条腿的
+             * 连续转动角 (swing 展开), 后关节决定腿长. 普通 Inverse 对
+             * >±180° 的展开角不适用, 这里按旋转模型反解:
+             *   1) 先求使 ForwardRotary(anchor, rear).length = l 的 rear
+             *   2) 由 swing(front) = swing(0) + front 得 front */
+            LegVirtual_t v;
+            LegKinematics_Inverse((LegSide_e)i, l, 0.0f, &front, &rear);
+            {
+                int iter;
+                for (iter = 0; iter < 5; ++iter)
+                {
+                    float e, d;
+                    LegKinematics_ForwardRotary((LegSide_e)i, 0.0f, rear, &v);
+                    e = l - v.length;
+                    d = v.jacobian[0][1];
+                    if (fabsf(e) < 1.0e-5f || fabsf(d) < 1.0e-7f)
+                        break;
+                    rear += rec_clamp(e / d, -0.3f, 0.3f);
+                }
+            }
+            LegKinematics_ForwardRotary((LegSide_e)i, 0.0f, rear, &v);
+            front = sw[i] - v.swing;
+        }
+        else
+        {
+            LegKinematics_Inverse((LegSide_e)i, l, sw[i], &front, &rear);
+        }
         q_set[f] = front;
         q_set[f + 1] = rear;
     }
@@ -373,6 +426,15 @@ static int rec_fall_step(FsmRecovery_t *r, ChassisCtx_t *ctx,
         }
     }
 
+    /* 上台阶 Return 后进入 Recovery: 如果进入时姿态、角速率和双轮触地
+     * 已经满足 Recovery 交接判据, 说明不需要翻身/DrawBack, 直接走
+     * Recovery 的交接复位返回 MATURE; 否则继续常规倒地恢复流程。 */
+    if (r->phase == FSM_RECOVERY_FALL_INIT &&
+        ctx->last_mode == CHASSIS_MODE_STEP && upright_ready &&
+        detect != 0 && detect->on_ground[0] && detect->on_ground[1] &&
+        !detect->liftoff)
+        return rec_return(r, ctx);
+
     switch (r->phase)
     {
     case FSM_RECOVERY_FALL_INIT:
@@ -426,7 +488,7 @@ static int rec_fall_step(FsmRecovery_t *r, ChassisCtx_t *ctx,
                 sw_tgt[1] += rock;   /* leg[1] = 右 */
             }
             rec_joint_track(r, est, len_tgt, sw_tgt, dt, 0U,
-                            REC_JOINT_KP, REC_JOINT_KD);
+                            REC_JOINT_KP, REC_JOINT_KD, 0U);
             r->output_valid = 1U;
             ctx->ref.leg_len[0] = ctx->ref.leg_len[1] = LEG_KIN_LEN_MAX;
             ctx->ref.leg_swing[0] = sw_tgt[0];
@@ -499,7 +561,7 @@ static int rec_fall_step(FsmRecovery_t *r, ChassisCtx_t *ctx,
         {
             /* 姿态又倒了: 回 TurnOver 重新找支撑, 本拍保持姿态 */
             rec_joint_track(r, est, len_tgt, sw_tgt, dt, 0U,
-                            REC_JOINT_KP, REC_JOINT_KD);
+                            REC_JOINT_KP, REC_JOINT_KD, 0U);
             r->output_valid = 1U;
             r->phase = FSM_RECOVERY_FALL_TURN_OVER;
             r->over_cnt = 0U;
@@ -514,12 +576,123 @@ static int rec_fall_step(FsmRecovery_t *r, ChassisCtx_t *ctx,
             {
                 /* 等云台 yaw 对齐朝前/朝后: 保持当前姿态 */
                 rec_joint_track(r, est, len_tgt, sw_tgt, dt, 0U,
-                                REC_JOINT_KP, REC_JOINT_KD);
+                                REC_JOINT_KP, REC_JOINT_KD, 0U);
                 r->output_valid = 1U;
                 break;
             }
         }
-        /* 对齐完成或超时, 且翻正稳定: 初始化 DrawBack 参考, 当拍直接执行 (fall through) */
+#if REC_FALL_SWING_ENABLE
+        /* 对齐完成或超时, 且翻正稳定: 进入 Swing, 初始化两腿各自的
+         * 摆角/腿长参考与卡死状态 (文档 13.6 SwingPhase 两腿独立). */
+        r->phase = FSM_RECOVERY_FALL_SWING;
+        r->phase_timer = 0.0f;
+        for (i = 0; i < 4; ++i)
+            r->joint_integ[i] = 0.0f;
+        for (i = 0; i < CHASSIS_LEG_NUM; ++i)
+        {
+            r->swing_stuck[i] = 0U;
+            r->swing_escape[i] = 0U;
+            r->stuck_timer[i] = 0.0f;
+            r->fall_swing[i] = isfinite(est->joints.leg[i].swing)
+                                   ? est->joints.leg[i].swing : 0.0f;
+            /* 预备角 80° 在展开角上有 ±2π 分支; 从车前方(<0)摆动时必须
+             * 经车上方 (-180° 附近) 绕到 -280°(≡+80°), 不能穿过下方 0°. */
+            r->swing_target[i] = (r->fall_swing[i] < 0.0f)
+                                     ? (REC_SWING_ANGLE - REC_SWING_TWO_PI)
+                                     : REC_SWING_ANGLE;
+            r->len_ref[i] = isfinite(est->joints.leg[i].length)
+                                ? est->joints.leg[i].length : LEG_KIN_LEN_MAX;
+        }
+        /* fall through */
+
+    case FSM_RECOVERY_FALL_SWING:
+        r->phase_timer += dt;
+        for (i = 0; i < CHASSIS_LEG_NUM; ++i)
+        {
+            const LegState_t *leg = &est->joints.leg[i];
+            float l_now = isfinite(leg->length) ? leg->length : LEG_KIN_LEN_MAX;
+            float sw_now = isfinite(leg->swing) ? leg->swing : 0.0f;
+            float swd = isfinite(leg->swing_dot) ? leg->swing_dot : 0.0f;
+            /* Swing 只摆腿, 腿不承重也不伸缩: 腿长参考保持进入时实测值. */
+            float tgt_len = r->len_ref[i];
+            float tgt_sw = r->swing_target[i];
+            float escape_vert = (r->swing_target[i] < 0.0f)
+                                    ? -REC_SWING_PI : REC_SWING_PI;
+            float step_sw = REC_SWING_RATE * dt;
+            float step_len = REC_SWING_LEN_RATE * dt;
+
+            if (r->swing_escape[i] == 1U)
+            {
+                /* BackToVertical: 只转到上方垂直 (±180°), 不收腿 */
+                tgt_sw = escape_vert;
+                if (fabsf(remainderf(sw_now - escape_vert,
+                                     REC_SWING_TWO_PI)) < REC_SWING_VERTICAL_ERR)
+                    r->swing_escape[i] = 2U;
+            }
+            else if (r->swing_escape[i] == 2U)
+            {
+                /* ToFinal: 保持当前腿长, 以 60°/s 转向预备角 */
+                tgt_sw = r->swing_target[i];
+            }
+
+            /* 摆角/腿长参考限速 (每腿独立) */
+            if (tgt_sw > r->fall_swing[i] + step_sw)
+                r->fall_swing[i] += step_sw;
+            else if (tgt_sw < r->fall_swing[i] - step_sw)
+                r->fall_swing[i] -= step_sw;
+            else
+                r->fall_swing[i] = tgt_sw;
+
+            if (tgt_len > r->len_ref[i] + step_len)
+                r->len_ref[i] += step_len;
+            else if (tgt_len < r->len_ref[i] - step_len)
+                r->len_ref[i] -= step_len;
+            else
+                r->len_ref[i] = tgt_len;
+
+            /* 式123 卡死判据: 腿伸长态 && 几乎不转 && 未到目标 -> 600ms */
+            if (r->swing_escape[i] == 0U && !r->swing_stuck[i] &&
+                l_now > 0.30f &&
+                fabsf(swd) < REC_SWING_STUCK_RATE &&
+                fabsf(remainderf(sw_now - r->swing_target[i],
+                                 REC_SWING_TWO_PI)) > REC_SWING_STUCK_ERR)
+                r->stuck_timer[i] += dt;
+            else if (r->swing_escape[i] == 0U)
+                r->stuck_timer[i] = 0.0f;
+
+            if (r->swing_escape[i] == 0U && !r->swing_stuck[i] &&
+                r->stuck_timer[i] >= REC_SWING_STUCK_TIME)
+            {
+                r->swing_stuck[i] = 1U;
+                r->swing_escape[i] = 1U; /* BackToVertical */
+                r->stuck_timer[i] = 0.0f;
+            }
+
+            len_tgt[i] = r->len_ref[i];
+            sw_tgt[i] = r->fall_swing[i];
+            ctx->ref.leg_len[i] = len_tgt[i];
+            ctx->ref.leg_swing[i] = sw_tgt[i];
+            ctx->ref.leg_swing_dot[i] = 0.0f;
+        }
+        rec_joint_track(r, est, len_tgt, sw_tgt, dt, 0U,
+                        REC_SWING_JOINT_KP, REC_SWING_JOINT_KD, 1U);
+        r->output_valid = 1U;
+
+        /* Swing 只要求摆到 |swing|<90° 即完成, 直接交给 DrawBack
+         * (DrawBack 首拍 soft≈0, 相当于平滑卸力). */
+        {
+            float sw0 = isfinite(est->joints.leg[0].swing)
+                            ? remainderf(est->joints.leg[0].swing,
+                                         REC_SWING_TWO_PI) : 9.0f;
+            float sw1 = isfinite(est->joints.leg[1].swing)
+                            ? remainderf(est->joints.leg[1].swing,
+                                         REC_SWING_TWO_PI) : 9.0f;
+            if (!(fabsf(sw0) < REC_SWING_EXIT_ANGLE &&
+                  fabsf(sw1) < REC_SWING_EXIT_ANGLE))
+                break;
+        }
+#endif
+        /* 摆腿到位: 初始化 DrawBack 参考, 当拍直接执行 (fall through) */
         r->phase = FSM_RECOVERY_FALL_DRAW_BACK;
         r->phase_timer = 0.0f;
         r->draw_time = 0.0f;
@@ -551,9 +724,6 @@ static int rec_fall_step(FsmRecovery_t *r, ChassisCtx_t *ctx,
          *   压到腿上时才把体重托住, 不会一开始就用空载 FF 把车顶飞。
          *   摆角用虚拟摆矩 PD 跟踪 0; |pitch|>0.20 时给反向 ±0.20 压车头。
          *   轮矩在附着限 ±2N·m 内参与正起 (轮子是支点, 不能只当稳定器)。 */
-        /* 阶段0的参考目标是 REC_DRAW_STAND_SWING (-0.0349 rad), 阈值
-         * 0.02 在初始摆角为负时永远无法满足 (参考停在 -0.0349, |.|=0.0349),
-         * 会卡在 DrawBack 永远不交接; 放宽到 0.05 覆盖该目标偏移。 */
         if (r->draw_stage == 0U &&
             fabsf(r->fall_swing[0]) < 0.05f &&
             fabsf(r->fall_swing[1]) < 0.05f)
@@ -598,26 +768,12 @@ static int rec_fall_step(FsmRecovery_t *r, ChassisCtx_t *ctx,
             for (i = 0; i < CHASSIS_LEG_NUM; ++i)
             {
                 float over = est->joints.leg[i].length - r->len_ref[i];
-                /* 用 (位置误差 + T*腿长速率) 做过冲边界:
-                 * 向外伸时提前撤前馈、向内收时延迟撤前馈，相当于给
-                 * 腿长前馈加阻尼。之前只按位置误差 5mm 窗口直接撤力，
-                 * 等效刚度太高（~15Hz），实车会先稳住随后进入腿长振荡；
-                 * 加 60ms 速率领先后再收敛，同时仍能保证压回 110mm。 */
-                float e_eff = over + 0.060f * r->fall_len_rate_f[i];
-                /* 腿长低于参考(需要伸出/压地)时平滑补足前馈与助力，
-                 * 避免长腿段 len_prog 或大摆角段 ang_prog 把输出锁成 0，
-                 * 导致目标加大后腿伸不出去。 */
-                if (e_eff < 0.0f)
+                float ldot = est->joints.leg[i].length_dot;
+                /* 只在腿真的向外过冲时衰减前馈; 收腿参考下降时实际腿长
+                 * 暂时大于 ref 是正常滞后, 不能把支撑前馈清零. */
+                if (over > 0.0f && isfinite(ldot) && ldot > 0.02f)
                 {
-                    float ext = rec_clamp(-e_eff / 0.020f, 0.0f, 1.0f);
-                    if (ext > ff_tgt) ff_tgt = ext;
-                }
-                /* 腿长已经超过参考时撤掉前馈，避免重力前馈反向把腿
-                 * 撑长，导致目标 110mm 压不下来；不再要求 ldot>0.02，
-                 * 静止卡在目标上方同样要撤力。 */
-                else
-                {
-                    float sc = 1.0f - e_eff / 0.015f;
+                    float sc = 1.0f - over / 0.030f;
                     if (sc < 0.0f) sc = 0.0f;
                     if (sc < ff_tgt) ff_tgt = sc;
                 }
@@ -659,9 +815,31 @@ static int rec_fall_step(FsmRecovery_t *r, ChassisCtx_t *ctx,
                 float sw_goal = (r->draw_stage == 1U) ?
                                 -copysignf(REC_DRAW_KICK_ANGLE, pitch) :
                                 REC_DRAW_STAND_SWING;
-                float sw_ref, sw_ref_dot, m;
-                float prev_sw_ref = r->fall_swing[i];
-                float l_ref = r->len_ref[i] +
+                float sw_ref, m, l_ref;
+                /* 摆角优先: 摆角还大 (>~20°) 时腿长环/解耦/气弹簧全部关闭,
+                 * 关节力矩 100% 留给摆角环; 让车重自然把腿压短, len_ref
+                 * 跟随实测压缩腿长. 摆到 ~20°→8.6° 再按 fold_gate 缓慢
+                 * 接回腿长环主动收腿(此时摆动所需力矩已小, 腿长也容易卡住). */
+                float sw_abs = fmaxf(fabsf(est->joints.leg[0].swing),
+                                     fabsf(est->joints.leg[1].swing));
+                float fold_gate = rec_clamp(
+                    (REC_DRAW_FOLD_START - sw_abs) /
+                    (REC_DRAW_FOLD_START - REC_DRAW_FOLD_FULL), 0.0f, 1.0f);
+                if (fold_gate <= 0.0f)
+                {
+                    float l_now = est->joints.leg[i].length;
+                    if (isfinite(l_now))
+                        r->len_ref[i] = rec_clamp(l_now, LEG_KIN_LEN_MIN,
+                                                  LEG_KIN_LEN_MAX);
+                }
+                else
+                {
+                    float l_tgt = RECOVERY_HANDOVER_LENGTH_M;
+                    float l_rate = REC_DRAW_LEN_RATE * fold_gate;
+                    r->len_ref[i] += rec_clamp(l_tgt - r->len_ref[i],
+                                               -l_rate * dt, l_rate * dt);
+                }
+                l_ref = r->len_ref[i] +
                     ((i == LEG_SIDE_LEFT) ? r->roll_off : -r->roll_off);
                 {
                     float len_floor =
@@ -674,81 +852,30 @@ static int rec_fall_step(FsmRecovery_t *r, ChassisCtx_t *ctx,
                                               -REC_DRAW_SWING_RATE * dt,
                                               REC_DRAW_SWING_RATE * dt);
                 sw_ref = r->fall_swing[i];
-                sw_ref_dot = isfinite(dt) && dt > 1.0e-6f ?
-                             (sw_ref - prev_sw_ref) / dt : 0.0f;
-                /* 腿长参考也要限速: 直接把 130 丢给 LegLengthCtrl 会让
-                 * PID 看到 0.2m 误差一把全力收腿, 轮子被甩得飞转 (车体
-                 * 却没动) → s_dot 假速度触发 stop=2 硬停。 */
-                float sw_abs = fmaxf(fabsf(est->joints.leg[0].swing),
-                                     fabsf(est->joints.leg[1].swing));
-                float fold_gate = rec_clamp(
-                    (0.80f - sw_abs) / (0.80f - 0.30f), 0.0f, 1.0f);
+                if (fold_gate > 0.0f)
                 {
-                    /* 全 DrawBack 段目标 110mm, 收腿速率随摆角渐进:
-                     * 摆角大时气体弹簧外撑力很大, 若同时抢收腿会把关节
-                     * 30 N·m 全部吃掉 (实测 168mm/62° 卡死, 摆角到不了 0).
-                     * 先让摆角在长腿段降下来 (此时气体弹簧力小/反向),
-                     * 摆角 <~46° 后逐步恢复 0.8m/s 收腿。
-                     * 反向(目标比当前参考大, 需要伸出压地)不受摆角门限制,
-                     * 否则目标加大后被 fold_gate=0 直接锁死。 */
-                    float l_tgt = RECOVERY_HANDOVER_LENGTH_M;
-                    float l_gate = (l_tgt > r->len_ref[i]) ? 1.0f : fold_gate;
-                    float l_rate = REC_DRAW_LEN_RATE * l_gate;
-                    r->len_ref[i] += rec_clamp(l_tgt - r->len_ref[i],
-                                               -l_rate * dt, l_rate * dt);
-                }
-                /* 摆腿回中阶段（fold_gate=0，摆角还大于约46°）通常只让关节
-                 * 出力给摆角，避免气弹簧补偿占用摆矩预算；但若实测腿长
-                 * 低于参考(需要伸出/压地，含目标加大后的状态)，腿长环必须
-                 * 继续工作，否则目标加大后腿伸不出去。 */
-                {
-                    uint8_t extend_req =
-                        (l_ref > est->joints.leg[i].length + 0.010f) ? 1U : 0U;
-                    if (fold_gate > 0.0f || extend_req)
+                    lc->swing_only[i] = 0U;
+                    /* 与台架一致: DM 反馈 500Hz, 腿长 PID 也在 500Hz 更新;
+                     * 1kHz 更新会让 D 项在两次相同测量间跳变 (台架注释实测
+                     * 高频振荡), 力抖起来, 腿长反而控不住。 */
+                    if ((r->io.tick % 2U) == 0U)
                     {
-                        /* 与台架一致: DM 反馈 500Hz, 腿长 PID 也在 500Hz 更新;
-                         * 1kHz 更新会让 D 项在两次相同测量间跳变 (台架注释实测
-                         * 高频振荡), 力抖起来, 腿长反而控不住。 */
-                        if ((r->io.tick % 2U) == 0U)
-                            (void)LegLengthCtrl_Update(
-                                lc, i, &est->joints.leg[i], l_ref, 0.002f);
-                    }
-                    else
-                    {
-                        lc->force[i] = 0.0f;
-                        lc->moment[i] = 0.0f;
+                        (void)LegLengthCtrl_Update(lc, i, &est->joints.leg[i],
+                                                   l_ref, 0.002f);
+                        lc->force[i] *= fold_gate;
                     }
                 }
+                else
                 {
-                    float sw_err = sw_ref - est->joints.leg[i].swing;
-                    float integ = r->fall_swing_integ[i];
-                    float m0 = -(REC_DRAW_SWING_KP *
-                                     (est->joints.leg[i].swing - sw_ref) +
-                                 REC_DRAW_SWING_KD * r->fall_swing_rate_f[i])
-                               + REC_DRAW_SWING_KV * sw_ref_dot;
-                    /* 斜坡跟踪阶段 (参考角速度大) 不做积分, 并快速衰减旧积分:
-                     * 否则跟踪滞后的积分会和 KV 前馈叠加, 到目标后来回过冲晃动.
-                     * 参考停稳后再积分, 用来克服不同载重下的静态摆矩偏差. */
-                    uint8_t ref_moving = (fabsf(sw_ref_dot) > 0.05f) ? 1U : 0U;
-                    if (ref_moving)
-                    {
-                        integ *= expf(-dt / 0.15f);
-                    }
-                    else if (fabsf(sw_err) > 0.002f)
-                    {
-                        float integ_next = rec_clamp(
-                            integ + sw_err * dt,
-                            -REC_DRAW_SWING_I_MAX, REC_DRAW_SWING_I_MAX);
-                        /* 用包含 soft 与重力前馈后的实际输出做抗饱和. */
-                        float m_unc = soft * (m0 + REC_DRAW_SWING_KI * integ_next +
-                                              lc->moment[i]);
-                        if (!((m_unc > REC_DRAW_SWING_M_MAX && sw_err > 0.0f) ||
-                              (m_unc < -REC_DRAW_SWING_M_MAX && sw_err < 0.0f)))
-                            integ = integ_next;
-                    }
-                    r->fall_swing_integ[i] = integ;
-                    m = m0 + REC_DRAW_SWING_KI * integ;
+                    lc->swing_only[i] = 1U;
+                    lc->force[i] = 0.0f;
+                    lc->moment[i] = 0.0f;
+                    lc->gas_moment[i] = 0.0f;
+                    lc->gas_front_torque[i] = 0.0f;
                 }
+                m = -(REC_DRAW_SWING_KP *
+                          (est->joints.leg[i].swing - sw_ref) +
+                      REC_DRAW_SWING_KD * r->fall_swing_rate_f[i]);
                 /* 重力前馈摆矩: 地面反力 -N l sinθ (θ>0 时把腿继续往后
                  * 推) + 腿自重 m_l g lb sin(θ+phi_b)。恢复阶段没有 LQR
                  * 的 u_d 配平, 必须由摆角环叠加; 已含 gravity_scale 门控
@@ -892,6 +1019,9 @@ void FsmRecovery_Enter(FsmRecovery_t *r, ChassisCtx_t *ctx)
     {
         r->fall_swing[k] = 0.0f;
         r->fall_swing_integ[k] = 0.0f;
+        r->swing_stuck[k] = 0U;
+        r->swing_escape[k] = 0U;
+        r->swing_target[k] = 0.0f;
         r->fall_len_rate_f[k] = 0.0f;
         r->fall_swing_rate_f[k] = 0.0f;
         r->stuck_timer[k] = 0.0f;

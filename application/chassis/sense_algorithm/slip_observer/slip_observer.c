@@ -261,3 +261,46 @@ float SlipObserver_Trust(const SlipObserver *s)
         return 0.0f;
     return fminf(s->wheel[0].trust, s->wheel[1].trust);
 }
+
+float SlipObserver_CompensatedWheelSpeed(const SlipObserver *s,
+                                         float left, float right,
+                                         float *trust_out)
+{
+    float w0, w1, sum;
+    if (trust_out != 0)
+        *trust_out = 0.0f;
+    if (s == 0 || !isfinite(left) || !isfinite(right))
+        return 0.0f;
+
+    /* 每轮独立权重: 确认打滑(active)直接剔除; 刚开始失配(raw)先降权到 25%,
+     * 避免单轮压弹丸/凸起瞬间把坏轮混进平均值. */
+    w0 = s->wheel[0].valid ? s->wheel[0].trust : 0.0f;
+    w1 = s->wheel[1].valid ? s->wheel[1].trust : 0.0f;
+    if (s->wheel[0].active)
+        w0 = 0.0f;
+    else if (s->wheel[0].raw)
+        w0 *= 0.25f;
+    if (s->wheel[1].active)
+        w1 = 0.0f;
+    else if (s->wheel[1].raw)
+        w1 *= 0.25f;
+    if (!isfinite(w0) || w0 < 0.0f)
+        w0 = 0.0f;
+    if (!isfinite(w1) || w1 < 0.0f)
+        w1 = 0.0f;
+    if (w0 > 1.0f)
+        w0 = 1.0f;
+    if (w1 > 1.0f)
+        w1 = 1.0f;
+    sum = w0 + w1;
+    if (sum <= 1.0e-4f)
+    {
+        /* 两轮都被判打滑: 不提供轮速观测, 让 SpeedKF 用 IMU 加速度预测. */
+        if (trust_out != 0)
+            *trust_out = 0.0f;
+        return 0.5f * (left + right);
+    }
+    if (trust_out != 0)
+        *trust_out = fmaxf(w0, w1);
+    return (w0 * left + w1 * right) / sum;
+}

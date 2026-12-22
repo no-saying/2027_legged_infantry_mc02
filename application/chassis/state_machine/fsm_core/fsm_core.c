@@ -177,8 +177,14 @@ void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
 #if CHASSIS_FSM_SPECIAL_ACTIONS
     fsm->events.need_jump = (mode == CHASSIS_MODE_MATURE && detect->need_jump &&
                              detect->jump_allowed) ? 1U : 0U;
+    if (detect->cross_bank[0] || detect->cross_bank[1])
+        fsm->cross_bank_grace = 0.0f;
+    else if (fsm->cross_bank_grace > 0.0f)
+        fsm->cross_bank_grace -= dt;
     fsm->events.need_flight = (mode == CHASSIS_MODE_MATURE &&
                                (detect->need_flight || detect->liftoff) &&
+                               !(detect->cross_bank[0] || detect->cross_bank[1]) &&
+                               fsm->cross_bank_grace <= 0.0f &&
                                fsm->mature.land_tick == 0U) ? 1U : 0U;
     fsm->events.need_step = (mode == CHASSIS_MODE_MATURE && detect->need_step &&
                              detect->step_allowed) ? 1U : 0U;
@@ -275,7 +281,12 @@ void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
         default:
             break;
         }
-        target = done ? CHASSIS_MODE_MATURE : mode;
+        /* 上台阶 Return 后先进入 Recovery 做完整检测/起身交接,
+         * Recovery 完成后再由它交给 MATURE。 */
+        if (mode == CHASSIS_MODE_STEP && done)
+            target = CHASSIS_MODE_MATURE;
+        else
+            target = done ? CHASSIS_MODE_MATURE : mode;
     }
     else
     {
@@ -286,12 +297,20 @@ void FsmCore_Step(FsmCore_t *fsm, ChassisCtx_t *ctx,
          * already won arbitration above. */
         /* 倒地不再自动进入 Recovery: 统一进 DEAD 断输出，
          * Recovery 只能由操作手 SD 0->353 手动触发/重发。 */
+        uint8_t fall_dead = 0U;
 #if CHASSIS_RECOVERY_FALL_SEQ
-        if (detect->fault == FAULT_FALLEN)
-            target = CHASSIS_MODE_DEAD;
+        fall_dead = (detect->fault == FAULT_FALLEN) ? 1U : 0U;
+#endif
+#if CHASSIS_STANDUP_IN_RECOVERY
+        /* 显式 Recovery 请求优先于倒地 DEAD 判据: 否则倒地时
+         * SD 0->353 会被 FAULT_FALLEN 分支吃掉, 永远进不了 Recovery. */
+        if (fsm->recovery_request)
+            target = CHASSIS_MODE_RECOVERY;
         else
 #endif
-        if (fsm->events.need_jump)
+        if (fall_dead)
+            target = CHASSIS_MODE_DEAD;
+        else if (fsm->events.need_jump)
             target = CHASSIS_MODE_JUMP;
         else if (fsm->events.need_flight)
             target = CHASSIS_MODE_FLIGHT;

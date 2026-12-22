@@ -61,7 +61,11 @@ void AlarmSetStatus(BuzzzerInstance *buzzer, AlarmState_e state);
 /* 非阻塞音乐播放: music 为 (音符枚举, 时值) 字节序列, 0xFF 结束.
  * BuzzerTask() 在 100 Hz Daemon 任务中推进音符和休止, 不阻塞任务. */
 void Buzzer_PlayMusic(const uint8_t *music);
+void Buzzer_PlayMusicWithSpeed(const uint8_t *music, uint16_t speed);
 void Buzzer_StopMusic(void);
 void Buzzer_PlayDefaultMusic(void); /* 默认曲目《春日影》 */
 uint8_t Buzzer_IsMusicPlaying(void);
+/* 条件播放: want_play=1 时循环默认曲目, =0 时立即停止.
+ * 云台板在 BuzzerTask 内按遥控在线状态调用; 底盘板按离地状态调用. */
+void Buzzer_SetMusicWanted(uint8_t want_play);
 #endif // !BUZZER_H

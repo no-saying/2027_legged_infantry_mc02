@@ -18,7 +18,7 @@ class StepUpTests(unittest.TestCase):
         last = None
         result = None
         speed = 0.3
-        for k in range(7400):
+        for k in range(10000):
             if last == MODES['mature'] and k > 2000:
                 speed = 0.0
             values, result = scene.step(fsm, speed=speed, yaw_rate=0.)

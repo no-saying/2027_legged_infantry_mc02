@@ -12,6 +12,8 @@
 /* Detection and Mature reference generation share the same pitch offset. */
 #define CROSS_BANK_PITCH_BIAS_RAD (2.0f * 0.017453292519943295f)
 #define CROSS_BANK_PITCH_BIAS_RATE_RAD_S (120.0f * 0.017453292519943295f)
+#define CROSS_BANK_LEG_REF 0.10f
+#define CROSS_BANK_WHEEL_BIAS 4.0f
 
 typedef struct
 {
@@ -28,6 +30,7 @@ typedef struct
     float timer[CHASSIS_LEG_NUM];
     float cooldown[CHASSIS_LEG_NUM];
     float prev_swing_dot[CHASSIS_LEG_NUM];
+    float grace;
     uint8_t initialized;
 } CrossBank_t;
 

@@ -65,7 +65,7 @@ const float lqr_ident_trim_swing[LQR_IDENT_GRID_N] = {0, 0};
 
 class IntegralTests(unittest.TestCase):
     def test_scheduled_table_is_left_right_reflection_symmetric(self):
-        diagnostic=Path(__file__).resolve().parents[2] / 'doc/validation/lqr_weight_retune_20261219/lqr_scheduled.json'
+        diagnostic=Path(__file__).resolve().parents[2] / 'doc/validation/lqr_translation_retune_20261221/lqr_scheduled_pos650_swing90.json'
         j=json.loads(diagnostic.read_text())
         k=np.asarray(j['K'],dtype=float)
         px=np.eye(10); px[2,2]=px[3,3]=-1.0
@@ -78,7 +78,7 @@ class IntegralTests(unittest.TestCase):
         np.testing.assert_allclose(k,mirror,rtol=0.0,atol=1e-9)
 
     def test_loaded_support_uses_each_legs_length_and_own_trim(self):
-        diagnostic=Path(__file__).resolve().parents[2] / 'doc/validation/lqr_weight_retune_20261219/lqr_scheduled.json'
+        diagnostic=Path(__file__).resolve().parents[2] / 'doc/validation/lqr_translation_retune_20261221/lqr_scheduled_pos650_swing90.json'
         design=json.loads(diagnostic.read_text())
         grid=np.array(design['leg_length_grid_m'])
         support=np.array(design['support_force_trim_n'])
@@ -93,7 +93,7 @@ class IntegralTests(unittest.TestCase):
             np.testing.assert_allclose(actual,expected,atol=1.e-5,rtol=1.e-6)
 
     def test_scheduled_gain_and_no_integral_output_match_table(self):
-        diagnostic=Path(__file__).resolve().parents[2] / 'doc/validation/lqr_weight_retune_20261219/lqr_scheduled.json'
+        diagnostic=Path(__file__).resolve().parents[2] / 'doc/validation/lqr_translation_retune_20261221/lqr_scheduled_pos650_swing90.json'
         header=Path(__file__).resolve().parents[2] / 'application/chassis/model/lqr_ident_table/lqr_ident_table.h'
         self.assertIn(hashlib.sha256(diagnostic.read_bytes()).hexdigest(), header.read_text())
         j=json.loads(diagnostic.read_text())

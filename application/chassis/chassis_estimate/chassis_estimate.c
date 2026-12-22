@@ -75,6 +75,8 @@ void ChassisEstimate_Update(Chassis_t *c, float dt)
                 c->ctx.mode == CHASSIS_MODE_JUMP) ? 1U : 0U;
     ChassisEstimator_Update(&c->estimator, &c->raw, airborne,
                             CHASSIS_RECOVERY_FALL_SEQ && c->ctx.mode == CHASSIS_MODE_RECOVERY,
+                            (c->ctx.mode == CHASSIS_MODE_MATURE &&
+                             c->ctx.work_mode == CHASSIS_WORK_GYRO) ? 1U : 0U,
                             dt, &c->ctx.state);
     if (c->ctx.mode == CHASSIS_MODE_MATURE)
         ComObserver_Update(&c->estimator.com, &c->ctx.state, &c->estimator.joints,

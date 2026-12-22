@@ -41,6 +41,7 @@ typedef struct
     uint8_t step_request;     /* 操作手请求执行一次上台阶 (SD 0->671 边沿) */
     ChassisMode_e mode;
     float mode_time;
+    float cross_bank_grace; /* 过坎结束后短时抑制误触发 Flight */
     uint8_t initialized;
 } FsmCore_t;
 

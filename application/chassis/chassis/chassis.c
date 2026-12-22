@@ -1202,6 +1202,18 @@ void ChassisTask(void)
         }
     }
 
+#ifdef CHASSIS_BOARD
+    /* 底盘板音乐: 离地(Flight 被动腾空 / Jump 空中阶段)时循环播放,
+     * 落地或其它模式停止. BuzzerTask 负责实际发声, 这里只更新条件.
+     * 云台板也会运行 ChassisTask(未初始化状态恒非 FLIGHT), 若不带板级
+     * 宏会每 1ms 把云台板离线音乐 StopMusic 掉, 导致 BuzzerTask 每
+     * 10ms 重新从第一个音符播放, 听起来是持续吱吱响. */
+    Buzzer_SetMusicWanted(
+        (chassis.ctx.mode == CHASSIS_MODE_FLIGHT ||
+         (chassis.ctx.mode == CHASSIS_MODE_JUMP &&
+          chassis.fsm.jump.phase == FSM_JUMP_AIR)) ? 1U : 0U);
+#endif
+
     /* 1 kHz 轮速统计 + 100 Hz 超电/UI/反馈 (chassis_feedback.c) */
     ChassisFeedback_WheelStats(&chassis, tick);
     ChassisFeedback_Publish(&chassis, tick);

@@ -63,9 +63,10 @@ typedef enum
 } Work_Mode_e;
 
 /* USB 接收: 底盘板解析 vx,az; 云台板解析 yaw,pitch[,fire]
- * 云台板自瞄模式 (GIMBAL_BOARD 且未定义 GIMBAL_DEBUG_ENABLE) 解析二进制帧
- * VisionToGimbal (上位机单位为弧度 rad / rad/s / rad/s^2), 解析时已换算为度制
- * (deg / deg/s / deg/s^2), 与 robot_cmd/gimbal 现有角度制一致. */
+ * 云台板自瞄模式 (GIMBAL_BOARD 且未定义 GIMBAL_DEBUG_ENABLE) 解析 SP 二进制帧
+ * VisionToGimbal (29B: 'S','P' + mode + 6*float + CRC16; 上位机单位为弧度),
+ * 解析时换算为度制 (deg / deg/s / deg/s^2), 与 robot_cmd/gimbal 现有角度制一致；
+ * 发送 GimbalToVision (43B: 'S','P' + mode + q[4] + yaw/pitch/... + CRC16). */
 typedef struct
 {
     Fire_Mode_e fire_mode;
@@ -78,6 +79,8 @@ typedef struct
     float pitch_vel; /* deg/s, 自瞄轨迹 pitch 角速度 */
     float pitch_acc; /* deg/s^2, 自瞄轨迹 pitch 角加速度 */
     uint8_t aim_mode;/* VisionToGimbal.mode: 0 不控制 / 1 控云台不开火 / 2 控云台且开火 */
+    uint8_t vision_valid; /* 视觉控制目标有效 (250ms 内有新帧) */
+    uint8_t fire_valid;   /* 视觉开火有效 (100ms 内有新帧) */
     uint8_t fire_tem;
     uint8_t estop;
     float v;
@@ -214,6 +217,9 @@ void Vision_Refree_Send(void);
 void Vision_Send_All(void);
 /* USB 调试模式: 返回当前是否有新鲜的角度目标 (yaw/pitch, deg) */
 uint8_t VisionUsbGimbalTargetActive(float *yaw_deg, float *pitch_deg);
+/* USB 调试目标的视觉前馈 (deg/s, deg/s^2), 无有效目标时输出0 */
+void VisionUsbGimbalTargetFeedforward(float *yaw_vel, float *yaw_acc,
+                                      float *pitch_vel, float *pitch_acc);
 
 /* 底盘估计/状态机 -> 主机遥测 */
 void ChassisGetHostFeedback(Chassis_Host_Feedback_s *out);
