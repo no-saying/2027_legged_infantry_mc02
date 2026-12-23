@@ -114,6 +114,27 @@ class StandupHandoverTest(unittest.TestCase):
                 self.assertEqual(list(u), [-3.*sign, -3.*sign, 12.*sign, 12.*sign])
                 self.assertLess(self.h.alpha, .1)
 
+    def test_wheel_torque_takes_over_in_10ms_while_leg_torque_keeps_50ms_ramp(self):
+        self.start()
+        self.update()
+        command = Quad(-2., 2., -3., 3.)
+        self.lib.StandupHandover_Blend(ct.byref(self.h), command)
+        self.assertEqual(list(command), [1., -1., 4., -4.])
+        for _ in range(10):
+            self.update()
+            command = Quad(-2., 2., -3., 3.)
+            self.lib.StandupHandover_Blend(ct.byref(self.h), command)
+        self.assertAlmostEqual(command[0], -2., places=6)
+        self.assertAlmostEqual(command[1], 2., places=6)
+        self.assertGreater(command[2], -3.)
+        self.assertLess(command[2], 4.)
+        for _ in range(40):
+            self.update()
+            command = Quad(-2., 2., -3., 3.)
+            self.lib.StandupHandover_Blend(ct.byref(self.h), command)
+        self.assertAlmostEqual(command[2], -3., delta=2e-6)
+        self.assertAlmostEqual(command[3], 3., delta=2e-6)
+
     def test_height_starts_without_a_step_reaches_190_and_pauses_on_load_loss(self):
         self.start()
         initial = list(self.h.height_ref)

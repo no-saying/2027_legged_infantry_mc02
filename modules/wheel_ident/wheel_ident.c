@@ -28,7 +28,7 @@ static const float s_stribeck_sweep[] = {
 #define WI_STEP_PERIOD   2000U /* 阶跃周期 2 s: 1 s 高 1 s 低 */
 #define WI_STEP_AMP      1.0f  /* 默认阶跃幅值 rad/s */
 #define WI_LOOP_PERIOD_MS 1U   /* 速度环 1kHz */
-#define WI_WHEEL_TQ_MAX 3.0f   /* 辨识期间轮矩硬限幅 (N·m) */
+#define WI_WHEEL_TQ_MAX 2.0f   /* 辨识期间轮矩硬限幅 (N·m), 台架安全限制 2 N·m */
 
 WheelIdent_t g_wheel_ident;
 
@@ -73,8 +73,9 @@ static void wi_set_speed(WheelIdent_t *wi, float v)
     }
 }
 
-/* 辨识期间把速度环输出限幅钳到 ±WI_WHEEL_TQ_MAX, 退出恢复原值。
- * 换减速箱后速度环 MaxOut 配的是 6 N·m, 辨识不能让轮子吃到 6。 */
+/* 辨识期间把速度环输出限幅钳到 ±WI_WHEEL_TQ_MAX (2 N·m), 退出恢复原值。
+ * 换减速箱后速度环 MaxOut 配的是 6 N·m; 台架辨识明确限制 2 N·m,
+ * 防止轮子堵转/阻力测试超过安全力矩。 */
 static void wi_set_speed_pid_limit(WheelIdent_t *wi, int limit)
 {
     int s;

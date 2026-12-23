@@ -10,6 +10,7 @@
 
 用法:
     python3 tools/wheel_ident/fit_stribeck.py /tmp/wheel_rtt.log
+固件速度环扫点 (WI,1,0 左 / WI,1,1 右) 期间力矩限幅为 2 N·m。
 输出直接可填入 DJI_FrictionFF_s 的参数, 另写 <输入>.stribeck.json。
 """
 import argparse
@@ -47,6 +48,21 @@ def fit_one(v, tau):
                         max_nfev=10000, xtol=1e-10, ftol=1e-10, gtol=1e-10)
     c, fs, ws, b = res.x
     rmse = float(np.sqrt(np.mean(_resid(res.x, v, tau) ** 2)))
+    # 数据没有明显 Stribeck 峰时, 无约束拟合可能给出 fs<c 或 b<0 的
+    # 非物理结果; 回退到 Coulomb+viscous (fs=c, b>=0) 的物理约束拟合。
+    if fs < c or b < 0.0:
+        sign = np.sign(v)
+
+        def resid_cv(p):
+            cc, bb = p
+            return tau - sign * (cc + bb * np.abs(v))
+
+        r2 = least_squares(resid_cv, [0.15, 0.0],
+                           bounds=([0.0, 0.0], [1.0, 0.1]),
+                           max_nfev=10000, xtol=1e-10, ftol=1e-10, gtol=1e-10)
+        c, b = float(r2.x[0]), float(r2.x[1])
+        fs, ws = c, 0.5
+        rmse = float(np.sqrt(np.mean(resid_cv(r2.x) ** 2)))
     return c, fs, ws, b, rmse
 
 
@@ -63,7 +79,9 @@ def main():
         print('没有 mode==1 的 WI 行, 检查日志/辨识是否启动', file=sys.stderr)
         return 2
 
-    side = stribeck[0]['side']
+    active_side = stribeck[0]['side']
+    # side: 0=左, 1=右, 2=双。识别单轮时另一轮 tau/v 都是 0，不能拿来拟合。
+    sides = ('L', 'R') if active_side == 2 else (('L',) if active_side == 0 else ('R',))
     # 采样率 100 Hz; 每点保持 0.5 s = 50 样本, 稳态取末尾 hold_tail 秒
     tail = max(1, int(round(args.hold_tail * 100.0)))
 
@@ -93,8 +111,15 @@ def main():
             ts = [r[tkey] for r in flat]
             summary.append((vref, side_key, steady_mean(vs), steady_mean(ts)))
 
+    # 台架辨识力矩上限现在是 ±2 N·m；检查是否有长时间顶到限幅。
+    for side_key in sides:
+        tkey = 'tauL' if side_key == 'L' else 'tauR'
+        tmax = max((abs(r[tkey]) for r in stribeck), default=0.0)
+        if tmax > 2.05:
+            print(f'[WARN] side {side_key} 记录到 |tau|={tmax:.3f} N·m > 2 N·m 限幅')
+
     # 正反分离
-    for side_key in ('L', 'R'):
+    for side_key in sides:
         v_pos, t_pos = [], []
         v_neg, t_neg = [], []
         for vref, sk, v, t in summary:

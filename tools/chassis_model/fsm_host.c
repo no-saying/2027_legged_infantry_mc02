@@ -131,6 +131,23 @@ void HostFsmMotionDebug(HostFsm *p, float values[20])
     memcpy(values,v,sizeof(v));
 }
 
+void HostFsmRecoveryReturnSeed(HostFsm *p, float wheel_speed, float state_speed,
+                               float values[4])
+{
+    if (p == 0 || values == 0) return;
+    p->estimator.odom.valid = 1U;
+    p->estimator.odom.forward = wheel_speed;
+    p->ctx.state.s = 0.42f;
+    p->ctx.state.s_dot = state_speed;
+    ChassisEstimator_RecoveryReturn(&p->estimator, &p->ctx);
+    /* rec_return() and same-tick mature_init() both reset this estimator. */
+    ChassisEstimator_RecoveryReturn(&p->estimator, &p->ctx);
+    values[0] = p->ctx.state.s;
+    values[1] = p->ctx.state.s_dot;
+    values[2] = p->estimator.kf.v;
+    values[3] = p->ctx.sensor.wheel_speed[0];
+}
+
 void HostFsmSeedMotionHistory(HostFsm *p)
 {
     /* Regression fixture only: dirty history must not survive Return. */

@@ -641,6 +641,75 @@ static void sample_from_context(const ChassisDebugCtx *c,
         ? c->handover->alpha : 0.0f;
 }
 
+/* ---- RAM 连续遥测录波 (AXI SRAM2 .diag_log) ---- */
+ChassisRamLogMeta chassis_ram_log_meta = {
+    CHASSIS_RAM_LOG_MAGIC, 1U, CHASSIS_RAM_LOG_SAMPLES,
+    CHASSIS_RAM_LOG_DIV, 0U};
+__attribute__((section(".diag_log"), aligned(32), used))
+volatile ChassisRamLogFrame chassis_ram_log[CHASSIS_RAM_LOG_SAMPLES];
+
+static void ram_log_sample(const ChassisDebugCtx *c,
+                           uint8_t lqr_active, uint8_t s_ref_valid)
+{
+    volatile ChassisRamLogFrame *f;
+    uint32_t head, flags;
+    const ChassisState_t *st;
+    const ChassisRef_t *ref;
+    if (c == 0 || c->ctx == 0 || c->estimator == 0 || c->raw == 0 ||
+        c->balance == 0 || c->virtual_input == 0)
+        return;
+    head = chassis_ram_log_meta.head;
+    f = &chassis_ram_log[head % CHASSIS_RAM_LOG_SAMPLES];
+    st = &c->ctx->state;
+    ref = &c->ctx->ref;
+    f->timestamp_ms = HAL_GetTick();
+    f->s = st->s;
+    f->s_dot = st->s_dot;
+    f->speed_ref = ref->speed_ref;
+    f->command_speed = c->ctx->command.speed;
+    f->position_ref = ref->position_ref;
+    f->odom_left = c->estimator->odom.left;
+    f->odom_right = c->estimator->odom.right;
+    f->raw_wheel_l = isfinite(c->raw->wheel_omega[0])
+        ? c->raw->wheel_omega[0] * WHEEL_DIR_SIGN_LEFT * MODEL_R_WHEEL : 0.0f;
+    f->raw_wheel_r = isfinite(c->raw->wheel_omega[1])
+        ? c->raw->wheel_omega[1] * WHEEL_DIR_SIGN_RIGHT * MODEL_R_WHEEL : 0.0f;
+    f->wheel_torque_l = c->virtual_input->wheel_torque[0];
+    f->wheel_torque_r = c->virtual_input->wheel_torque[1];
+    f->balance_u_wl = c->balance->u[0];
+    f->balance_u_wr = c->balance->u[1];
+    f->pitch = st->theta_b;
+    f->pitch_ref = ref->pitch;
+    f->pitch_dot = st->theta_b_dot;
+    f->leg_swing_l = st->theta_l[0];
+    f->leg_swing_r = st->theta_l[1];
+    f->swing_ref_l = ref->leg_swing[0];
+    f->swing_ref_r = ref->leg_swing[1];
+    f->leg_len_l = c->estimator->joints.leg[0].length;
+    f->leg_len_r = c->estimator->joints.leg[1].length;
+    f->handover_alpha = (c->handover != 0 && c->handover->started)
+        ? c->handover->alpha : 0.0f;
+    f->speed_err_limit = c->balance->speed_err_limit;
+    f->i_sd = c->balance->i_sd;
+    f->i_thb = c->balance->i_thb;
+    f->track_scale = c->balance->track_scale;
+    f->com_pitch_trim = c->estimator->com.pitch_trim;
+    f->com_x = c->estimator->com.x_com;
+    flags = (uint32_t)(c->ctx->mode & 0x07U)
+        | ((uint32_t)(c->fsm ? (c->fsm->recovery.phase & 0x0FU) : 0U) << 4)
+        | ((uint32_t)(c->detect ? (c->detect->fault & 0x07U) : 0U) << 12)
+        | ((c->handover != 0 && c->handover->started ? 1U : 0U) << 16)
+        | ((c->handover != 0 && c->handover->offset_valid ? 1U : 0U) << 17)
+        | ((c->balance->int_on ? 1U : 0U) << 18)
+        | ((lqr_active ? 1U : 0U) << 19)
+        | ((s_ref_valid ? 1U : 0U) << 20)
+        | ((c->estimator->valid ? 1U : 0U) << 21)
+        | ((c->ctx->work_mode & 0x03U) << 22);
+    f->flags = flags;
+    f->reserved = 0U;
+    chassis_ram_log_meta.head = head + 1U;
+}
+
 /* ---- RTT 实时遥测 (替代 34 通道 RAM 录波) ----
  * 100 Hz 一行 CSV (用 JLinkRTTLogger 直接抓, 不再 dump 内存):
  * T,n,mode,fault,phase,thb_mrad,thL_mrad,thR_mrad,lenL_mm,lenR_mm,
@@ -656,6 +725,11 @@ void ChassisDebugLog_OnArm(void)
 {
     dbg_log_n = 0U;
     dbg_log_last_reason = 0xFFU;
+    chassis_ram_log_meta.magic = CHASSIS_RAM_LOG_MAGIC;
+    chassis_ram_log_meta.version = 1U;
+    chassis_ram_log_meta.samples = CHASSIS_RAM_LOG_SAMPLES;
+    chassis_ram_log_meta.div = CHASSIS_RAM_LOG_DIV;
+    chassis_ram_log_meta.head = 0U;
     SEGGER_RTT_printf(0, "# RTT telemetry armed, T=100Hz\r\n");
 }
 
@@ -700,6 +774,7 @@ void ChassisDebugLog_Tick(const ChassisDebugCtx *c, uint8_t lqr_active,
         return; /* 100 Hz */
 
     sample_from_context(c, &sample, lqr_active, s_ref_valid);
+    ram_log_sample(c, lqr_active, s_ref_valid);
     flags = (uint32_t)sample.flags;
     SEGGER_RTT_printf(0,
         "T,%u,%u,%u,%u,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%u,%d,%d,%d,%d\r\n",

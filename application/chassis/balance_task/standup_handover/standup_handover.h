@@ -24,9 +24,18 @@ typedef struct
 #ifndef STANDUP_HANDOVER_DURATION_S
 #define STANDUP_HANDOVER_DURATION_S 0.300f
 #endif
-/* 初始力矩差值按此时间消退，姿态反馈使用当前完整 LQR 输出。 */
+/* 初始腿矩差值保持缓和消退，避免恢复关节冲击。 */
 #ifndef STANDUP_HANDOVER_TORQUE_DURATION_S
 #define STANDUP_HANDOVER_TORQUE_DURATION_S 0.050f
+#endif
+/* 轮矩直接负责接管后的纵向制动，单独缩短其初始差值消退时间。
+ * 地面恢复路径使用 10 ms，台架路径保持和腿矩相同的 50 ms 过渡。 */
+#ifndef STANDUP_HANDOVER_WHEEL_TORQUE_DURATION_S
+#if defined(CHASSIS_RECOVERY_FALL_SEQ) && (CHASSIS_RECOVERY_FALL_SEQ == 0)
+#define STANDUP_HANDOVER_WHEEL_TORQUE_DURATION_S STANDUP_HANDOVER_TORQUE_DURATION_S
+#else
+#define STANDUP_HANDOVER_WHEEL_TORQUE_DURATION_S 0.010f
+#endif
 #endif
 #define STANDUP_HANDOVER_HEIGHT_M   0.190f
 /* 地面恢复回摆末段的短腿承重目标；台架抬升仍用上面的 190 mm。 */

@@ -192,4 +192,62 @@ void ChassisDebugLog_OnArm(void);
 void ChassisDebugLog_Tick(const ChassisDebugCtx *c, uint8_t lqr_active,
                           uint8_t s_ref_valid, uint8_t armed, uint8_t hard_stop);
 
+
+/* ---- RAM 连续遥测录波 (AXI SRAM2 .diag_log 段, 100 Hz 环形 1400 帧) ----
+ * 停在任意状态后可直接用 JLink/Ozone 读 chassis_ram_log/meta:
+ *   chassis_ram_log_meta.head 为总写入帧数；有效帧数=min(head,1400)，
+ *   最新一帧索引=(head-1)%1400，按环形从旧到新解析。
+ * 不依赖 USB/RTT，RESET/断电会丢失；arm 上升沿会清 head 重新开始。 */
+#define CHASSIS_RAM_LOG_MAGIC   0x434C4F47U /* "CLOG" */
+#define CHASSIS_RAM_LOG_SAMPLES 1400U
+#define CHASSIS_RAM_LOG_DIV     10U   /* 1 kHz -> 100 Hz, 14 s 历史 */
+
+typedef struct
+{
+    volatile uint32_t magic;
+    volatile uint32_t version;
+    volatile uint32_t samples;
+    volatile uint32_t div;
+    volatile uint32_t head;
+} ChassisRamLogMeta;
+
+typedef struct
+{
+    uint32_t timestamp_ms;
+    float s;
+    float s_dot;
+    float speed_ref;
+    float command_speed;
+    float position_ref;
+    float odom_left;
+    float odom_right;
+    float raw_wheel_l;
+    float raw_wheel_r;
+    float wheel_torque_l;
+    float wheel_torque_r;
+    float balance_u_wl;
+    float balance_u_wr;
+    float pitch;
+    float pitch_ref;
+    float pitch_dot;
+    float leg_swing_l;
+    float leg_swing_r;
+    float swing_ref_l;
+    float swing_ref_r;
+    float leg_len_l;
+    float leg_len_r;
+    float handover_alpha;
+    float speed_err_limit;
+    float i_sd;
+    float i_thb;
+    float track_scale;
+    float com_pitch_trim;
+    float com_x;
+    uint32_t flags;
+    uint32_t reserved;
+} ChassisRamLogFrame;
+
+extern ChassisRamLogMeta chassis_ram_log_meta;
+extern volatile ChassisRamLogFrame chassis_ram_log[CHASSIS_RAM_LOG_SAMPLES];
+
 #endif /* CHASSIS_DEBUG_H */

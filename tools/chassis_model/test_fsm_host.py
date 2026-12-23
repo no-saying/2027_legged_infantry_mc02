@@ -298,6 +298,20 @@ class FsmTests(unittest.TestCase):
         fsm.lib.HostFsmBalanceDebug(fsm.pointer,k,err,ud,u)
         self.assertAlmostEqual(abs(err[1]), 1., places=6)
 
+    def test_recovery_return_preserves_measured_speed_for_lqr_seed(self):
+        fsm = FirmwareFsm('mature', fall_seq=True)
+        values = (ct.c_float*4)()
+        for measured, filtered, expected in ((.37, .31, .37),
+                                              (-.28, -.22, -.28),
+                                              (3.0, 2.5, 2.0)):
+            with self.subTest(measured=measured):
+                fsm.lib.HostFsmRecoveryReturnSeed(fsm.pointer, measured,
+                                                  filtered, values)
+                self.assertAlmostEqual(values[0], 0.0, places=6)
+                self.assertAlmostEqual(values[1], expected, places=6)
+                self.assertAlmostEqual(values[2], expected, places=6)
+                self.assertAlmostEqual(values[3], expected, places=6)
+
     def test_mature_slip_trust_scales_only_tracking_and_releases_slowly(self):
         def run(trust):
             fsm=FirmwareFsm(fall_seq=True)

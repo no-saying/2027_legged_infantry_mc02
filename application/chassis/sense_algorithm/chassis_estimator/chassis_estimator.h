@@ -39,8 +39,8 @@ void ChassisEstimator_Reset(ChassisEstimator_t *est);
 /* Mature Init: new longitudinal origin, retaining measured velocity/KF. */
 void ChassisEstimator_RebasePosition(ChassisEstimator_t *est, ChassisCtx_t *ctx);
 
-/* Recovery Return: rebase longitudinal motion, reset speed KF/history, but
- * retain joint coordinates, attitude, contact and current output validity. */
+/* Recovery Return: rebase position and reset observer history while preserving
+ * measured longitudinal speed for the first LQR braking samples. */
 void ChassisEstimator_RecoveryReturn(ChassisEstimator_t *est, ChassisCtx_t *ctx);
 
 /**

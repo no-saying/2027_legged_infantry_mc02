@@ -100,12 +100,16 @@ void FaultDetect_Update(FaultDetect_t *fd, const ChassisState_t *state,
     flight = (mode == CHASSIS_MODE_FLIGHT || mode == CHASSIS_MODE_JUMP ||
               mode == CHASSIS_MODE_STEP) ? 1U : 0U;
 
-    /* 立即致命项必须在 FAULT_FALLEN 之前判断: 摆角 >45°、劈叉过大、
+    /* 立即致命项必须在 FAULT_FALLEN 之前判断: 摆角过大、劈叉过大、
      * 俯仰角速度过大要直接进 DEAD 断输出。之前先返回 FAULT_FALLEN 会
      * 自动进入 RECOVERY, 劈叉倒地后仍然继续驱动轮腿出力。
-     * 2026-12-23: 摆角阈值放宽到 45° (STEP 80°), 给交接/LQR 初期留余量。 */
+     * 2026-12-24: 正常行驶中 45° 瞬时摆角/劈叉门限会误触发失能，
+     * 放宽到 Mature 75°(单腿)/75°(左右差)、Flight/Jump/STEP 90°。 */
     {
-        float swing_dead = (mode == CHASSIS_MODE_STEP) ? 80.0f : 45.0f;
+        float swing_dead = 75.0f;
+        if (mode == CHASSIS_MODE_STEP || mode == CHASSIS_MODE_FLIGHT ||
+            mode == CHASSIS_MODE_JUMP)
+            swing_dead = 90.0f;
         if (!isfinite(state->s) || !isfinite(state->s_dot) ||
             !isfinite(state->phi) || !isfinite(state->theta_b) ||
             fabsf(state->theta_l[0]) > swing_dead * DEG2RAD ||
@@ -113,10 +117,10 @@ void FaultDetect_Update(FaultDetect_t *fd, const ChassisState_t *state,
             fabsf(state->theta_b_dot) > 4.0f * 3.14159265f)
             dead = 1;
     }
-    /* 平衡阶段左右腿摆角差 >60° 视为劈叉, 立即 DEAD,
-     * 不等到 a1 计数 0.3 s。 */
+    /* 平衡阶段左右腿摆角差 >75° 视为劈叉, 立即 DEAD,
+     * 不等到 a1 计数。 */
     if (mode == CHASSIS_MODE_MATURE &&
-        fabsf(state->theta_l[0] - state->theta_l[1]) > 60.0f * DEG2RAD)
+        fabsf(state->theta_l[0] - state->theta_l[1]) > 75.0f * DEG2RAD)
         dead = 1;
 
     /* 有限倒地: 只报告 FAULT_FALLEN; 状态机侧统一进 DEAD 零输出,
@@ -124,9 +128,9 @@ void FaultDetect_Update(FaultDetect_t *fd, const ChassisState_t *state,
     if (!dead && mode == CHASSIS_MODE_MATURE &&
         fabsf(state->theta_b_dot) < 6.0f && fabsf(imu->gyro[0]) < 6.0f &&
         fabsf(state->s_dot) < 2.0f &&
-        (fabsf(state->theta_b) > 0.65f || fabsf(imu->roll) > 0.65f ||
-         fabsf(state->theta_l[0]) > 0.85f ||
-         fabsf(state->theta_l[1]) > 0.85f))
+        (fabsf(state->theta_b) > 0.75f || fabsf(imu->roll) > 0.75f ||
+         fabsf(state->theta_l[0]) > 1.15f ||
+         fabsf(state->theta_l[1]) > 1.15f))
     {
         detect->fault = FAULT_FALLEN;
         return;
@@ -139,18 +143,18 @@ void FaultDetect_Update(FaultDetect_t *fd, const ChassisState_t *state,
 
     if (!flight)
     {
-        /* 一般异常 A1 */
-        if (imu->accel_b[2] < 0.1f * 9.81f) a1 = 1;
-        if (fabsf(imu->roll) > 45.0f * DEG2RAD) a1 = 1;
-        if (fabsf(state->theta_b) > 45.0f * DEG2RAD) a1 = 1;
-        if (fabsf(state->theta_b_dot) > 4.0f) a1 = 1;
+        /* 一般异常 A1 (放宽避免正常加减速/过小坎误触发) */
+        if (imu->accel_b[2] < 0.05f * 9.81f) a1 = 1;
+        if (fabsf(imu->roll) > 55.0f * DEG2RAD) a1 = 1;
+        if (fabsf(state->theta_b) > 55.0f * DEG2RAD) a1 = 1;
+        if (fabsf(state->theta_b_dot) > 5.0f) a1 = 1;
         if (fabsf(state->s_dot) > 6.0f) a1 = 1;
-        if (fabsf(state->theta_l[0] - state->theta_l[1]) > 60.0f * DEG2RAD) a1 = 1;
+        if (fabsf(state->theta_l[0] - state->theta_l[1]) > 75.0f * DEG2RAD) a1 = 1;
 
         /* 严重异常 A2: 更严格的阈值 */
-        if (fabsf(state->theta_b) > 60.0f * DEG2RAD) a2 = 1;
-        if (fabsf(state->theta_b_dot) > 6.0f) a2 = 1;
-        if (fabsf(state->s_dot) > 7.5f) a2 = 1;
+        if (fabsf(state->theta_b) > 70.0f * DEG2RAD) a2 = 1;
+        if (fabsf(state->theta_b_dot) > 7.5f) a2 = 1;
+        if (fabsf(state->s_dot) > 8.0f) a2 = 1;
     }
     else
     {
@@ -170,15 +174,15 @@ void FaultDetect_Update(FaultDetect_t *fd, const ChassisState_t *state,
         const LegState_t *leg = &joints->leg[i];
         float swing = fabsf(leg->swing);
         float swing_rate = fabsf(leg->swing_dot);
-        float swing_a1 = flight ? 70.0f : 55.0f;
-        float rate_a1 = flight ? 720.0f : 540.0f;
-        float swing_a2 = flight ? 85.0f : 70.0f;
-        float rate_a2 = flight ? 900.0f : 720.0f;
+        float swing_a1 = flight ? 75.0f : 60.0f;
+        float rate_a1 = flight ? 900.0f : 720.0f;
+        float swing_a2 = flight ? 85.0f : 72.0f;
+        float rate_a2 = flight ? 1080.0f : 900.0f;
 
         if (swing > swing_a1 * DEG2RAD) a1 = 1;
         if (swing_rate > rate_a1 * DEG2RAD) a1 = 1;
-        if (fabsf(leg->tau_front) > 50.0f || fabsf(leg->tau_rear) > 50.0f) a1 = 1;
-        if (!flight && leg->length > 0.30f && swing > 30.0f * DEG2RAD) a1 = 1;
+        if (fabsf(leg->tau_front) > 60.0f || fabsf(leg->tau_rear) > 60.0f) a1 = 1;
+        if (!flight && leg->length > 0.32f && swing > 40.0f * DEG2RAD) a1 = 1;
 
         if (swing > swing_a2 * DEG2RAD) a2 = 1;
         if (swing_rate > rate_a2 * DEG2RAD) a2 = 1;
@@ -202,9 +206,9 @@ void FaultDetect_Update(FaultDetect_t *fd, const ChassisState_t *state,
 
     if (dead)
         detect->fault = FAULT_DEAD;
-    else if (fd->c1 * dt > 0.30f || fd->c2 * dt > 0.05f)
+    else if (fd->c1 * dt > 0.40f || fd->c2 * dt > 0.08f)
         detect->fault = FAULT_DANGEROUS;
-    else if (fd->c1 * dt > 0.20f || fd->c2 * dt > 0.03f)
+    else if (fd->c1 * dt > 0.25f || fd->c2 * dt > 0.05f)
         detect->fault = FAULT_WARN;
     else if (fd->c_ot * dt > 0.60f)
         detect->fault = FAULT_OVER_TURN;

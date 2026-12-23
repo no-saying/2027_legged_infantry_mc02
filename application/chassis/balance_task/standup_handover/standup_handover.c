@@ -1,3 +1,4 @@
+#include "chassis_def.h"
 #include "standup_handover.h"
 #include <math.h>
 #include <string.h>
@@ -171,31 +172,33 @@ void StandupHandover_Update(StandupHandover *h,
     }
 }
 
-static float mismatch_weight(const StandupHandover *h)
+static float mismatch_weight(const StandupHandover *h, float duration)
 {
     float t;
     if (!h || !h->started) return 0.0f;
-    t = fmaxf(0.0f, fminf(h->torque_elapsed /
-                           STANDUP_HANDOVER_TORQUE_DURATION_S, 1.0f));
+    if (!isfinite(duration) || duration <= 0.0f) return 0.0f;
+    t = fmaxf(0.0f, fminf(h->torque_elapsed / duration, 1.0f));
     return 1.0f - t * t * t * (10.0f + t * (-15.0f + 6.0f * t));
 }
 
 float StandupHandover_FeedbackAuthority(const StandupHandover *h)
 {
-    return 1.0f - mismatch_weight(h);
+    return 1.0f - mismatch_weight(h, STANDUP_HANDOVER_TORQUE_DURATION_S);
 }
 
 
 void StandupHandover_Clamp(const StandupHandover *h, float input[4])
 {
-    float weight = mismatch_weight(h);
     int i;
     if (!input) return;
     for (i = 0; i < 4; ++i)
     {
+        float weight = mismatch_weight(h, i < 2 ?
+            STANDUP_HANDOVER_WHEEL_TORQUE_DURATION_S :
+            STANDUP_HANDOVER_TORQUE_DURATION_S);
         /* 稳态上限: 轮 LQR_WHEEL_TORQUE_MAX (3.0), 腿 12 N·m (给腿长环留关节余量)。
-         * 首拍允许保留上一阶段执行器输出到 20 N·m, 再在 50 ms 内随
-         * mismatch_weight 收回到 12, 保证交接瞬间力矩不跳变。 */
+         * 首拍允许腿保留上一阶段执行器输出到 20 N·m, 再在 50 ms 内收回，
+         * 保证腿部交接瞬间力矩连续。 */
         float steady = i < 2 ? LQR_WHEEL_TORQUE_MAX : 12.0f;
         float startup_max = i < 2 ? LQR_WHEEL_TORQUE_MAX : 20.0f;
         float limit = steady;
@@ -208,14 +211,15 @@ void StandupHandover_Clamp(const StandupHandover *h, float input[4])
 
 void StandupHandover_Blend(StandupHandover *h, float input[4])
 {
-    float weight;
     int i;
     if (!h || !h->started || !input) return;
-    /* 仅消退初始输出差值，后续反馈变化直接通过。首拍连续，50 ms 内撤完，
-     * 避免 300 ms 的高度交接把启动腿矩持续带入平衡。 */
-    weight = mismatch_weight(h);
+    /* 后续反馈变化直接通过。轮矩 10 ms 内接管以尽早制动，腿矩仍在
+     * 50 ms 内过渡，避免为缩短滑行距离而加重腿部冲击。 */
     for (i = 0; i < 4; ++i)
     {
+        float weight = mismatch_weight(h, i < 2 ?
+            STANDUP_HANDOVER_WHEEL_TORQUE_DURATION_S :
+            STANDUP_HANDOVER_TORQUE_DURATION_S);
         if (!h->offset_valid) h->offset[i] = h->last_startup[i] - input[i];
         /* 启动腿矩允许首拍保留到 20 N·m，过渡包络从合法启动值收回到 12。
          * 在差值叠加后限幅，保留饱和区内的反馈增量。 */

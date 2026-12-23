@@ -41,7 +41,7 @@ typedef struct
     /* 进入辨识前的摩擦前馈开关, 退出时恢复 */
     uint8_t ff_enable_saved[2];
 
-    /* 进入辨识前的速度环输出限幅, 退出时恢复 (辨识期间钳到 ±3 N·m) */
+    /* 进入辨识前的速度环输出限幅, 退出时恢复 (辨识期间钳到 ±2 N·m) */
     float sp_max_out[2];
     float sp_max_out_neg[2];
     float sp_i_limit[2];

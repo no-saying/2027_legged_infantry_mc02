@@ -231,7 +231,7 @@ static int rec_return(FsmRecovery_t *r, ChassisCtx_t *ctx)
 
     ChassisEstimator_RecoveryReturn(est, ctx);
     r->io.leg_ctrl->output_scale = 1.0f;
-    obs->speed = 0.0f;
+    obs->speed = ctx->state.s_dot;
     BalanceControl_SetIntegralEnabled(r->io.balance, 0U);
     BalanceControl_SetLesoEnabled(r->io.balance, 0U);
     WorkMode_ResetDepart(ctx);

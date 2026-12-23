@@ -21,6 +21,57 @@ static float clampf(float v, float lo, float hi)
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+/* 低速轮阻尼: 抑制静止/LQR 下 ~12.7 Hz 轮-腿极限环, 高速自动淡出以保留
+ * 小陀螺/上台阶的 ±3 N·m 轮矩余量。作用于虚拟轮矩(正=前进), 基于输出轴
+ * 角速度。默认参数按新模型仿真标定: |ω|<=0.5 rad/s 生效, 1.5 rad/s 以上
+ * 关闭, 阻尼上限 0.25 N·m。 */
+#ifndef WHEEL_LOW_SPEED_DAMP_B
+#define WHEEL_LOW_SPEED_DAMP_B    0.4f
+#endif
+#ifndef WHEEL_LOW_SPEED_DAMP_WLO
+#define WHEEL_LOW_SPEED_DAMP_WLO  0.5f
+#endif
+#ifndef WHEEL_LOW_SPEED_DAMP_WHI
+#define WHEEL_LOW_SPEED_DAMP_WHI  1.5f
+#endif
+#ifndef WHEEL_LOW_SPEED_DAMP_TMAX
+#define WHEEL_LOW_SPEED_DAMP_TMAX 0.25f
+#endif
+#ifndef WHEEL_LOW_SPEED_DAMP_MAX
+#define WHEEL_LOW_SPEED_DAMP_MAX  3.0f
+#endif
+
+static float wheel_with_low_speed_damp(int side, const DJIMotorInstance *motor,
+                                       float cmd)
+{
+    float ratio, omega, a, mag, tau;
+    if (!motor || !isfinite(cmd))
+        return cmd;
+    ratio = DJIMotorOutputReductionRatio(motor);
+    if (!(ratio > 1.0e-3f))
+        return cmd;
+    /* 前向角速度约定与 WheelOdometry 一致: 输出轴 rad/s * 方向符号。 */
+    omega = motor->measure.speed_aps * (0.017453292519943295f / ratio);
+    omega *= (side == 0) ? WHEEL_DIR_SIGN_LEFT : WHEEL_DIR_SIGN_RIGHT;
+    if (!isfinite(omega))
+        return cmd;
+    a = fabsf(omega);
+    if (a <= 1.0e-9f || a >= WHEEL_LOW_SPEED_DAMP_WHI)
+        return cmd;
+    mag = WHEEL_LOW_SPEED_DAMP_B * a;
+    if (mag > WHEEL_LOW_SPEED_DAMP_TMAX)
+        mag = WHEEL_LOW_SPEED_DAMP_TMAX;
+    if (a > WHEEL_LOW_SPEED_DAMP_WLO)
+        mag *= (WHEEL_LOW_SPEED_DAMP_WHI - a) /
+               (WHEEL_LOW_SPEED_DAMP_WHI - WHEEL_LOW_SPEED_DAMP_WLO);
+    tau = -copysignf(mag, omega);
+    cmd += tau;
+    /* 只在阻尼介入时守住虚拟轮矩限幅, 避免低速饱和命令被推出 3 N·m。 */
+    if (tau != 0.0f)
+        cmd = clampf(cmd, -WHEEL_LOW_SPEED_DAMP_MAX, WHEEL_LOW_SPEED_DAMP_MAX);
+    return cmd;
+}
+
 /* 限定单关节上摆矩系数 a 对应的 m 可行区间, 使 |base + a*m| <= limit。 */
 static void swing_interval(float base, float a, float limit,
                            float *lo, float *hi)
@@ -377,7 +428,11 @@ static int output_apply(const JointState_t *joints, const LegLengthCtrl_t *leg_c
         /* 正的虚拟轮矩 = 前进。 */
         float sign = (i == 0) ? WHEEL_DIR_SIGN_LEFT : WHEEL_DIR_SIGN_RIGHT;
         if (wheels[i] != 0)
-            DJIMotorSetTorque(wheels[i], u->wheel_torque[i] * sign);
+        {
+            float wt = wheel_with_low_speed_damp(i, wheels[i],
+                                                 u->wheel_torque[i]);
+            DJIMotorSetTorque(wheels[i], wt * sign);
+        }
     }
     return 0;
 }
@@ -413,7 +468,11 @@ int OutputMap_ApplyJointTorque(const JointState_t *joints, const float tau_activ
     {
         float sign = (i == 0) ? WHEEL_DIR_SIGN_LEFT : WHEEL_DIR_SIGN_RIGHT;
         if (wheels[i] != 0)
-            DJIMotorSetTorque(wheels[i], wheel_torque[i] * sign);
+        {
+            float wt = wheel_with_low_speed_damp(i, wheels[i],
+                                                 wheel_torque[i]);
+            DJIMotorSetTorque(wheels[i], wt * sign);
+        }
     }
     return 0;
 }

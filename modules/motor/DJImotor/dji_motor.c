@@ -260,6 +260,17 @@ void DJIMotorEnablePower(DJIMotorInstance *motor)
 
 /* ---------------- 减速箱 / 力矩换算 ---------------- */
 
+/* 摩擦前馈增益: 近零速保持 0.35 防低速极限环, 中高速 (小陀螺轮速 ~8rad/s)
+ * 逐渐升到 1.0 做足左右轮不对称阻力补偿, 避免旋转偏心。 */
+static float friction_ff_gain(float speed_abs)
+{
+    if (!isfinite(speed_abs) || speed_abs <= 0.5f)
+        return 0.35f;
+    if (speed_abs >= 2.0f)
+        return 1.0f;
+    return 0.35f + 0.65f * (speed_abs - 0.5f) / 1.5f;
+}
+
 void DJIMotorSetFrictionFF(DJIMotorInstance *motor, const DJI_FrictionFF_s *ff)
 {
     if (!motor || !ff)
@@ -364,7 +375,7 @@ void DJIMotorSetTorque(DJIMotorInstance *motor, float torque_nm)
         if (ws < 1.0e-3f)
             ws = 1.0e-3f;
         ff = c + (fs - c) * expf(-a / ws) + b * a;
-        ff *= 0.35f;
+        ff *= friction_ff_gain(a);
         if (dir < 0.0f)
             ff = -ff;
         torque_nm += ff;
@@ -528,7 +539,7 @@ void DJIMotorControl()
                                 if (ws < 1.0e-3f)
                                     ws = 1.0e-3f;
                                 ff = c + (fs - c) * expf(-a / ws) + b * a;
-                                ff *= 0.35f; /* 前馈系数: 过大在近零速产生极限环 */
+                                ff *= friction_ff_gain(a);
                                 if (dir < 0.0f)
                                     ff = -ff;
                             }

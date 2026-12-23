@@ -28,10 +28,10 @@ void ChassisGuard_Update(Chassis_t *c)
         {
             const LegState_t *lg = &c->estimator.joints.leg[i];
             /* 非起身阶段: 只有摆角真的很大才进入"回中"。原来 6.9° 会在交接
-             * 瞬间抢走输出, 30/33° 也会误触发; 放到 40°, 与 45° 致命门限
-             * 留 5° 余量。正常平衡的 5~10° 由 LQR 自己纠。 */
+             * 瞬间抢走输出, 30/33° 也会误触发; 放到 50°(0.8727 rad), 与
+             * 75° 立即致命门限留足余量。正常平衡/行驶的摆角由 LQR 自己纠。 */
             if (!isfinite(lg->swing) ||
-                (!c->fsm.recovery.active && fabsf(lg->swing) > 0.6981317f))
+                (!c->fsm.recovery.active && fabsf(lg->swing) > 0.8727f))
                 bad = 1;
             if (!isfinite(lg->swing) || fabsf(lg->swing) > 0.017f)
                 settled = 0;

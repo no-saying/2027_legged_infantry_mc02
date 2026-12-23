@@ -103,6 +103,8 @@ def load_fsm(gain_table_c=None, gain_table_h=None, position_error_limit=None, fa
     lib.HostFsmBalanceDebug.argtypes = [ct.c_void_p,ct.POINTER(ct.c_float),ct.POINTER(ct.c_float),ct.POINTER(ct.c_float),ct.POINTER(ct.c_float)]
     lib.HostFsmLesoDebug.argtypes = [ct.c_void_p,ct.POINTER(ct.c_float),ct.POINTER(ct.c_float),ct.POINTER(ct.c_int),ct.POINTER(ct.c_float)]
     lib.HostFsmMotionDebug.argtypes = [ct.c_void_p,ct.POINTER(ct.c_float)]
+    lib.HostFsmRecoveryReturnSeed.argtypes = [ct.c_void_p,ct.c_float,ct.c_float,
+                                               ct.POINTER(ct.c_float)]
     lib.HostFsmSeedMotionHistory.argtypes = [ct.c_void_p]
     lib.HostFsmMatureDebug.argtypes = [ct.c_void_p,ct.POINTER(ct.c_float)]
     lib.HostFsmPrepareReturn.argtypes = [ct.c_void_p,ct.c_int,ct.c_float]

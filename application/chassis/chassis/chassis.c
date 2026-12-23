@@ -343,19 +343,26 @@ static void ChassisWheelMotorsInit(void)
                  * 右轮: 本车 +速度 = 辨识里的正方向。
                  * Fs 取实测挣脱力矩 ~0.5 N·m (转子的齿槽力矩与位置有关)。 */
                 DJI_FrictionFF_s ff;
-                /* 2026-12-11 新减速箱 20.3175 辨识 (WI,1,2 速度环扫点):
-                 * 台架空载摩擦近似常值库仑, Stribeck 项很弱 (fs≈c), 粘性≈0。
-                 * 左轮 c≈0.137/0.165, 右轮 c≈0.242/0.175 N·m (输出轴)。
+                /* 2026-12-24 新减速箱重新台架辨识 (WI,1,0 / WI,1,1, 限幅 2 N·m):
+                 * 右轮空载阻力明显大于左轮 (~1.9x), 这是小陀螺两轮速度不一致
+                 * 的主因。左轮本车前进 = 辨识负方向, 右轮前进 = 辨识正方向。
+                 * 拟合值 (输出轴 N·m / rad/s):
+                 *   左 raw+: c=0.086 fs=0.123 ws=0.29 b=0
+                 *   左 raw-: c=0.107 fs=0.107 ws=0.50 b=0
+                 *   右 raw+: c=0.180 fs=0.292 ws=0.05 b=0.007
+                 *   右 raw-: c=0.171 fs=0.171 ws=0.50 b=0.015
                  * 前馈仍乘 0.35 衰减系数 (dji_motor.c), 避免近零速极限环。 */
                 if (i == 0)
                 {
-                    ff.c_pos = 0.137f; ff.fs_pos = 0.137f; ff.ws_pos = 0.50f; ff.b_pos = 0.0f;
-                    ff.c_neg = 0.165f; ff.fs_neg = 0.165f; ff.ws_neg = 0.50f; ff.b_neg = 0.0f;
+                    /* dji_motor 的 pos/neg 按原始电机速度符号选取 (左轮正向
+                     * 物理上是后退), 这里直接放 raw pos/raw neg 拟合值 */
+                    ff.c_pos = 0.0860f; ff.fs_pos = 0.1229f; ff.ws_pos = 0.2922f; ff.b_pos = 0.0007f;
+                    ff.c_neg = 0.1067f; ff.fs_neg = 0.1067f; ff.ws_neg = 0.5000f; ff.b_neg = 0.0000f;
                 }
                 else
                 {
-                    ff.c_pos = 0.242f; ff.fs_pos = 0.242f; ff.ws_pos = 0.50f; ff.b_pos = 0.0f;
-                    ff.c_neg = 0.175f; ff.fs_neg = 0.175f; ff.ws_neg = 0.50f; ff.b_neg = 0.0f;
+                    ff.c_pos = 0.1802f; ff.fs_pos = 0.2915f; ff.ws_pos = 0.0500f; ff.b_pos = 0.0068f;
+                    ff.c_neg = 0.1705f; ff.fs_neg = 0.1705f; ff.ws_neg = 0.5000f; ff.b_neg = 0.0148f;
                 }
                 DJIMotorSetFrictionFF(chassis.wheel_motors[i], &ff);
             }

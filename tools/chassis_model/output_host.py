@@ -45,8 +45,9 @@ def load_output():
     (directory / 'dji_motor.h').write_text('''
 #ifndef HOST_DJI_H
 #define HOST_DJI_H
-typedef struct { float torque; } DJIMotorInstance;
+typedef struct { float torque; struct { float speed_aps; } measure; } DJIMotorInstance;
 void DJIMotorSetTorque(DJIMotorInstance *m, float torque);
+float DJIMotorOutputReductionRatio(const DJIMotorInstance *m);
 #endif
 ''')
     (directory / 'dmmotor.h').write_text('''
@@ -87,6 +88,7 @@ void DMMotorEnable(DMMotorInstance *m);
 #include <string.h>
 
 void DJIMotorSetTorque(DJIMotorInstance *m, float t) { m->torque=t; }
+float DJIMotorOutputReductionRatio(const DJIMotorInstance *m) { (void)m; return 20.3175f; }
 void DMMotorSetRef(DMMotorInstance *m, float t) { m->torque=t; }
 void DMMotorEnable(DMMotorInstance *m) { (void)m; }
 
@@ -116,7 +118,7 @@ static int host_output_ex(const float q[4], const float qd[4], const float f[2],
     JointState_t j;
     LegLengthCtrl_t l={0};
     ChassisVirtualInput_t v={{u[0],u[1]},{u[2],u[3]}};
-    DJIMotorInstance w[2]={{0},{0}}, *wp[2]={&w[0],&w[1]};
+    DJIMotorInstance w[2]={0}, *wp[2]={&w[0],&w[1]};
     DMMotorInstance d[4]={0}, *dp[4]={&d[0],&d[1],&d[2],&d[3]};
     joints_at_mode(q,qd,&j,rotary);
     l.force[0]=f[0]; l.force[1]=f[1];
@@ -161,7 +163,7 @@ int HostJointOutputWheel(const float q[4], const float qd[4], const float tau[4]
                          const float wheel_in[2],
                          float active[4], float motor[4], float wheel[2]) {
     JointState_t j;
-    DJIMotorInstance w[2]={{0},{0}}, *wp[2]={&w[0],&w[1]};
+    DJIMotorInstance w[2]={0}, *wp[2]={&w[0],&w[1]};
     DMMotorInstance d[4]={0}, *dp[4]={&d[0],&d[1],&d[2],&d[3]};
     joints_at_mode(q,qd,&j,1);
     int ret=OutputMap_ApplyJointTorque(&j,tau,wheel_in,wp,dp,1);

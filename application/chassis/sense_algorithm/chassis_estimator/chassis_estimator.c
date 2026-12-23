@@ -47,23 +47,35 @@ void ChassisEstimator_RebasePosition(ChassisEstimator_t *est, ChassisCtx_t *ctx)
 
 void ChassisEstimator_RecoveryReturn(ChassisEstimator_t *est, ChassisCtx_t *ctx)
 {
+    float speed;
     int i;
     if (est == 0 || ctx == 0)
         return;
+
+    /* Keep the final valid wheel-odometry speed across the coordinate/history
+     * reset so MATURE's first LQR samples can brake immediately. */
+    speed = isfinite(ctx->state.s_dot) ? ctx->state.s_dot : 0.0f;
+    if (est->odom.valid && isfinite(est->odom.forward))
+        speed = est->odom.forward;
+    if (speed > 2.0f) speed = 2.0f;
+    if (speed < -2.0f) speed = -2.0f;
+
     SlipObserver_Reset(&est->slip);
     SpeedKF_Reset(&est->kf);
+    SpeedKF_SetVelocity(&est->kf, speed);
     WheelOdometry_Reset();
     ComObserver_Reset(&est->com);
     memset(&est->odom, 0, sizeof(est->odom));
     est->position = est->trust = 0.0f;
     est->still_time = 0.0f;
-    ctx->state.s = ctx->state.s_dot = 0.0f;
+    ctx->state.s = 0.0f;
+    ctx->state.s_dot = speed;
     ctx->ref.position_ref = ctx->ref.speed_ref = 0.0f;
     ctx->command.speed = ctx->command.yaw_rate = 0.0f;
     for (i = 0; i < CHASSIS_WHEEL_NUM; ++i)
-        ctx->sensor.wheel_speed[i] = 0.0f;
-    /* Physical encoders/IMU are not reset. Next sensor update observes actual
-     * motion again; Return cannot make a moving robot physically stationary. */
+        ctx->sensor.wheel_speed[i] = speed;
+    /* Physical encoders/IMU are not reset. Position is rebased, while the
+     * measured speed seed remains available through the same-tick MATURE init. */
 }
 
 int ChassisEstimator_Update(ChassisEstimator_t *est, const SensorRaw_t *raw,
